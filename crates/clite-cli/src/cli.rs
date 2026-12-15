@@ -78,6 +78,13 @@ pub enum Command {
     Providers,
     /// Check the installation.
     Doctor,
+    /// Speak JSON-RPC on stdin and stdout, one message per line (the terminal UI and other
+    /// local front-ends start this).
+    Rpc {
+        /// Platform name the sessions report (default: CLITE_RPC_PLATFORM or "tui").
+        #[arg(long, value_name = "NAME")]
+        platform: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default, Args)]

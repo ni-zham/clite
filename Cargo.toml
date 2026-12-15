@@ -15,6 +15,7 @@ clite-tools = { path = "crates/clite-tools" }
 clite-state = { path = "crates/clite-state" }
 clite-agent = { path = "crates/clite-agent" }
 clite-tui = { path = "crates/clite-tui" }
+clite-rpc = { path = "crates/clite-rpc" }
 
 anyhow = "1"
 thiserror = "2"

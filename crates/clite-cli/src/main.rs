@@ -81,6 +81,20 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(Command::Model { name }) => commands::model(&paths, &config, &global, name),
         Some(Command::Providers) => Ok(commands::providers(&paths, &config)),
         Some(Command::Chat(args)) => chat(paths, config, &global, args, false).await,
+        Some(Command::Rpc { platform }) => {
+            let mut factory = clite_rpc::hub::DefaultFactory::new(paths.clone());
+            factory.provider = global.provider.clone();
+            factory.max_turns = global.max_turns;
+            let hub = clite_rpc::Hub::new(
+                std::sync::Arc::new(factory),
+                clite_rpc::HubOptions::from_config(&config),
+            );
+            let platform = platform
+                .or_else(|| std::env::var("CLITE_RPC_PLATFORM").ok().filter(|p| !p.is_empty()))
+                .unwrap_or_else(|| "tui".into());
+            clite_rpc::stdio::serve(hub, &platform, tokio::io::stdin(), tokio::io::stdout()).await?;
+            Ok(0)
+        }
         None => {
             let args = ChatArgs { query: cli.query, ..ChatArgs::default() };
             chat(paths, config, &global, args, true).await

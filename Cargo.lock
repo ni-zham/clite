@@ -325,6 +325,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "unicode-width 0.2.0",
  "uuid",
 ]
 
@@ -339,6 +340,7 @@ dependencies = [
  "clite-agent",
  "clite-core",
  "clite-providers",
+ "clite-rpc",
  "clite-state",
  "clite-tools",
  "clite-tui",
@@ -391,6 +393,28 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "clite-rpc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "clite-agent",
+ "clite-core",
+ "clite-providers",
+ "clite-state",
+ "clite-tools",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
  "tracing",
  "uuid",
 ]
