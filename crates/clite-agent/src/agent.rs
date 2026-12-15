@@ -1,0 +1,1400 @@
+//! `Agent`: one conversation and the turn loop (port of `agent/agent.py`, `loop.py`,
+//! `turn/*.py` and `tool_executor.py`).
+//!
+//! A turn: the user's message (with recalled memory and the nudge appended) is stored, then
+//! each iteration checks interrupt and budgets, compresses when the prompt is near the window,
+//! calls the model with the recovery ladder around it (retry with backoff, fallback routes,
+//! compress on overflow), validates the response (refusal, empty, cut off by the output
+//! limit) and either runs the tool calls and loops or finishes with the text.
+//!
+//! Every await point races the turn's `CancellationToken`, and whatever way a turn ends,
+//! every tool call in the history has a result.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use clite_core::{
+    AgentEvent, Approver, ChatRequest, Config, Delegator, EventSink, FinishReason, Message,
+    NormalizedResponse, Paths, Provider, ProviderError, RequestParams, Role, SessionState, StatusKind,
+    StreamChunk, Tool, ToolCall, ToolContext, ToolSchema, Usage, tool_error,
+};
+use clite_providers::Route;
+use futures::StreamExt;
+use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::compress::{self, CompressSettings};
+use crate::memory::MemoryManager;
+use crate::messages::{self, CUT_OFF_ERROR, internal_user_message, is_internal};
+use crate::prompt::{self, PromptInputs, PromptTiers};
+use crate::store::Store;
+use crate::title;
+
+pub const MAX_EMPTY_RETRIES: u32 = 2;
+pub const MAX_LENGTH_CONTINUATIONS: u32 = 3;
+pub const MAX_BACKOFF_SECONDS: f64 = 30.0;
+pub const EMPTY_RESPONSE_TEXT: &str =
+    "(The model returned an empty response. Try rephrasing, or switch models with /model.)";
+pub const REFUSAL_TEXT: &str = "(The model declined to respond to this request.)";
+pub const TOOL_INTERRUPTED: &str = "interrupted: the user stopped this tool while it ran";
+
+/// Builds providers for routes, and lists fallbacks. The default goes through
+/// `clite-providers`; tests script their own.
+pub trait ProviderSource: Send + Sync {
+    fn build(&self, route: &Route) -> anyhow::Result<Arc<dyn Provider>>;
+    fn fallbacks(&self) -> Vec<Route>;
+}
+
+pub struct DefaultProviderSource {
+    pub paths: Paths,
+    pub config: Arc<Config>,
+}
+
+impl ProviderSource for DefaultProviderSource {
+    fn build(&self, route: &Route) -> anyhow::Result<Arc<dyn Provider>> {
+        clite_providers::build_provider(&self.paths, &self.config, route)
+    }
+    fn fallbacks(&self) -> Vec<Route> {
+        crate::deps::fallback_routes(&self.paths, &self.config)
+    }
+}
+
+/// What every agent of a runtime shares (a child agent inherits it).
+#[derive(Clone)]
+pub struct AgentSetup {
+    pub paths: Paths,
+    pub config: Arc<Config>,
+    pub platform: String,
+    pub cwd: PathBuf,
+    pub approver: Arc<dyn Approver>,
+    pub source: Arc<dyn ProviderSource>,
+    pub store: Option<Arc<dyn Store>>,
+    /// The memory files (None: memory is off).
+    pub memory: Option<Arc<dyn crate::memory::MemoryApi>>,
+    /// The tools this agent may use (before agent-level tools are added).
+    pub tools: Vec<Arc<dyn Tool>>,
+    /// Add `memory` and `session_search`.
+    pub agent_tools: bool,
+    pub max_turns: Option<u32>,
+    pub profile_name: String,
+}
+
+/// How a turn ended, for the runtime.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TurnReport {
+    pub final_text: String,
+    pub completed: bool,
+    pub interrupted: bool,
+    pub error: Option<String>,
+    pub exit_reason: String,
+    pub usage: Usage,
+    pub iterations: u32,
+    pub api_calls: u32,
+}
+
+#[derive(Default)]
+struct AgentState {
+    messages: Vec<Message>,
+    /// Bumped by every change that is not an append (undo, compression, reset), so a
+    /// compression can tell whether the transcript it summarised is still the one in place.
+    epoch: u64,
+    system_prompt: Option<String>,
+    title: String,
+    title_requested: bool,
+    session_ready: bool,
+    usage: Usage,
+    last_prompt_tokens: u64,
+    anchor_count: usize,
+    compression_count: u32,
+    notes: Vec<String>,
+}
+
+/// A tool call with its parsed arguments (or why they could not be parsed).
+type ParsedCall = (ToolCall, Result<Map<String, Value>, String>);
+
+pub struct Agent {
+    pub session_id: String,
+    pub depth: u32,
+    pub parent_id: Option<String>,
+    setup: AgentSetup,
+    route: Mutex<Route>,
+    provider: Mutex<Arc<dyn Provider>>,
+    context_length: Mutex<u64>,
+    tools: Vec<Arc<dyn Tool>>,
+    tool_names: HashSet<String>,
+    state: Mutex<AgentState>,
+    cancel: Mutex<CancellationToken>,
+    /// A child's turns are cancelled with its parent's.
+    parent_cancel: Option<CancellationToken>,
+    events: Mutex<EventSink>,
+    pub session_state: Arc<SessionState>,
+    pub memory: Arc<MemoryManager>,
+    yolo: AtomicBool,
+    reasoning_effort: Mutex<String>,
+    max_turns: Option<u32>,
+    running: AtomicBool,
+    compression_lock: tokio::sync::Mutex<()>,
+    iterations_used: AtomicU32,
+    weak_self: Weak<Agent>,
+}
+
+struct TurnState {
+    started: Instant,
+    iteration: u32,
+    api_calls: u32,
+    usage: Usage,
+    response: Option<NormalizedResponse>,
+    final_response: Option<String>,
+    partial_text: String,
+    completed: bool,
+    interrupted: bool,
+    error: Option<String>,
+    exit_reason: String,
+    api_retries: u32,
+    compression_attempts: u32,
+    empty_retries: u32,
+    length_continuations: u32,
+    fallback_index: usize,
+    route: Route,
+    provider: Arc<dyn Provider>,
+    cancel: CancellationToken,
+}
+
+enum Flow {
+    Proceed,
+    Continue,
+    Break,
+}
+
+enum Recovery {
+    Retry,
+    Restart,
+    Fail,
+}
+
+/// Result of a compression attempt.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Compression {
+    Changed {
+        before: usize,
+        after: usize,
+    },
+    Nothing,
+    /// The transcript changed under it (undo, another compression): nothing was rewritten.
+    Conflict,
+    /// A turn or another compression is running.
+    Busy,
+}
+
+fn backoff(attempt: u32, retry_after: Option<f64>) -> f64 {
+    if let Some(r) = retry_after {
+        return r.clamp(0.0, 120.0);
+    }
+    let jitter = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_millis())
+        .unwrap_or(0)
+        % 500) as f64
+        / 1000.0;
+    2f64.powi(attempt as i32).min(MAX_BACKOFF_SECONDS) + jitter
+}
+
+/// Whether a failure that survived the retries should move to the next fallback route.
+fn should_fallback(error: &ProviderError) -> bool {
+    match error {
+        ProviderError::Cancelled | ProviderError::ContextTooLong(_) => false,
+        ProviderError::Http { status, retryable, .. } => *retryable || matches!(status, 401..=404),
+        ProviderError::Connection(_) | ProviderError::BadResponse(_) | ProviderError::Config(_) => true,
+    }
+}
+
+fn user_message_text(error: &ProviderError) -> String {
+    match error {
+        ProviderError::Http { status, message, .. } => {
+            let m = message.trim();
+            let m: String = m.chars().take(300).collect();
+            format!("HTTP {status}: {m}")
+        }
+        other => other.to_string(),
+    }
+}
+
+impl Agent {
+    /// A top-level agent. Loads the session's history when it exists in the store.
+    pub fn new(
+        setup: AgentSetup,
+        session_id: Option<String>,
+        route: Route,
+        provider: Arc<dyn Provider>,
+    ) -> Arc<Agent> {
+        Self::build(setup, session_id, route, provider, 0, None, None)
+    }
+
+    fn build(
+        setup: AgentSetup,
+        session_id: Option<String>,
+        route: Route,
+        provider: Arc<dyn Provider>,
+        depth: u32,
+        parent_id: Option<String>,
+        parent_cancel: Option<CancellationToken>,
+    ) -> Arc<Agent> {
+        let session_id = session_id.unwrap_or_else(new_session_id);
+        let memory = Arc::new(if depth == 0 && setup.memory.is_some() {
+            MemoryManager::new(&setup.config, setup.memory.clone(), Some(setup.paths.memories_dir()))
+        } else {
+            MemoryManager::disabled()
+        });
+        let context_length = crate::deps::context_length(&setup.config, &route, Some(&provider));
+        let max_turns = setup.max_turns.or_else(|| setup.config.get_u64("agent.max_turns").map(|v| v as u32));
+        let reasoning = setup.config.get_str("agent.reasoning_effort");
+        Arc::new_cyclic(|weak: &Weak<Agent>| {
+            let mut tools = setup.tools.clone();
+            if setup.agent_tools {
+                let existing: HashSet<String> = tools.iter().map(|t| t.name().to_string()).collect();
+                if memory.active() && !existing.contains("memory") {
+                    tools.push(Arc::new(crate::tools::MemoryTool { manager: memory.clone() }));
+                }
+                if let Some(store) = &setup.store
+                    && !existing.contains("session_search")
+                {
+                    tools.push(Arc::new(crate::tools::SessionSearchTool { store: store.clone() }));
+                }
+            }
+            let tool_names = tools.iter().map(|t| t.name().to_string()).collect();
+            let agent = Agent {
+                session_id: session_id.clone(),
+                depth,
+                parent_id,
+                route: Mutex::new(route),
+                provider: Mutex::new(provider),
+                context_length: Mutex::new(context_length),
+                tools,
+                tool_names,
+                state: Mutex::new(AgentState::default()),
+                cancel: Mutex::new(CancellationToken::new()),
+                parent_cancel,
+                events: Mutex::new(EventSink::none()),
+                session_state: Arc::new(SessionState::default()),
+                memory,
+                yolo: AtomicBool::new(false),
+                reasoning_effort: Mutex::new(reasoning),
+                max_turns,
+                running: AtomicBool::new(false),
+                compression_lock: tokio::sync::Mutex::new(()),
+                iterations_used: AtomicU32::new(0),
+                weak_self: weak.clone(),
+                setup,
+            };
+            agent.load_existing();
+            agent
+        })
+    }
+
+    fn load_existing(&self) {
+        let Some(store) = &self.setup.store else { return };
+        let Ok(Some(info)) = store.get_session(&self.session_id) else { return };
+        let messages = store.load_messages(&self.session_id).unwrap_or_default();
+        let mut s = self.state.lock().unwrap();
+        s.messages = messages;
+        s.title = info.title.clone();
+        s.title_requested = !info.title.is_empty();
+        s.session_ready = true;
+        s.usage = info.usage;
+        drop(s);
+        self.memory.initialize(&self.session_id);
+    }
+
+    // ── accessors ────────────────────────────────────────────────────────────────────────
+
+    pub fn setup(&self) -> &AgentSetup {
+        &self.setup
+    }
+    pub fn config(&self) -> &Config {
+        &self.setup.config
+    }
+    pub fn route(&self) -> Route {
+        self.route.lock().unwrap().clone()
+    }
+    pub fn provider(&self) -> Arc<dyn Provider> {
+        self.provider.lock().unwrap().clone()
+    }
+    pub fn context_length(&self) -> u64 {
+        *self.context_length.lock().unwrap()
+    }
+    pub fn tools(&self) -> &[Arc<dyn Tool>] {
+        &self.tools
+    }
+    pub fn tool_names(&self) -> &HashSet<String> {
+        &self.tool_names
+    }
+    pub fn tool_schemas(&self) -> Vec<ToolSchema> {
+        self.tools
+            .iter()
+            .map(|t| ToolSchema {
+                name: t.name().into(),
+                description: t.description().into(),
+                parameters: t.parameters(),
+            })
+            .collect()
+    }
+    pub fn messages(&self) -> Vec<Message> {
+        self.state.lock().unwrap().messages.clone()
+    }
+    pub fn message_count(&self) -> usize {
+        self.state.lock().unwrap().messages.len()
+    }
+    pub fn title(&self) -> String {
+        self.state.lock().unwrap().title.clone()
+    }
+    pub fn usage(&self) -> Usage {
+        self.state.lock().unwrap().usage
+    }
+    pub fn compression_count(&self) -> u32 {
+        self.state.lock().unwrap().compression_count
+    }
+    pub fn last_prompt_tokens(&self) -> u64 {
+        self.state.lock().unwrap().last_prompt_tokens
+    }
+    pub fn is_busy(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+    pub fn yolo(&self) -> bool {
+        self.yolo.load(Ordering::SeqCst)
+    }
+    pub fn set_yolo(&self, on: bool) {
+        self.yolo.store(on, Ordering::SeqCst)
+    }
+    pub fn reasoning_effort(&self) -> String {
+        self.reasoning_effort.lock().unwrap().clone()
+    }
+    pub fn set_reasoning_effort(&self, level: &str) {
+        *self.reasoning_effort.lock().unwrap() = level.to_string();
+    }
+    pub fn session_ready(&self) -> bool {
+        self.state.lock().unwrap().session_ready
+    }
+    pub fn system_prompt(&self) -> Option<String> {
+        self.state.lock().unwrap().system_prompt.clone()
+    }
+    fn events(&self) -> EventSink {
+        self.events.lock().unwrap().clone()
+    }
+    pub fn set_events(&self, sink: EventSink) {
+        *self.events.lock().unwrap() = sink;
+    }
+
+    /// The prompt used for tokens estimates and requests; built on first use.
+    pub fn ensure_prompt(&self) -> String {
+        if let Some(p) = self.state.lock().unwrap().system_prompt.clone() {
+            return p;
+        }
+        let built = self.build_prompt();
+        let mut s = self.state.lock().unwrap();
+        s.system_prompt.get_or_insert(built).clone()
+    }
+
+    pub fn prompt_tiers(&self) -> PromptTiers {
+        let route = self.route();
+        let inputs = self.prompt_inputs(&route);
+        prompt::build_tiers(&inputs)
+    }
+
+    fn prompt_inputs<'a>(&'a self, route: &'a Route) -> PromptInputs<'a> {
+        PromptInputs {
+            paths: &self.setup.paths,
+            config: &self.setup.config,
+            platform: &self.setup.platform,
+            tool_names: &self.tool_names,
+            cwd: &self.setup.cwd,
+            model: &route.model,
+            provider: &route.provider,
+            context_length: self.context_length(),
+            memory_block: self.memory.system_prompt_block(),
+            depth: self.depth,
+            profile_name: self.setup.profile_name.clone(),
+            skip_context_files: false,
+            now: None,
+        }
+    }
+
+    fn build_prompt(&self) -> String {
+        let route = self.route();
+        prompt::build_system_prompt(&self.prompt_inputs(&route))
+    }
+
+    pub fn rebuild_system_prompt(&self) {
+        let built = self.build_prompt();
+        self.state.lock().unwrap().system_prompt = Some(built);
+    }
+
+    /// Create the session row and build the system prompt, once.
+    pub fn ensure_session(&self) {
+        self.ensure_prompt();
+        let first = {
+            let mut s = self.state.lock().unwrap();
+            let first = !s.session_ready;
+            s.session_ready = true;
+            first
+        };
+        if first {
+            if let Some(store) = &self.setup.store {
+                let model = self.route().model;
+                if let Err(e) = store.create_session(
+                    &self.session_id,
+                    &self.setup.platform,
+                    &model,
+                    self.parent_id.as_deref(),
+                ) {
+                    tracing::warn!("could not create session {}: {e}", self.session_id);
+                } else if self.depth > 0 {
+                    // A subagent's transcript stays searchable but out of the session list.
+                    if let Err(e) = store.set_hidden(&self.session_id, true) {
+                        tracing::warn!("could not hide subagent session {}: {e}", self.session_id);
+                    }
+                }
+            }
+            self.memory.initialize(&self.session_id);
+        }
+    }
+
+    // ── transcript ───────────────────────────────────────────────────────────────────────
+
+    /// Add a message; durable when this returns.
+    pub fn append_message(&self, message: Message) {
+        let mut s = self.state.lock().unwrap();
+        s.messages.push(message.clone());
+        drop(s);
+        if let Some(store) = &self.setup.store
+            && let Err(e) = store.append_messages(&self.session_id, std::slice::from_ref(&message))
+        {
+            tracing::warn!("could not store a message of {}: {e}", self.session_id);
+        }
+    }
+
+    fn append_and_emit(&self, message: Message) {
+        self.append_message(message.clone());
+        self.events().emit(AgentEvent::Message { message });
+    }
+
+    /// Replace the whole transcript (undo, retry); persisted at once.
+    pub fn replace_messages(&self, messages: Vec<Message>) {
+        let mut s = self.state.lock().unwrap();
+        s.messages = messages.clone();
+        s.epoch += 1;
+        s.last_prompt_tokens = 0;
+        s.anchor_count = 0;
+        let ready = s.session_ready;
+        drop(s);
+        if ready
+            && let Some(store) = &self.setup.store
+            && let Err(e) = store.replace_messages(&self.session_id, &messages)
+        {
+            tracing::warn!("could not rewrite the transcript of {}: {e}", self.session_id);
+        }
+    }
+
+    /// Remove the last user turn and everything after it. Returns the removed user text.
+    pub fn undo(&self) -> Option<String> {
+        let messages = self.messages();
+        let index = messages
+            .iter()
+            .rposition(|m| m.role == Role::User && !is_internal(m) && !messages::is_summary(m))?;
+        let text = messages::user_visible_text(&messages[index]);
+        self.replace_messages(messages[..index].to_vec());
+        Some(text)
+    }
+
+    pub fn set_title(&self, title: &str) -> String {
+        let title: String = title.trim().chars().take(title::MAX_TITLE_CHARS.max(100)).collect();
+        self.ensure_session();
+        self.state.lock().unwrap().title = title.clone();
+        self.state.lock().unwrap().title_requested = true;
+        if let Some(store) = &self.setup.store
+            && let Err(e) = store.set_title(&self.session_id, &title)
+        {
+            tracing::warn!("could not store the title: {e}");
+        }
+        title
+    }
+
+    /// Queue a note for the running turn (delivered after the next tool results).
+    pub fn queue_note(&self, text: &str) {
+        if !text.trim().is_empty() {
+            self.state.lock().unwrap().notes.push(text.trim().to_string());
+        }
+    }
+
+    fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.lock().unwrap().notes)
+    }
+
+    // ── model ────────────────────────────────────────────────────────────────────────────
+
+    /// Use another route from the next turn on; the prompt is rebuilt to name the model.
+    pub fn switch_model(&self, route: Route, provider: Arc<dyn Provider>) {
+        let length = crate::deps::context_length(&self.setup.config, &route, Some(&provider));
+        *self.context_length.lock().unwrap() = length;
+        *self.route.lock().unwrap() = route.clone();
+        *self.provider.lock().unwrap() = provider;
+        {
+            let mut s = self.state.lock().unwrap();
+            for m in s.messages.iter_mut() {
+                m.provider_data = None; // signed by the old model; void for the new one
+            }
+            s.last_prompt_tokens = 0;
+            s.anchor_count = 0;
+        }
+        if self.session_ready() {
+            self.rebuild_system_prompt();
+            if let Some(store) = &self.setup.store {
+                let _ = store.set_model(&self.session_id, &route.model);
+            }
+        }
+    }
+
+    pub fn compress_settings(&self) -> CompressSettings {
+        CompressSettings::from_config(&self.setup.config, self.context_length())
+    }
+
+    /// The prompt size now: anchored to the provider's last number.
+    pub fn estimated_prompt_tokens(&self) -> u64 {
+        let prompt = self.ensure_prompt();
+        let tools = self.tool_schemas();
+        let s = self.state.lock().unwrap();
+        compress::estimate_prompt_tokens(&s.messages, &prompt, &tools, s.last_prompt_tokens, s.anchor_count)
+    }
+
+    // ── interrupt ────────────────────────────────────────────────────────────────────────
+
+    pub fn interrupt(&self) {
+        self.cancel.lock().unwrap().cancel();
+    }
+
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.lock().unwrap().clone()
+    }
+
+    // ── a turn ───────────────────────────────────────────────────────────────────────────
+
+    /// Run one turn. The caller guarantees one turn at a time (`try_begin_turn`).
+    pub fn try_begin_turn(&self) -> bool {
+        self.running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
+    pub fn end_turn(&self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
+
+    /// Run one full turn for `user` (whose text/parts the caller built). Returns how it ended.
+    pub async fn run_turn(&self, user: Message, events: EventSink) -> TurnReport {
+        let report = self.run_turn_inner(user, events).await;
+        // Release the caller's sink so its receiver ends with the turn (a title still being
+        // generated keeps its own clone until it is done).
+        self.set_events(EventSink::none());
+        report
+    }
+
+    async fn run_turn_inner(&self, user: Message, events: EventSink) -> TurnReport {
+        let cancel = match &self.parent_cancel {
+            Some(parent) => parent.child_token(),
+            None => CancellationToken::new(),
+        };
+        *self.cancel.lock().unwrap() = cancel.clone();
+        self.set_events(events);
+        // A /compress started before this turn finishes rewriting history first.
+        drop(self.compression_lock.lock().await);
+        self.iterations_used.store(0, Ordering::SeqCst);
+        self.ensure_session();
+
+        let user_text = user.text().to_string();
+        let mut user = user;
+        let mut extra = Vec::new();
+        if self.memory.active() || self.setup.store.is_some() {
+            let recalled = self.memory.prefetch(&user_text, &self.session_id, self.setup.store.as_deref());
+            if !recalled.is_empty() {
+                extra.push(recalled);
+            }
+            if self.tool_names.contains("memory") {
+                let nudge = self.memory.turn_nudge();
+                if !nudge.is_empty() {
+                    extra.push(nudge);
+                }
+            }
+        }
+        if !extra.is_empty() {
+            let addition = extra.join("\n\n");
+            user.content = Some(messages::append_text(user.text(), &addition));
+            if let Some(parts) = user.parts.as_mut() {
+                parts.push(json!({"type": "text", "text": addition}));
+            }
+        }
+        self.append_message(user);
+
+        let route = self.route();
+        let provider = self.provider();
+        let mut st = TurnState {
+            started: Instant::now(),
+            iteration: 0,
+            api_calls: 0,
+            usage: Usage::default(),
+            response: None,
+            final_response: None,
+            partial_text: String::new(),
+            completed: false,
+            interrupted: false,
+            error: None,
+            exit_reason: String::new(),
+            api_retries: 0,
+            compression_attempts: 0,
+            empty_retries: 0,
+            length_continuations: 0,
+            fallback_index: 0,
+            route,
+            provider,
+            cancel: cancel.clone(),
+        };
+
+        loop {
+            match self.begin_iteration(&mut st).await {
+                Flow::Break => break,
+                Flow::Continue => continue,
+                Flow::Proceed => {}
+            }
+            self.prepare_iteration(&mut st).await;
+            match self.call_model(&mut st).await {
+                Flow::Break => break,
+                Flow::Continue => {
+                    self.refund_iteration();
+                    continue;
+                }
+                Flow::Proceed => {}
+            }
+            match self.normalize_response(&mut st) {
+                Flow::Break => break,
+                Flow::Continue => continue,
+                Flow::Proceed => {}
+            }
+            match self.dispatch_response(&mut st).await {
+                Flow::Break => break,
+                _ => continue,
+            }
+        }
+        self.finalize_turn(st, &user_text).await
+    }
+
+    fn refund_iteration(&self) {
+        let _ = self
+            .iterations_used
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)));
+    }
+
+    async fn begin_iteration(&self, st: &mut TurnState) -> Flow {
+        if st.cancel.is_cancelled() {
+            st.interrupted = true;
+            st.exit_reason = "interrupted".into();
+            return Flow::Break;
+        }
+        if let Some(limit) = self.setup.config.get_f64("agent.run_budget_seconds").filter(|v| *v > 0.0)
+            && st.started.elapsed().as_secs_f64() > limit
+        {
+            return self.wrap_up(st, "time budget").await;
+        }
+        if let Some(limit) = self.max_turns.filter(|v| *v > 0)
+            && self.iterations_used.load(Ordering::SeqCst) >= limit
+        {
+            return self.wrap_up(st, "iteration budget").await;
+        }
+        self.iterations_used.fetch_add(1, Ordering::SeqCst);
+        st.iteration += 1;
+        for note in self.take_notes() {
+            self.append_message(internal_user_message(note));
+        }
+        self.events().emit(AgentEvent::Step { iteration: st.iteration });
+        Flow::Proceed
+    }
+
+    /// The budget is spent: one last call without tools, so the user gets a real status.
+    async fn wrap_up(&self, st: &mut TurnState, reason: &str) -> Flow {
+        st.exit_reason = "budget_exhausted".into();
+        self.append_message(internal_user_message(messages::WRAP_UP_REQUEST.replace("{reason}", reason)));
+        let request = self.build_request(st, false);
+        let sink = self.events();
+        let on_chunk = move |chunk: StreamChunk| {
+            if let StreamChunk::Text(t) = chunk {
+                sink.emit(AgentEvent::Delta { text: t });
+            }
+        };
+        let fallback = messages::WRAP_UP_FALLBACK.replace("{reason}", reason);
+        let provider = st.provider.clone();
+        let text = tokio::select! {
+            r = provider.complete(&request, &on_chunk, &st.cancel) => match r {
+                Ok(resp) => {
+                    self.record_usage(st, resp.usage.as_ref(), &resp.model);
+                    let t = resp.content.unwrap_or_default();
+                    if t.trim().is_empty() { fallback } else { t.trim().to_string() }
+                }
+                Err(e) => {
+                    tracing::warn!("wrap-up call failed: {e}");
+                    fallback
+                }
+            },
+            _ = st.cancel.cancelled() => fallback,
+        };
+        let mut message = Message::assistant(text.clone());
+        message.finish_reason = Some(FinishReason::Stop);
+        self.append_and_emit(message);
+        st.final_response = Some(format!("{}{}", st.partial_text, text));
+        Flow::Break
+    }
+
+    /// Compress before calling the model when the conversation is already near the window.
+    async fn prepare_iteration(&self, st: &mut TurnState) {
+        let settings = self.compress_settings();
+        if !settings.enabled || st.compression_attempts >= settings.max_attempts {
+            return;
+        }
+        if settings.should_compress(self.estimated_prompt_tokens()) {
+            st.compression_attempts += 1;
+            self.compress_now(None, "threshold", &st.cancel).await;
+        }
+    }
+
+    fn build_request(&self, st: &TurnState, with_tools: bool) -> ChatRequest {
+        let prompt = self.ensure_prompt();
+        let history = self.messages();
+        let mut messages = Vec::with_capacity(history.len() + 1);
+        messages.push(Message::system(prompt));
+        for mut m in messages::sanitize_for_api(&history) {
+            if m.role == Role::Tool
+                && let Some(c) = &m.content
+            {
+                m.content = Some(messages::compact_tool_result(c));
+            }
+            messages.push(m);
+        }
+        let config = &self.setup.config;
+        let params = RequestParams {
+            max_tokens: config.get_u64("model.max_tokens").filter(|v| *v > 0),
+            temperature: None,
+            reasoning_effort: self.reasoning_effort(),
+            show_reasoning: config.get_bool("display.show_reasoning", false),
+            session_id: self.session_id.clone(),
+            timeout_secs: config.get_f64("agent.api_timeout").filter(|v| *v > 0.0).unwrap_or(600.0),
+            extra_body: Default::default(),
+        };
+        ChatRequest {
+            model: st.route.model.clone(),
+            messages,
+            tools: if with_tools { self.tool_schemas() } else { Vec::new() },
+            params,
+        }
+    }
+
+    fn record_usage(&self, st: &mut TurnState, usage: Option<&Usage>, model: &str) {
+        let Some(usage) = usage else { return };
+        st.usage.add(usage);
+        {
+            let mut s = self.state.lock().unwrap();
+            s.usage.add(usage);
+            if usage.prompt_tokens() > 0 {
+                s.last_prompt_tokens = usage.prompt_tokens();
+                s.anchor_count = s.messages.len();
+            }
+        }
+        if let Some(store) = &self.setup.store
+            && let Err(e) = store.add_usage(&self.session_id, usage)
+        {
+            tracing::warn!("could not store usage: {e}");
+        }
+        let model = if model.is_empty() { st.route.model.clone() } else { model.to_string() };
+        self.events().emit(AgentEvent::Usage { usage: *usage, model });
+    }
+
+    async fn call_model(&self, st: &mut TurnState) -> Flow {
+        loop {
+            let request = self.build_request(st, true);
+            let sink = self.events();
+            let on_chunk = move |chunk: StreamChunk| match chunk {
+                StreamChunk::Text(t) => sink.emit(AgentEvent::Delta { text: t }),
+                StreamChunk::Reasoning(t) => sink.emit(AgentEvent::Reasoning { text: t }),
+                StreamChunk::ResponseStart => sink.emit(AgentEvent::ResponseStart),
+                StreamChunk::ToolCallStart { .. } => {}
+            };
+            let provider = st.provider.clone();
+            let result = tokio::select! {
+                r = provider.complete(&request, &on_chunk, &st.cancel) => r,
+                _ = st.cancel.cancelled() => Err(ProviderError::Cancelled),
+            };
+            match result {
+                Ok(response) => {
+                    st.api_calls += 1;
+                    st.api_retries = 0;
+                    self.record_usage(st, response.usage.as_ref(), &response.model.clone());
+                    st.response = Some(response);
+                    return Flow::Proceed;
+                }
+                Err(error) => {
+                    if matches!(error, ProviderError::Cancelled) || st.cancel.is_cancelled() {
+                        st.interrupted = true;
+                        st.exit_reason = "interrupted".into();
+                        return Flow::Break;
+                    }
+                    tracing::warn!("model call failed: {error}");
+                    match self.recover(st, &error).await {
+                        Recovery::Retry => continue,
+                        Recovery::Restart => return Flow::Continue,
+                        Recovery::Fail => {
+                            if st.cancel.is_cancelled() {
+                                st.interrupted = true;
+                                st.exit_reason = "interrupted".into();
+                            } else {
+                                st.error = Some(user_message_text(&error));
+                                st.exit_reason = "api_error".into();
+                            }
+                            return Flow::Break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn recover(&self, st: &mut TurnState, error: &ProviderError) -> Recovery {
+        let settings = self.compress_settings();
+        if matches!(error, ProviderError::ContextTooLong(_)) {
+            if settings.enabled && st.compression_attempts < settings.max_attempts {
+                st.compression_attempts += 1;
+                if let Compression::Changed { .. } =
+                    self.compress_now(None, "context_too_long", &st.cancel).await
+                {
+                    return Recovery::Restart;
+                }
+            }
+            return Recovery::Fail;
+        }
+        let max_retries = self.setup.config.get_u64("agent.api_max_retries").unwrap_or(3) as u32;
+        if error.is_retryable() && st.api_retries < max_retries {
+            st.api_retries += 1;
+            let retry_after = match error {
+                ProviderError::Http { retry_after, .. } => *retry_after,
+                _ => None,
+            };
+            let delay = backoff(st.api_retries, retry_after);
+            self.events().status(
+                StatusKind::Retry,
+                format!(
+                    "{} - retrying in {:.0}s ({}/{})",
+                    user_message_text(error),
+                    delay,
+                    st.api_retries,
+                    max_retries
+                ),
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs_f64(delay)) => return Recovery::Retry,
+                _ = st.cancel.cancelled() => return Recovery::Fail,
+            }
+        }
+        if should_fallback(error) {
+            let fallbacks = self.setup.source.fallbacks();
+            while st.fallback_index < fallbacks.len() {
+                let candidate = fallbacks[st.fallback_index].clone();
+                st.fallback_index += 1;
+                if candidate.provider == st.route.provider && candidate.model == st.route.model {
+                    continue;
+                }
+                match self.setup.source.build(&candidate) {
+                    Ok(provider) => {
+                        self.events().status(
+                            StatusKind::Fallback,
+                            format!(
+                                "{} - falling back to {} via {}",
+                                user_message_text(error),
+                                candidate.model,
+                                candidate.provider
+                            ),
+                        );
+                        st.route = candidate;
+                        st.provider = provider;
+                        st.api_retries = 0;
+                        return Recovery::Retry;
+                    }
+                    Err(e) => tracing::warn!("fallback {} unusable: {e}", candidate.provider),
+                }
+            }
+        }
+        Recovery::Fail
+    }
+
+    fn normalize_response(&self, st: &mut TurnState) -> Flow {
+        let response = st.response.clone().expect("a response");
+        let text = response.content.clone().unwrap_or_default();
+        let text = text.trim();
+        if response.tool_calls.is_empty()
+            && text.is_empty()
+            && response.finish_reason == FinishReason::ContentFilter
+        {
+            let notice = if response.refusal.trim().is_empty() {
+                REFUSAL_TEXT.to_string()
+            } else {
+                format!("(The model declined to respond to this request. {})", response.refusal.trim())
+            };
+            let mut m = Message::assistant(notice.clone());
+            m.finish_reason = Some(FinishReason::ContentFilter);
+            self.append_and_emit(m);
+            st.final_response = Some(format!("{}{}", st.partial_text, notice));
+            st.error = Some("refusal".into());
+            st.exit_reason = "refusal".into();
+            return Flow::Break;
+        }
+        if response.tool_calls.is_empty() && text.is_empty() {
+            if st.empty_retries < MAX_EMPTY_RETRIES {
+                st.empty_retries += 1;
+                self.refund_iteration();
+                self.events().status(
+                    StatusKind::Retry,
+                    format!(
+                        "empty response from the model, retrying ({}/{})",
+                        st.empty_retries, MAX_EMPTY_RETRIES
+                    ),
+                );
+                return Flow::Continue;
+            }
+            let mut m = Message::assistant(EMPTY_RESPONSE_TEXT);
+            m.finish_reason = Some(FinishReason::Stop);
+            self.append_and_emit(m);
+            st.final_response = Some(format!("{}{}", st.partial_text, EMPTY_RESPONSE_TEXT));
+            st.error = Some("empty_response".into());
+            st.exit_reason = "empty_response".into();
+            return Flow::Break;
+        }
+        if response.finish_reason == FinishReason::Length
+            && response.tool_calls.is_empty()
+            && st.length_continuations < MAX_LENGTH_CONTINUATIONS
+        {
+            st.length_continuations += 1;
+            st.partial_text.push_str(response.content.as_deref().unwrap_or(""));
+            self.append_and_emit(response.to_assistant_message());
+            self.append_message(internal_user_message(messages::CONTINUE_REQUEST));
+            self.events().status(StatusKind::Warning, "response hit the output limit, continuing");
+            return Flow::Continue;
+        }
+        Flow::Proceed
+    }
+
+    async fn dispatch_response(&self, st: &mut TurnState) -> Flow {
+        let response = st.response.take().expect("a response");
+        if !response.tool_calls.is_empty() {
+            if response.finish_reason == FinishReason::Length {
+                self.events().status(
+                    StatusKind::Warning,
+                    "the response hit the output limit while writing a tool call",
+                );
+            }
+            self.append_and_emit(response.to_assistant_message());
+            let results = self.run_tool_round(st, &response.tool_calls).await;
+            for r in results {
+                self.append_and_emit(r);
+            }
+            for notice in self.round_notices() {
+                self.append_message(internal_user_message(notice));
+            }
+            if st.cancel.is_cancelled() {
+                st.interrupted = true;
+                st.exit_reason = "interrupted".into();
+                return Flow::Break;
+            }
+            return Flow::Continue;
+        }
+        let text = response.content.clone().unwrap_or_default();
+        self.append_and_emit(response.to_assistant_message());
+        st.final_response = Some(format!("{}{}", st.partial_text, text));
+        st.completed = true;
+        st.exit_reason = "completed".into();
+        Flow::Break
+    }
+
+    /// Notes that arrived meanwhile and a warning that the budget is nearly spent follow
+    /// the tool results, each as a message of its own.
+    fn round_notices(&self) -> Vec<String> {
+        let mut notices = self.take_notes();
+        if let Some(limit) = self.max_turns.filter(|v| *v > 0) {
+            let remaining = limit.saturating_sub(self.iterations_used.load(Ordering::SeqCst));
+            if remaining <= (limit / 10).max(1) {
+                notices.push(format!(
+                    "[BUDGET: {remaining} tool-calling iteration(s) left in this turn. Wrap up and give the user your answer.]"
+                ));
+            }
+        }
+        notices
+    }
+
+    // ── tools ────────────────────────────────────────────────────────────────────────────
+
+    fn find_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools.iter().find(|t| t.name() == name).cloned()
+    }
+
+    fn approval_mode(&self) -> String {
+        if self.yolo() || self.setup.config.get_str("approvals.mode") == "off" {
+            "off".into()
+        } else {
+            "on".into()
+        }
+    }
+
+    fn tool_context(&self, call_id: &str, cancel: &CancellationToken) -> ToolContext {
+        let max_depth =
+            self.setup.config.get_u64("delegation.max_spawn_depth").filter(|v| *v > 0).unwrap_or(1) as u32;
+        let delegator: Option<Arc<dyn Delegator>> = if self.depth < max_depth {
+            Some(Arc::new(crate::delegation::AgentDelegator { parent: self.weak_self.clone() }))
+        } else {
+            None
+        };
+        ToolContext {
+            session_id: self.session_id.clone(),
+            task_id: self.session_id.clone(),
+            tool_call_id: call_id.to_string(),
+            platform: self.setup.platform.clone(),
+            cwd: self.setup.cwd.clone(),
+            paths: self.setup.paths.clone(),
+            config: self.setup.config.clone(),
+            approver: self.setup.approver.clone(),
+            events: self.events(),
+            cancel: cancel.clone(),
+            approval_mode: self.approval_mode(),
+            delegator,
+            depth: self.depth,
+            session_state: self.session_state.clone(),
+        }
+    }
+
+    async fn run_one(
+        &self,
+        call: &ToolCall,
+        args: &Result<Map<String, Value>, String>,
+        cancel: &CancellationToken,
+    ) -> String {
+        let args = match args {
+            Err(e) => return tool_error(e),
+            Ok(a) => Value::Object(a.clone()),
+        };
+        if cancel.is_cancelled() {
+            return messages::cancelled_result();
+        }
+        let events = self.events();
+        events.emit(AgentEvent::ToolStart {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            args: args.clone(),
+        });
+        let started = Instant::now();
+        let result = match self.find_tool(&call.name) {
+            None => tool_error(format!("Unknown tool: {}", call.name)),
+            Some(tool) => {
+                let ctx = self.tool_context(&call.id, cancel);
+                tokio::select! {
+                    r = tool.call(args.clone(), &ctx) => r,
+                    _ = cancel.cancelled() => tool_error(TOOL_INTERRUPTED),
+                }
+            }
+        };
+        let result = crate::deps::truncate_output(&result, &self.setup.config);
+        events.emit(AgentEvent::ToolComplete {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            args,
+            result: result.clone(),
+            seconds: started.elapsed().as_secs_f64(),
+        });
+        result
+    }
+
+    /// Run one round of tool calls; results come back in the model's order. A batch runs
+    /// in parallel only when every call is a known read-only tool with valid arguments.
+    async fn run_tool_round(&self, st: &TurnState, calls: &[ToolCall]) -> Vec<Message> {
+        let parsed: Vec<ParsedCall> = calls
+            .iter()
+            .map(|c| {
+                let args = if c.cut_off {
+                    Err(CUT_OFF_ERROR.to_string())
+                } else {
+                    messages::parse_tool_arguments(&c.arguments)
+                };
+                (c.clone(), args)
+            })
+            .collect();
+        let parallel = parsed.len() >= 2
+            && parsed
+                .iter()
+                .all(|(c, a)| a.is_ok() && self.find_tool(&c.name).is_some_and(|t| t.read_only()));
+        let cancel = st.cancel.clone();
+        let results: Vec<String> = if parallel {
+            let workers =
+                self.setup.config.get_u64("agent.max_tool_workers").filter(|v| *v > 0).unwrap_or(8) as usize;
+            let futs: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + '_>>> =
+                parsed.iter().map(|(c, a)| Box::pin(self.run_one(c, a, &cancel)) as _).collect();
+            futures::stream::iter(futs).buffered(workers.min(parsed.len())).collect().await
+        } else {
+            let mut out = Vec::with_capacity(parsed.len());
+            for (c, a) in &parsed {
+                out.push(self.run_one(c, a, &cancel).await);
+            }
+            out
+        };
+        parsed.into_iter().zip(results).map(|((c, _), r)| Message::tool_result(c.id, c.name, r)).collect()
+    }
+
+    // ── finishing ────────────────────────────────────────────────────────────────────────
+
+    /// Give every unanswered tool call a result, so the stored transcript is always one a
+    /// provider accepts on the next turn.
+    fn close_open_tool_calls(&self) {
+        let messages = self.messages();
+        let mut answered: HashSet<String> =
+            messages.iter().filter(|m| m.role == Role::Tool).filter_map(|m| m.tool_call_id.clone()).collect();
+        for m in &messages {
+            for c in &m.tool_calls {
+                if answered.insert(c.id.clone()) {
+                    self.append_message(Message::tool_result(
+                        c.id.clone(),
+                        c.name.clone(),
+                        messages::interrupted_result(),
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn finalize_turn(&self, st: TurnState, user_text: &str) -> TurnReport {
+        self.close_open_tool_calls();
+        let final_text = match st.final_response.clone() {
+            Some(t) => t,
+            None if st.error.is_some() && !st.interrupted => {
+                if st.partial_text.is_empty() {
+                    format!("The model call failed: {}", st.error.clone().unwrap_or_default())
+                } else {
+                    st.partial_text.clone()
+                }
+            }
+            None => st.partial_text.clone(),
+        };
+        if st.completed {
+            self.maybe_generate_title(user_text).await;
+        }
+        let error = match st.exit_reason.as_str() {
+            "refusal" | "empty_response" => None,
+            _ => st.error.clone(),
+        };
+        TurnReport {
+            final_text,
+            completed: st.completed,
+            interrupted: st.interrupted,
+            error,
+            exit_reason: st.exit_reason,
+            usage: st.usage,
+            iterations: st.iteration,
+            api_calls: st.api_calls,
+        }
+    }
+
+    /// After the first completed exchange: a title from the model (or the user's words).
+    async fn maybe_generate_title(&self, user_text: &str) {
+        if self.depth > 0 {
+            return;
+        }
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.title_requested || !s.title.is_empty() {
+                return;
+            }
+            s.title_requested = true;
+        }
+        let user_text = crate::memory::strip_turn_context(user_text);
+        let route = self.route();
+        if route.api_mode == "mock" || !self.setup.config.get_bool("title.enabled", true) {
+            self.store_title(&title::fallback_title(&user_text));
+            return;
+        }
+        let Some(agent) = self.weak_self.upgrade() else { return };
+        tokio::spawn(async move {
+            let provider = agent.provider();
+            let request = ChatRequest {
+                model: agent.route().model,
+                messages: vec![Message::user(title::title_prompt(&user_text))],
+                tools: Vec::new(),
+                params: RequestParams { max_tokens: Some(40), timeout_secs: 30.0, ..Default::default() },
+            };
+            let cancel = CancellationToken::new();
+            let noop = |_c: StreamChunk| {};
+            let raw =
+                tokio::time::timeout(Duration::from_secs(30), provider.complete(&request, &noop, &cancel))
+                    .await;
+            let title = match raw {
+                Ok(Ok(r)) => title::clean_title(r.content.as_deref().unwrap_or("")),
+                _ => String::new(),
+            };
+            let title = if title.is_empty() { title::fallback_title(&user_text) } else { title };
+            // A /title or /new meanwhile wins.
+            if agent.state.lock().unwrap().title.is_empty() {
+                agent.store_title(&title);
+            }
+        });
+    }
+
+    fn store_title(&self, title: &str) {
+        self.state.lock().unwrap().title = title.to_string();
+        if let Some(store) = &self.setup.store
+            && let Err(e) = store.set_title(&self.session_id, title)
+        {
+            tracing::warn!("could not store session title: {e}");
+        }
+        self.events().status(StatusKind::Title, title);
+    }
+
+    // ── compression ──────────────────────────────────────────────────────────────────────
+
+    /// `/compress`: refuses (`Busy`) while a turn or another compression runs.
+    pub async fn compress_between_turns(&self, focus: Option<&str>) -> Compression {
+        if self.is_busy() {
+            return Compression::Busy;
+        }
+        let Ok(_guard) = self.compression_lock.try_lock() else { return Compression::Busy };
+        let cancel = CancellationToken::new();
+        self.compress_now(focus, "manual", &cancel).await
+    }
+
+    /// Shrink the transcript now. What was appended while the summariser ran is kept after
+    /// the compressed history; when the transcript was rewritten meanwhile, nothing changes.
+    pub async fn compress_now(
+        &self,
+        focus: Option<&str>,
+        reason: &str,
+        cancel: &CancellationToken,
+    ) -> Compression {
+        let (before, epoch) = {
+            let s = self.state.lock().unwrap();
+            (s.messages.clone(), s.epoch)
+        };
+        let events = self.events();
+        events.status(StatusKind::Compressing, format!("compressing context ({reason})"));
+        let settings = self.compress_settings();
+        let provider = self.provider();
+        let model = self.route().model;
+        let summarize = |prompt: String| {
+            let provider = provider.clone();
+            let model = model.clone();
+            let cancel = cancel.clone();
+            async move {
+                let request = ChatRequest {
+                    model,
+                    messages: vec![Message::user(prompt)],
+                    tools: Vec::new(),
+                    params: RequestParams { max_tokens: Some(4000), ..Default::default() },
+                };
+                let noop = |_c: StreamChunk| {};
+                tokio::select! {
+                    r = provider.complete(&request, &noop, &cancel) => match r {
+                        Ok(resp) => Ok(resp.content.unwrap_or_default()),
+                        Err(e) => Err(e.to_string()),
+                    },
+                    _ = cancel.cancelled() => Err("interrupted".to_string()),
+                }
+            }
+        };
+        let Some(mut after) = compress::compress(&before, &settings, focus, summarize).await else {
+            events.status(StatusKind::Compressed, "nothing to compress yet");
+            return Compression::Nothing;
+        };
+        if cancel.is_cancelled() {
+            events.status(StatusKind::Compressed, "compression interrupted; nothing was changed");
+            return Compression::Nothing;
+        }
+        let todo = self.todo_note();
+        if !todo.is_empty()
+            && let Some(m) = after.iter_mut().find(|m| messages::is_summary(m))
+        {
+            m.content = Some(format!("{}\n\n{todo}", m.text()));
+        }
+        for m in after.iter_mut() {
+            m.provider_data = None; // the kept messages follow a different prefix now
+        }
+        let installed = {
+            let mut s = self.state.lock().unwrap();
+            if s.epoch != epoch || s.messages.len() < before.len() {
+                None
+            } else {
+                let arrived = s.messages[before.len()..].to_vec();
+                let mut rewritten = after.clone();
+                rewritten.extend(arrived);
+                s.messages = rewritten.clone();
+                s.epoch += 1;
+                s.last_prompt_tokens = 0;
+                s.anchor_count = 0;
+                s.compression_count += 1;
+                Some((rewritten, s.session_ready))
+            }
+        };
+        let Some((rewritten, ready)) = installed else {
+            events.status(
+                StatusKind::Compressed,
+                "the conversation changed while compressing; nothing was changed",
+            );
+            return Compression::Conflict;
+        };
+        if ready
+            && let Some(store) = &self.setup.store
+            && let Err(e) = store.replace_messages(&self.session_id, &rewritten)
+        {
+            tracing::warn!("could not store the compressed transcript: {e}");
+        }
+        self.rebuild_system_prompt();
+        events.status(
+            StatusKind::Compressed,
+            format!("context compressed: {} messages -> {}", before.len(), after.len()),
+        );
+        Compression::Changed { before: before.len(), after: rewritten.len() }
+    }
+
+    fn todo_note(&self) -> String {
+        clite_tools::todo_format_active(&self.session_state)
+    }
+
+    // ── delegation ───────────────────────────────────────────────────────────────────────
+
+    /// A child agent: own history, depth + 1, restricted tools, cancelled with this one.
+    pub(crate) fn spawn_child(
+        &self,
+        route: Route,
+        provider: Arc<dyn Provider>,
+        tools: Vec<Arc<dyn Tool>>,
+        max_iterations: u32,
+    ) -> Arc<Agent> {
+        let mut setup = self.setup.clone();
+        setup.tools = tools;
+        setup.agent_tools = false;
+        setup.memory = None;
+        setup.max_turns = Some(max_iterations);
+        let child = Self::build(
+            setup,
+            None,
+            route,
+            provider,
+            self.depth + 1,
+            Some(self.session_id.clone()),
+            Some(self.cancel_token()),
+        );
+        child.set_yolo(self.yolo());
+        child
+    }
+}
+
+pub fn new_session_id() -> String {
+    let now = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let short = uuid::Uuid::new_v4().simple().to_string();
+    format!("{now}_{}", &short[..6])
+}

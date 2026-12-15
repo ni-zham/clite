@@ -1,0 +1,30 @@
+[package]
+name = "clite-agent"
+description = "Agent loop, context compression, delegation and the session runtime for clite-rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clite-core.workspace = true
+clite-providers.workspace = true
+clite-tools.workspace = true
+clite-state.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

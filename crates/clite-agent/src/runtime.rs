@@ -1,0 +1,519 @@
+//! `Runtime`: one conversation session, shared by the TUI and the CLI
+//! (mirrors `clite/runtime/session.py` ChatSession + `runtime/slash.py`).
+//!
+//! All methods take `&self`: the runtime is shared as `Arc<Runtime>` between the UI task and
+//! the task running a turn. Only one turn runs at a time (`run_turn` holds the turn lock);
+//! `interrupt` may be called from anywhere at any time.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+
+use clite_core::{Approver, Config, EventSink, Message, Paths, Usage};
+use clite_state::SessionInfo;
+use serde_json::Value;
+
+use crate::agent::{Agent, AgentSetup, DefaultProviderSource, ProviderSource, TurnReport};
+use crate::memory::{FileMemory, MemoryApi};
+use crate::messages::{is_internal, user_visible_text};
+use crate::store::Store;
+
+#[derive(Clone)]
+pub struct RuntimeOptions {
+    pub paths: Paths,
+    pub config: Config,
+    /// "tui", "cli", "batch" ...
+    pub platform: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub toolsets: Option<Vec<String>>,
+    pub cwd: Option<PathBuf>,
+    /// --yolo: approval mode "off" (hardline refusals still apply).
+    pub yolo: bool,
+    /// Resume this session id instead of starting a new one.
+    pub resume: Option<String>,
+    pub max_turns: Option<u32>,
+}
+
+/// How a turn ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnOutcome {
+    pub final_text: String,
+    pub interrupted: bool,
+    /// Set when the turn failed (provider error after retries ...); shown to the user.
+    pub error: Option<String>,
+    pub usage: Usage,
+    pub iterations: u32,
+}
+
+/// Something the surface should do after a slash command.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SlashAction {
+    /// Send this text as a user message (e.g. /retry).
+    Submit(String),
+    /// A fresh session was started (refresh title / transcript).
+    NewSession,
+    /// Another session was loaded (redraw transcript from `history()`).
+    Resumed,
+    Quit,
+    /// Copy this text to the clipboard.
+    Clipboard(String),
+    /// Interrupt the running turn.
+    Stop,
+    /// Queue this text to run after the current turn.
+    Queue(String),
+    /// Clear the screen / transcript view.
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SlashResult {
+    pub text: String,
+    pub action: Option<SlashAction>,
+    /// Structured data for pickers (`/model` list, `/sessions` list ...).
+    pub data: Value,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlashCommandInfo {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub args_hint: &'static str,
+    pub help: &'static str,
+    /// May run while a turn is running (read-only commands, /stop, /queue).
+    pub busy_allowed: bool,
+}
+
+/// Context-window usage for the status bar.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ContextUsage {
+    pub used_tokens: u64,
+    pub window_tokens: u64,
+}
+
+/// One todo item (the `todo` tool's list).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TodoItem {
+    pub id: String,
+    pub content: String,
+    /// pending | in_progress | completed | cancelled
+    pub status: String,
+}
+
+/// The pieces a runtime is built from. `Runtime::new` resolves them from config;
+/// `Runtime::with_parts` takes them as given (tests, embedding).
+pub struct RuntimeParts {
+    pub route: clite_providers::Route,
+    pub provider: Arc<dyn clite_core::Provider>,
+    pub source: Arc<dyn ProviderSource>,
+    pub store: Option<Arc<dyn Store>>,
+    pub memory: Option<Arc<dyn MemoryApi>>,
+    pub tools: Vec<Arc<dyn clite_core::Tool>>,
+}
+
+pub struct Runtime {
+    pub(crate) options: RuntimeOptions,
+    pub(crate) approver: Arc<dyn Approver>,
+    pub(crate) config: RwLock<Config>,
+    pub(crate) store: Option<Arc<dyn Store>>,
+    pub(crate) memory: Option<Arc<dyn MemoryApi>>,
+    pub(crate) source: Arc<dyn ProviderSource>,
+    pub(crate) tools: Vec<Arc<dyn clite_core::Tool>>,
+    pub(crate) agent: RwLock<Arc<Agent>>,
+    pub(crate) cwd: PathBuf,
+    pub(crate) pending_images: Mutex<Vec<Value>>,
+    pub(crate) tool_progress: Mutex<Option<String>>,
+}
+
+fn profile_name(paths: &Paths) -> String {
+    let root = Paths::default_root();
+    match paths.home.strip_prefix(root.join("profiles")) {
+        Ok(rest) => rest.to_string_lossy().to_string(),
+        Err(_) => "default".to_string(),
+    }
+}
+
+impl Runtime {
+    pub async fn new(options: RuntimeOptions, approver: Arc<dyn Approver>) -> anyhow::Result<Arc<Self>> {
+        let paths = options.paths.clone();
+        paths.ensure()?;
+        let mut config = options.config.clone();
+        if let Some(toolsets) = &options.toolsets {
+            config.set(
+                "toolsets",
+                serde_yaml::Value::Sequence(
+                    toolsets.iter().map(|t| serde_yaml::Value::String(t.clone())).collect(),
+                ),
+            );
+        }
+        let route = clite_providers::resolve_route(
+            &paths,
+            &config,
+            options.provider.as_deref(),
+            options.model.as_deref(),
+        )?;
+        let provider = clite_providers::build_provider(&paths, &config, &route)?;
+        let store: Arc<dyn Store> = Arc::new(clite_state::SessionDb::open(&paths.state_db())?);
+        let memory: Option<Arc<dyn MemoryApi>> = if config.get_bool("memory.memory_enabled", true)
+            || config.get_bool("memory.user_profile_enabled", true)
+        {
+            Some(Arc::new(FileMemory::open(
+                &paths.memories_dir(),
+                config.get_u64("memory.memory_char_limit").unwrap_or(2200) as usize,
+                config.get_u64("memory.user_char_limit").unwrap_or(1375) as usize,
+            )))
+        } else {
+            None
+        };
+        let tools = clite_tools::enabled_tools(&config, &clite_tools::builtin_tools());
+        let source: Arc<dyn ProviderSource> =
+            Arc::new(DefaultProviderSource { paths: paths.clone(), config: Arc::new(config.clone()) });
+        let mut options = options;
+        options.config = config;
+        Self::with_parts(
+            options,
+            approver,
+            RuntimeParts { route, provider, source, store: Some(store), memory, tools },
+        )
+    }
+
+    /// Build from explicit parts.
+    pub fn with_parts(
+        options: RuntimeOptions,
+        approver: Arc<dyn Approver>,
+        parts: RuntimeParts,
+    ) -> anyhow::Result<Arc<Self>> {
+        let config = options.config.clone();
+        let cwd = options
+            .cwd
+            .clone()
+            .or_else(|| Some(config.get_str("terminal.cwd")).filter(|c| !c.is_empty()).map(PathBuf::from))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let cwd = cwd.canonicalize().unwrap_or(cwd);
+        let session_id = match &options.resume {
+            Some(needle) => {
+                let store =
+                    parts.store.as_ref().ok_or_else(|| anyhow::anyhow!("no session store to resume from"))?;
+                match store.resolve_session(needle)? {
+                    Some(id) => Some(id),
+                    None => anyhow::bail!("no session matches {needle:?}; see `clite-rust sessions list`"),
+                }
+            }
+            None => None,
+        };
+        let runtime = Runtime {
+            approver: approver.clone(),
+            config: RwLock::new(config),
+            store: parts.store,
+            memory: parts.memory,
+            source: parts.source,
+            tools: parts.tools,
+            agent: RwLock::new(Arc::clone(&placeholder_agent())),
+            cwd,
+            pending_images: Mutex::new(Vec::new()),
+            tool_progress: Mutex::new(None),
+            options,
+        };
+        let agent = runtime.make_agent(session_id, parts.route, parts.provider);
+        agent.set_yolo(runtime.options.yolo);
+        *runtime.agent.write().unwrap() = agent;
+        Ok(Arc::new(runtime))
+    }
+
+    pub(crate) fn setup(&self) -> AgentSetup {
+        AgentSetup {
+            paths: self.options.paths.clone(),
+            config: Arc::new(self.config.read().unwrap().clone()),
+            platform: self.options.platform.clone(),
+            cwd: self.cwd.clone(),
+            approver: self.approver.clone(),
+            source: self.source.clone(),
+            store: self.store.clone(),
+            memory: self.memory.clone(),
+            tools: self.tools.clone(),
+            agent_tools: true,
+            max_turns: self.options.max_turns,
+            profile_name: profile_name(&self.options.paths),
+        }
+    }
+
+    pub(crate) fn make_agent(
+        &self,
+        session_id: Option<String>,
+        route: clite_providers::Route,
+        provider: Arc<dyn clite_core::Provider>,
+    ) -> Arc<Agent> {
+        Agent::new(self.setup(), session_id, route, provider)
+    }
+
+    /// Replace the conversation (keeping the model, yolo and reasoning effort).
+    pub(crate) fn replace_agent(&self, session_id: Option<String>) -> Arc<Agent> {
+        let old = self.agent();
+        let agent = self.make_agent(session_id, old.route(), old.provider());
+        agent.set_yolo(old.yolo());
+        agent.set_reasoning_effort(&old.reasoning_effort());
+        *self.agent.write().unwrap() = agent.clone();
+        agent
+    }
+
+    /// The agent of the current conversation.
+    pub fn agent(&self) -> Arc<Agent> {
+        self.agent.read().unwrap().clone()
+    }
+
+    /// The session store, when there is one.
+    pub fn store(&self) -> Option<Arc<dyn Store>> {
+        self.store.clone()
+    }
+
+    /// All slash commands, for /help and the TUI picker.
+    pub fn slash_commands() -> &'static [SlashCommandInfo] {
+        crate::slash::COMMANDS
+    }
+    pub fn session_id(&self) -> String {
+        self.agent().session_id.clone()
+    }
+    pub fn title(&self) -> String {
+        self.agent().title()
+    }
+    pub fn model(&self) -> String {
+        self.agent().route().model
+    }
+    pub fn provider(&self) -> String {
+        self.agent().route().provider
+    }
+    pub fn cwd(&self) -> PathBuf {
+        self.cwd.clone()
+    }
+    pub fn paths(&self) -> Paths {
+        self.options.paths.clone()
+    }
+    pub fn platform(&self) -> String {
+        self.options.platform.clone()
+    }
+    pub fn is_busy(&self) -> bool {
+        self.agent().is_busy()
+    }
+    pub fn yolo(&self) -> bool {
+        self.agent().yolo()
+    }
+    /// How much tool progress the surface should show (`display.tool_progress`, or `/verbose`).
+    pub fn tool_progress(&self) -> String {
+        if let Some(level) = self.tool_progress.lock().unwrap().clone() {
+            return level;
+        }
+        let level = self.config.read().unwrap().get_str("display.tool_progress");
+        if level.is_empty() { "all".into() } else { level }
+    }
+
+    /// Run one user turn to completion, streaming events to `events`.
+    /// Errors only for misuse (already busy); model/tool failures come back in `TurnOutcome.error`.
+    pub async fn run_turn(&self, input: String, events: EventSink) -> anyhow::Result<TurnOutcome> {
+        let report = self.run_turn_report(input, events).await?;
+        Ok(TurnOutcome {
+            final_text: report.final_text,
+            interrupted: report.interrupted,
+            error: report.error,
+            usage: report.usage,
+            iterations: report.iterations,
+        })
+    }
+
+    /// `run_turn` with the full report (whether the turn completed, why it ended).
+    pub async fn run_turn_report(&self, input: String, events: EventSink) -> anyhow::Result<TurnReport> {
+        let agent = self.agent();
+        if !agent.try_begin_turn() {
+            anyhow::bail!("a turn is already running for this session; interrupt it or wait");
+        }
+        let images: Vec<Value> = std::mem::take(&mut *self.pending_images.lock().unwrap());
+        let mut message = Message::user(input.clone());
+        if !images.is_empty() {
+            let mut parts = vec![serde_json::json!({"type": "text", "text": input})];
+            parts.extend(images);
+            message.parts = Some(parts);
+        }
+        struct EndTurn(Arc<Agent>);
+        impl Drop for EndTurn {
+            fn drop(&mut self) {
+                self.0.end_turn();
+            }
+        }
+        let guard = EndTurn(agent.clone());
+        let report = agent.run_turn(message, events).await;
+        drop(guard);
+        Ok(report)
+    }
+
+    /// Interrupt the running turn (no-op when idle).
+    pub fn interrupt(&self) {
+        let agent = self.agent();
+        if agent.is_busy() {
+            agent.interrupt();
+        }
+    }
+
+    /// Run a slash command line ("/model gpt-4o"). Commands not `busy_allowed` refuse while busy
+    /// with `is_error` and a plain sentence.
+    pub async fn slash(&self, line: &str) -> SlashResult {
+        crate::slash::dispatch(self, line).await
+    }
+
+    /// The visible transcript (no system prompt, no notes the agent wrote to itself).
+    pub fn history(&self) -> Vec<Message> {
+        self.agent()
+            .messages()
+            .into_iter()
+            .filter(|m| m.role != clite_core::Role::System && !is_internal(m))
+            .map(|mut m| {
+                if m.role == clite_core::Role::User {
+                    m.content = Some(user_visible_text(&m));
+                }
+                m
+            })
+            .collect()
+    }
+    pub fn usage(&self) -> Usage {
+        self.agent().usage()
+    }
+    pub fn context_usage(&self) -> ContextUsage {
+        let agent = self.agent();
+        let used = match agent.last_prompt_tokens() {
+            0 if agent.message_count() == 0 => 0,
+            0 => agent.estimated_prompt_tokens(),
+            n => n,
+        };
+        ContextUsage { used_tokens: used, window_tokens: agent.context_length() }
+    }
+    pub fn todos(&self) -> Vec<TodoItem> {
+        crate::deps::todo_items(&self.agent().session_state)
+            .into_iter()
+            .map(|(id, content, status)| TodoItem { id, content, status })
+            .collect()
+    }
+    pub fn recent_sessions(&self, limit: usize) -> Vec<SessionInfo> {
+        self.store.as_ref().and_then(|s| s.list_sessions(limit, false).ok()).unwrap_or_default()
+    }
+    /// Models offered by the `/model` picker for the current provider.
+    pub fn available_models(&self) -> Vec<String> {
+        let route = self.agent().route();
+        let mut models =
+            crate::deps::list_models(&self.options.paths, &self.config.read().unwrap(), &route.provider);
+        if !route.model.is_empty() && !models.contains(&route.model) {
+            models.insert(0, route.model.clone());
+        }
+        models
+    }
+    pub fn config(&self) -> Config {
+        self.config.read().unwrap().clone()
+    }
+
+    /// Attach an image file to the next message. Returns a short description.
+    pub fn queue_image(&self, path: &str) -> anyhow::Result<String> {
+        let full = {
+            let p = PathBuf::from(shell_expand(path));
+            if p.is_absolute() { p } else { self.cwd.join(p) }
+        };
+        let config = self.config();
+        let max_count = config.get_u64("attachments.max_images").filter(|v| *v > 0).unwrap_or(8) as usize;
+        let max_bytes = config.get_u64("attachments.max_bytes").filter(|v| *v > 0).unwrap_or(5_000_000);
+        let mut pending = self.pending_images.lock().unwrap();
+        if pending.len() >= max_count {
+            anyhow::bail!("at most {max_count} images per message");
+        }
+        let part = load_image_part(&full, max_bytes)?;
+        pending.push(part);
+        Ok(format!(
+            "Attached {} ({} image{} waiting)",
+            full.file_name().and_then(|n| n.to_str()).unwrap_or("image"),
+            pending.len(),
+            if pending.len() == 1 { "" } else { "s" }
+        ))
+    }
+
+    /// How many images wait for the next message.
+    pub fn pending_image_count(&self) -> usize {
+        self.pending_images.lock().unwrap().len()
+    }
+}
+
+fn shell_expand(path: &str) -> String {
+    let path = path.trim().trim_matches('"').trim_matches('\'');
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return format!("{home}/{rest}");
+    }
+    path.to_string()
+}
+
+/// An image file as an OpenAI-style `image_url` content part with a data URL.
+pub fn load_image_part(path: &std::path::Path, max_bytes: u64) -> anyhow::Result<Value> {
+    use base64::Engine;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => anyhow::bail!("not an image (png, jpg, gif or webp): {}", path.display()),
+    };
+    let meta = std::fs::metadata(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    if meta.len() > max_bytes {
+        anyhow::bail!("{} is {} bytes; the limit is {max_bytes}", path.display(), meta.len());
+    }
+    let bytes = std::fs::read(path)?;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(serde_json::json!({"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{data}")}}))
+}
+
+/// An agent that is replaced before anyone sees it (lets `with_parts` build the runtime
+/// before its first real agent).
+fn placeholder_agent() -> Arc<Agent> {
+    use clite_core::{ChatRequest, ChunkFn, NormalizedResponse, Provider, ProviderError, async_trait};
+    struct Nothing;
+    #[async_trait]
+    impl Provider for Nothing {
+        fn name(&self) -> &str {
+            "none"
+        }
+        async fn complete(
+            &self,
+            _r: &ChatRequest,
+            _c: ChunkFn<'_>,
+            _x: &tokio_util::sync::CancellationToken,
+        ) -> Result<NormalizedResponse, ProviderError> {
+            Err(ProviderError::Config("no provider".into()))
+        }
+    }
+    struct NoSource;
+    impl ProviderSource for NoSource {
+        fn build(&self, _route: &clite_providers::Route) -> anyhow::Result<Arc<dyn clite_core::Provider>> {
+            anyhow::bail!("no provider")
+        }
+        fn fallbacks(&self) -> Vec<clite_providers::Route> {
+            Vec::new()
+        }
+    }
+    let setup = AgentSetup {
+        paths: Paths::at(std::env::temp_dir()),
+        config: Arc::new(Config::default()),
+        platform: "none".into(),
+        cwd: PathBuf::from("."),
+        approver: Arc::new(clite_core::approval::DenyAll),
+        source: Arc::new(NoSource),
+        store: None,
+        memory: None,
+        tools: Vec::new(),
+        agent_tools: false,
+        max_turns: None,
+        profile_name: String::new(),
+    };
+    let route = clite_providers::Route {
+        provider: "none".into(),
+        model: String::new(),
+        base_url: String::new(),
+        api_mode: "mock".into(),
+    };
+    Agent::new(setup, Some("placeholder".into()), route, Arc::new(Nothing))
+}

@@ -1,0 +1,27 @@
+[package]
+name = "clite-state"
+description = "Session storage (SQLite + FTS5) and persistent memory files for clite-rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clite-core.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# `bundled` compiles SQLite with FTS5 enabled (libsqlite3-sys adds -DSQLITE_ENABLE_FTS5);
+# `tests::fts5_is_compiled_in` guards that.
+rusqlite.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

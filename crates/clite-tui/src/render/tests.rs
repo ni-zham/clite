@@ -1,0 +1,406 @@
+use std::time::{Duration, Instant};
+
+use clite_agent::{SlashAction, SlashResult, TurnOutcome};
+use clite_core::{AgentEvent, ApprovalChoice, ApprovalRequest, Message, StatusKind, Usage};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use serde_json::json;
+
+use super::*;
+use crate::app::composer::InputHistory;
+use crate::app::{AppInput, RuntimeInfo, UiConfig, default_catalog};
+use crate::input::{Key, KeyCode};
+use crate::text::width;
+
+fn app() -> App {
+    let now = Instant::now();
+    let mut app = App::new(UiConfig::default(), default_catalog(), InputHistory::new(Vec::new()), now);
+    app.handle(
+        AppInput::Info(RuntimeInfo {
+            model: "claude-sonnet-4".into(),
+            provider: "anthropic".into(),
+            session_id: "20261213_abcdef12".into(),
+            title: "Parser fix".into(),
+            cwd: "/home/me/proj".into(),
+            home: "/home/me".into(),
+            context_used: 30_000,
+            context_total: 200_000,
+            ..Default::default()
+        }),
+        now,
+    );
+    app
+}
+
+/// Draw `app` on a `w`×`h` screen; return the rows as text.
+fn screen(app: &mut App, w: u16, h: u16) -> Vec<String> {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let mut renderer = Renderer::new();
+    let theme = Theme::plain();
+    // Twice: the first frame measures, the second uses the measurement (as the driver does).
+    for _ in 0..2 {
+        let mut report = DrawReport::default();
+        term.draw(|f| report = renderer.draw(f, app, &theme)).unwrap();
+        app.note_metrics(report.metrics);
+    }
+    let buf = term.backend().buffer().clone();
+    (0..h)
+        .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string())
+        .collect()
+}
+
+fn key(app: &mut App, k: Key) {
+    let now = app.now;
+    app.handle(AppInput::Key(k), now);
+}
+
+fn typ(app: &mut App, s: &str) {
+    for c in s.chars() {
+        key(app, Key::ch(c));
+    }
+}
+
+fn send(app: &mut App, input: AppInput) {
+    let now = app.now;
+    app.handle(input, now);
+}
+
+fn finish(app: &mut App, text: &str) {
+    let turn_id = app.turn_id;
+    send(
+        app,
+        AppInput::TurnDone {
+            turn_id,
+            outcome: Ok(TurnOutcome {
+                final_text: text.into(),
+                interrupted: false,
+                error: None,
+                usage: Usage::default(),
+                iterations: 1,
+            }),
+        },
+    );
+}
+
+fn agent(app: &mut App, event: AgentEvent) {
+    let turn_id = app.turn_id;
+    send(app, AppInput::Agent { turn_id, event });
+}
+
+fn joined(rows: &[String]) -> String {
+    rows.join("\n")
+}
+
+#[test]
+fn wide_start_screen() {
+    let mut a = app();
+    let rows = screen(&mut a, 140, 24);
+    let s = joined(&rows);
+    assert!(s.contains("C-lite (Rust)"), "{s}");
+    assert!(s.contains("claude-sonnet-4 · anthropic"));
+    assert!(s.contains("~/proj"));
+    assert!(s.contains("❯ Ask anything"));
+    assert!(s.contains("? for shortcuts"));
+    let last = rows.last().unwrap();
+    assert!(
+        last.contains("claude-sonnet-4") && last.contains("ctx") && last.contains("Parser fix"),
+        "{last}"
+    );
+    assert!(rows.iter().all(|r| width(r) <= 140));
+}
+
+#[test]
+fn narrow_screen_keeps_the_prompt_space_and_splits_the_status() {
+    for w in [12u16, 20, 30, 44] {
+        let mut a = app();
+        typ(&mut a, "hello");
+        let rows = screen(&mut a, w, 16);
+        assert!(rows.iter().any(|r| r.starts_with("❯ hel")), "{w}: {rows:#?}");
+        assert!(rows.iter().all(|r| width(r) <= w as usize));
+    }
+    let mut a = app();
+    let rows = screen(&mut a, 40, 16);
+    // Two status rows: model above, metrics below.
+    assert!(rows[14].contains("claude"), "{rows:#?}");
+    assert!(rows[15].contains("ctx"), "{rows:#?}");
+}
+
+#[test]
+fn a_conversation_renders_in_order() {
+    let mut a = app();
+    typ(&mut a, "list files");
+    key(&mut a, Key::plain(KeyCode::Enter));
+    agent(
+        &mut a,
+        AgentEvent::ToolStart {
+            call_id: "1".into(),
+            name: "terminal".into(),
+            args: json!({"command": "ls"}),
+        },
+    );
+    agent(
+        &mut a,
+        AgentEvent::ToolComplete {
+            call_id: "1".into(),
+            name: "terminal".into(),
+            args: json!({"command": "ls"}),
+            result: json!({"output": "a\nb\nc", "exit_code": 0}).to_string(),
+            seconds: 0.2,
+        },
+    );
+    agent(&mut a, AgentEvent::Delta { text: "There are **three** files.".into() });
+    let rows = screen(&mut a, 80, 30);
+    let s = joined(&rows);
+    let user = s.find("❯ list files").expect("user line");
+    let tool = s.find("terminal(ls)").expect("tool line");
+    let answer = s.find("● There are three files.").expect("answer");
+    assert!(user < tool && tool < answer, "{s}");
+    assert!(s.contains("esc to interrupt"), "{s}");
+    finish(&mut a, "There are **three** files.");
+    let s = joined(&screen(&mut a, 80, 30));
+    assert_eq!(s.matches("There are three files.").count(), 1, "{s}");
+    assert!(!s.contains("esc to interrupt"));
+}
+
+#[test]
+fn a_notice_mid_stream_does_not_split_the_answer() {
+    let mut a = app();
+    typ(&mut a, "q");
+    key(&mut a, Key::plain(KeyCode::Enter));
+    agent(&mut a, AgentEvent::Delta { text: "alpha beta".into() });
+    agent(&mut a, AgentEvent::Status { kind: StatusKind::Retry, text: "Retrying after a timeout".into() });
+    agent(&mut a, AgentEvent::Delta { text: " gamma".into() });
+    let rows = screen(&mut a, 80, 30);
+    let s = joined(&rows);
+    assert!(s.contains("● alpha beta gamma"), "{s}");
+    assert!(s.find("Retrying").unwrap() < s.find("alpha").unwrap());
+}
+
+#[test]
+fn new_clears_the_title_on_screen() {
+    let mut a = app();
+    typ(&mut a, "hi");
+    key(&mut a, Key::plain(KeyCode::Enter));
+    agent(&mut a, AgentEvent::Delta { text: "hello".into() });
+    finish(&mut a, "hello");
+    assert!(joined(&screen(&mut a, 140, 20)).contains("Parser fix"));
+    send(
+        &mut a,
+        AppInput::SlashDone {
+            line: "/new".into(),
+            result: SlashResult {
+                text: "Started a new session.".into(),
+                action: Some(SlashAction::NewSession),
+                data: json!({"session_id": "s2"}),
+                is_error: false,
+            },
+            history: Some(vec![]),
+        },
+    );
+    let s = joined(&screen(&mut a, 140, 20));
+    assert!(!s.contains("Parser fix"), "{s}");
+    assert!(!s.contains("hello"), "{s}");
+    assert!(s.contains("Started a new session."));
+}
+
+#[test]
+fn slash_menu_shows_matching_commands() {
+    let mut a = app();
+    typ(&mut a, "/mo");
+    let s = joined(&screen(&mut a, 80, 24));
+    assert!(s.contains("❯ /model"), "{s}");
+    assert!(s.contains("/mouse"));
+    assert!(!s.contains("/undo"));
+}
+
+#[test]
+fn approval_card_shows_only_offered_choices() {
+    let mut a = app();
+    let req = ApprovalRequest {
+        command: "rm -rf build".into(),
+        description: "recursive delete".into(),
+        pattern_keys: vec![],
+        choices: vec![ApprovalChoice::Once, ApprovalChoice::Deny],
+        tool_name: "terminal".into(),
+    };
+    send(&mut a, AppInput::Approval { id: 1, request: req.clone() });
+    let s = joined(&screen(&mut a, 80, 24));
+    assert!(s.contains("$ rm -rf build"), "{s}");
+    assert!(s.contains("o once") && s.contains("d deny"));
+    assert!(!s.contains("always") && !s.contains("this session"));
+    assert!(s.contains("Asked every time: a yes here is not remembered."));
+    let mut b = app();
+    send(
+        &mut b,
+        AppInput::Approval {
+            id: 2,
+            request: ApprovalRequest { choices: ApprovalChoice::ALL.to_vec(), ..req },
+        },
+    );
+    let s = joined(&screen(&mut b, 80, 24));
+    assert!(s.contains("s this session") && s.contains("a always"));
+    assert!(!s.contains("Asked every time"));
+    // Narrow: the answers go one per row, inside the box.
+    let rows = screen(&mut b, 24, 24);
+    assert!(rows.iter().all(|r| width(r) <= 24));
+    assert!(rows.iter().any(|r| r.contains("a always")));
+}
+
+#[test]
+fn model_picker_renders_and_filters() {
+    let mut a = app();
+    send(
+        &mut a,
+        AppInput::Models {
+            current: "gpt-4o".into(),
+            models: vec!["gpt-4o".into(), "gpt-4o-mini".into(), "o3".into()],
+        },
+    );
+    let s = joined(&screen(&mut a, 80, 24));
+    assert!(s.contains("Switch model"));
+    assert!(s.contains("❯ gpt-4o"), "{s}");
+    typ(&mut a, "mini");
+    let s = joined(&screen(&mut a, 80, 24));
+    assert!(s.contains("gpt-4o-mini") && !s.contains(" o3"), "{s}");
+}
+
+#[test]
+fn queued_messages_show_above_the_composer() {
+    let mut a = app();
+    typ(&mut a, "first");
+    key(&mut a, Key::plain(KeyCode::Enter));
+    typ(&mut a, "second");
+    key(&mut a, Key::plain(KeyCode::Enter));
+    let s = joined(&screen(&mut a, 80, 24));
+    assert!(s.contains("⧗ 1 queued · next: second"), "{s}");
+}
+
+#[test]
+fn help_overlay() {
+    let mut a = app();
+    typ(&mut a, "?");
+    let s = joined(&screen(&mut a, 90, 50));
+    assert!(s.contains("Shortcuts") && s.contains("ctrl+t") && s.contains("/model"), "{s}");
+}
+
+#[test]
+fn scrolling_shows_the_unseen_count() {
+    let mut a = app();
+    for i in 0..30 {
+        send(&mut a, AppInput::History(vec![]));
+        let _ = i;
+    }
+    let msgs: Vec<Message> = (0..40)
+        .flat_map(|i| [Message::user(format!("question {i}")), Message::assistant(format!("answer {i}"))])
+        .collect();
+    send(&mut a, AppInput::History(msgs));
+    let s = joined(&screen(&mut a, 60, 20));
+    assert!(s.contains("answer 39"));
+    key(&mut a, Key::plain(KeyCode::PageUp));
+    let s = joined(&screen(&mut a, 60, 20));
+    assert!(!s.contains("answer 39"), "{s}");
+    assert!(s.contains("more lines below"), "{s}");
+}
+
+#[test]
+fn ctrl_c_warning_in_the_footer() {
+    let mut a = app();
+    key(&mut a, Key::ctrl('c'));
+    assert!(joined(&screen(&mut a, 60, 20)).contains("Press Ctrl+C again to exit"));
+    a.now += Duration::from_secs(3);
+    let now = a.now;
+    a.handle(AppInput::Tick, now);
+    assert!(!joined(&screen(&mut a, 60, 20)).contains("Press Ctrl+C again"));
+}
+
+#[test]
+fn links_are_reported_for_osc8() {
+    let mut a = app();
+    typ(&mut a, "q");
+    key(&mut a, Key::plain(KeyCode::Enter));
+    agent(&mut a, AgentEvent::Delta { text: "See [the docs](https://example.com/docs).".into() });
+    let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    let mut r = Renderer::new();
+    let mut report = DrawReport::default();
+    term.draw(|f| report = r.draw(f, &a, &Theme::plain())).unwrap();
+    let link = report.links.iter().find(|l| &*l.url == "https://example.com/docs").expect("link placed");
+    let buf = term.backend().buffer().clone();
+    let at: String = (link.x..link.x + link.width).map(|x| buf[(x, link.y)].symbol().to_string()).collect();
+    assert_eq!(at, "the docs");
+}
+
+#[test]
+fn cursor_sits_after_the_draft() {
+    let mut a = app();
+    typ(&mut a, "abc");
+    let mut term = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    let mut r = Renderer::new();
+    let mut report = DrawReport::default();
+    term.draw(|f| report = r.draw(f, &a, &Theme::plain())).unwrap();
+    let (x, y) = report.cursor.unwrap();
+    assert_eq!(x, 5);
+    let buf = term.backend().buffer().clone();
+    assert_eq!(buf[(0, y)].symbol(), "❯");
+}
+
+#[test]
+#[ignore]
+fn dump_screens() {
+    let mut a = app();
+    typ(&mut a, "list the files and explain");
+    key(&mut a, Key::plain(KeyCode::Enter));
+    agent(&mut a, AgentEvent::Reasoning { text: "Let me look.".into() });
+    agent(
+        &mut a,
+        AgentEvent::ToolStart {
+            call_id: "1".into(),
+            name: "terminal".into(),
+            args: json!({"command": "ls -la src"}),
+        },
+    );
+    agent(
+        &mut a,
+        AgentEvent::ToolComplete {
+            call_id: "1".into(),
+            name: "terminal".into(),
+            args: json!({"command": "ls -la src"}),
+            result: json!({"output": "a\nb\nc", "exit_code": 0}).to_string(),
+            seconds: 0.21,
+        },
+    );
+    agent(
+        &mut a,
+        AgentEvent::ToolStart {
+            call_id: "2".into(),
+            name: "patch".into(),
+            args: json!({"path": "src/main.rs"}),
+        },
+    );
+    agent(&mut a, AgentEvent::ToolComplete { call_id: "2".into(), name: "patch".into(), args: json!({"path": "src/main.rs"}), result: json!({"success": true, "diff": "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,2 @@\n-old line\n+new line"}).to_string(), seconds: 0.05 });
+    agent(&mut a, AgentEvent::Delta { text: "## Summary\n\nThere are **three** files:\n\n- `a` — first\n- `b` — second\n\n```rust\nfn main() { println!(\"hi\"); }\n```\n\nSee [docs](https://example.com).".into() });
+    finish(&mut a, "");
+    typ(&mut a, "next question");
+    for (w, h) in [(90u16, 40u16), (34, 30)] {
+        println!("{}", "=".repeat(w as usize));
+        for r in screen(&mut a, w, h) {
+            println!("{r}");
+        }
+    }
+    send(
+        &mut a,
+        AppInput::Approval {
+            id: 1,
+            request: ApprovalRequest {
+                command: "rm -rf build && make".into(),
+                description: "recursive delete".into(),
+                pattern_keys: vec![],
+                choices: ApprovalChoice::ALL.to_vec(),
+                tool_name: "terminal".into(),
+            },
+        },
+    );
+    println!("{}", "=".repeat(90));
+    for r in screen(&mut a, 90, 24) {
+        println!("{r}");
+    }
+}

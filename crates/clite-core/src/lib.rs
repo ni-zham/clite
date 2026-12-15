@@ -1,0 +1,27 @@
+//! clite-core: shared types, traits, configuration and paths for clite-rust.
+
+pub mod approval;
+pub mod config;
+pub mod error;
+pub mod events;
+pub mod io;
+pub mod paths;
+pub mod provider;
+pub mod tool;
+pub mod types;
+
+pub use approval::{ApprovalChoice, ApprovalRequest, Approver};
+pub use config::Config;
+pub use error::ProviderError;
+pub use events::{AgentEvent, EventSink, StatusKind, SubagentEvent};
+pub use paths::Paths;
+pub use provider::{ChunkFn, Provider};
+pub use tool::{Delegator, SessionState, Tool, ToolContext, tool_error, tool_result};
+pub use types::*;
+
+pub use async_trait::async_trait;
+pub use tokio_util::sync::CancellationToken;
+
+pub const APP_NAME: &str = "clite-rust";
+pub const DISPLAY_NAME: &str = "C-lite (Rust)";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,0 +1,65 @@
+# clite-rust default configuration. Same key names as the Python C-lite config.yaml, so a
+# config can be copied across; keys that clite-rust does not use are kept and ignored.
+model:
+  default: ""          # model id; empty until `clite-rust model` picks one
+  provider: ""         # provider name; empty = first provider with credentials
+  base_url: ""         # only for a custom endpoint
+  api_mode: ""         # chat_completions | anthropic_messages; empty = from the provider
+  context_length: null # explicit override wins over the catalog
+  max_tokens: null
+providers: {}          # {name: {base_url, api_key_env, api_mode, models: [..]}}
+fallback_providers: [] # [{provider, model}] tried in order when the primary fails
+toolsets: ["clite-cli"]
+disabled_toolsets: []
+agent:
+  max_turns: null      # null = unlimited
+  api_max_retries: 3
+  api_timeout: 600
+  reasoning_effort: ""
+  run_budget_seconds: null
+  max_tool_workers: 8
+terminal:
+  backend: local       # clite-rust supports local only
+  cwd: ""
+  timeout: 180
+  env_passthrough: []
+tool_output:
+  max_chars: 50000
+  max_lines: 2000
+tool_result_max_chars: 100000
+file_read_max_chars: 100000
+compression:
+  enabled: true
+  threshold: 0.50
+  protect_first_n: 3
+  protect_last_n: 20
+  max_attempts: 3
+display:
+  streaming: true
+  show_reasoning: false
+  tool_progress: all
+  busy_input_mode: queue   # interrupt | queue
+memory:
+  memory_enabled: true
+  user_profile_enabled: true
+  memory_char_limit: 2200
+  user_char_limit: 1375
+  nudge_interval: 10
+  session_recall: true
+  recall_limit: 4
+  recall_max_chars: 1200
+delegation:
+  model: ""
+  provider: ""
+  max_iterations: 50
+  max_concurrent_children: 3
+  max_spawn_depth: 1
+approvals:
+  mode: manual         # manual | off ; hardline patterns are refused in every mode
+  timeout: 300
+  deny: []             # globs that block a command even under --yolo
+command_allowlist: []  # pattern keys approved with "always"
+sessions:
+  auto_prune: false
+  retention_days: 90
+timezone: ""

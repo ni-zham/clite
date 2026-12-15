@@ -1,0 +1,27 @@
+[package]
+name = "clite-providers"
+description = "Model providers for clite-rust: OpenAI-compatible chat completions, Anthropic messages, mock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clite-core.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+reqwest.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,132 @@
+//! The tool interface (implemented in `clite-tools`, plus agent-level tools in `clite-agent`).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::approval::Approver;
+use crate::config::Config;
+use crate::events::EventSink;
+use crate::paths::Paths;
+
+/// Lets a tool start a subagent (the `delegate_task` tool). Implemented by `clite-agent`.
+#[async_trait]
+pub trait Delegator: Send + Sync {
+    /// Run one subagent on `goal` (with optional `context`) restricted to `toolsets`
+    /// (empty = the parent's), and return its final report text.
+    async fn delegate(
+        &self,
+        goal: String,
+        context: String,
+        toolsets: Vec<String>,
+        ctx: &ToolContext,
+    ) -> Result<String, String>;
+}
+
+/// What a tool handler may know about the call it is serving.
+#[derive(Clone)]
+pub struct ToolContext {
+    pub session_id: String,
+    /// Key for the per-task execution environment (cwd, background processes).
+    pub task_id: String,
+    pub tool_call_id: String,
+    /// "cli", "tui", "batch", "cron", "api" ... "batch"/"cron"/"api" are unattended.
+    pub platform: String,
+    /// Working directory for this call.
+    pub cwd: PathBuf,
+    pub paths: Paths,
+    pub config: Arc<Config>,
+    pub approver: Arc<dyn Approver>,
+    pub events: EventSink,
+    pub cancel: CancellationToken,
+    /// "on" (default), "smart", or "off" (what --yolo sets).
+    pub approval_mode: String,
+    pub delegator: Option<Arc<dyn Delegator>>,
+    /// Delegation depth of the calling agent.
+    pub depth: u32,
+    /// Per-session shared state that tools keep (todo list, approvals remembered for the
+    /// session, ...). Keyed by tool-defined strings.
+    pub session_state: Arc<SessionState>,
+}
+
+impl ToolContext {
+    pub fn interrupted(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+    pub fn unattended(&self) -> bool {
+        matches!(self.platform.as_str(), "batch" | "cron" | "api" | "webhook")
+    }
+    /// A plain context for tests and scripts.
+    pub fn for_test(cwd: PathBuf, paths: Paths) -> Self {
+        ToolContext {
+            session_id: "test".into(),
+            task_id: "test".into(),
+            tool_call_id: String::new(),
+            platform: "cli".into(),
+            cwd,
+            paths,
+            config: Arc::new(Config::default()),
+            approver: Arc::new(crate::approval::DenyAll),
+            events: EventSink::none(),
+            cancel: CancellationToken::new(),
+            approval_mode: "on".into(),
+            delegator: None,
+            depth: 0,
+            session_state: Arc::new(SessionState::default()),
+        }
+    }
+}
+
+/// Small typed bag of per-session state shared by tools.
+#[derive(Default)]
+pub struct SessionState {
+    inner: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+}
+
+impl SessionState {
+    pub fn get(&self, key: &str) -> Option<Value> {
+        self.inner.lock().unwrap().get(key).cloned()
+    }
+    pub fn set(&self, key: &str, value: Value) {
+        self.inner.lock().unwrap().insert(key.to_string(), value);
+    }
+    pub fn update<R>(&self, key: &str, f: impl FnOnce(&mut Value) -> R) -> R {
+        let mut map = self.inner.lock().unwrap();
+        let v = map.entry(key.to_string()).or_insert(Value::Null);
+        f(v)
+    }
+}
+
+/// One executable capability the model can call.
+#[async_trait]
+pub trait Tool: Send + Sync {
+    fn name(&self) -> &str;
+    /// The toolset it belongs to ("file", "terminal", "todo", "delegation", ...).
+    fn toolset(&self) -> &str;
+    fn description(&self) -> &str;
+    /// JSON schema of the arguments.
+    fn parameters(&self) -> Value;
+    /// Whether the tool can run here (e.g. a binary or key is present).
+    fn is_available(&self, _config: &Config) -> bool {
+        true
+    }
+    /// Read-only tools may run in parallel with each other.
+    fn read_only(&self) -> bool {
+        false
+    }
+    /// Run the tool. Returns the text that enters the conversation (usually JSON).
+    async fn call(&self, args: Value, ctx: &ToolContext) -> String;
+}
+
+/// `{"error": message}` as a tool result.
+pub fn tool_error(message: impl std::fmt::Display) -> String {
+    json!({"error": message.to_string()}).to_string()
+}
+
+/// A JSON object as a tool result.
+pub fn tool_result(value: Value) -> String {
+    value.to_string()
+}

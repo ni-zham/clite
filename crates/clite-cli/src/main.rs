@@ -1,0 +1,305 @@
+//! `clite-rust`: the command line of C-lite (Rust).
+
+mod cli;
+mod commands;
+mod repl;
+
+use std::io::IsTerminal;
+use std::sync::Arc;
+
+use clap::Parser;
+use clite_agent::{Runtime, RuntimeOptions};
+use clite_core::{Config, Paths};
+
+use cli::{ChatArgs, Cli, Command, GlobalArgs};
+
+fn main() {
+    let cli = Cli::parse();
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("clite-rust: could not start: {e}");
+            std::process::exit(1);
+        }
+    };
+    let code = runtime.block_on(run(cli)).unwrap_or_else(|e| {
+        tracing::error!("{e:#}");
+        eprintln!("clite-rust: {e:#}");
+        1
+    });
+    // Background tool processes (terminal sessions) die with us.
+    clite_tools::shutdown();
+    runtime.shutdown_timeout(std::time::Duration::from_millis(200));
+    std::process::exit(code);
+}
+
+/// Log to `<home>/logs/clite-rust.log` (never to the terminal, which the TUI owns).
+fn setup_logging(paths: &Paths, config: Option<&Config>) {
+    let dir = paths.logs_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("clite-rust.log"))
+    else {
+        return;
+    };
+    let level =
+        config.map(|c| c.get_str("logging.level")).filter(|l| !l.is_empty()).unwrap_or_else(|| "info".into());
+    let filter = tracing_subscriber::EnvFilter::try_from_env("CLITE_LOG")
+        .or_else(|_| tracing_subscriber::EnvFilter::try_new(level.to_lowercase()))
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::sync::Mutex::new(file))
+        .with_ansi(false)
+        .with_target(true)
+        .try_init();
+}
+
+async fn run(cli: Cli) -> anyhow::Result<i32> {
+    let global = cli.global.clone();
+    let paths = Paths::resolve(global.profile.as_deref());
+    if let Err(e) = paths.ensure() {
+        eprintln!("clite-rust: could not create {}: {e}", paths.home.display());
+    }
+    let config = Config::load(&paths.config_file());
+    setup_logging(&paths, config.as_ref().ok());
+    tracing::info!(
+        "clite-rust {} starting: {:?}",
+        clite_core::VERSION,
+        std::env::args().skip(1).collect::<Vec<_>>()
+    );
+
+    match cli.command {
+        Some(Command::Doctor) => return Ok(commands::doctor(&paths, config.as_ref(), &global)),
+        Some(Command::Config { action }) => return commands::config(&paths, config.as_ref().ok(), action),
+        _ => {}
+    }
+    let config = config?;
+    match cli.command {
+        Some(Command::Sessions(action)) => commands::sessions(&paths, action),
+        Some(Command::Model { name }) => commands::model(&paths, &config, &global, name),
+        Some(Command::Providers) => Ok(commands::providers(&paths, &config)),
+        Some(Command::Chat(args)) => chat(paths, config, &global, args, false).await,
+        None => {
+            let args = ChatArgs { query: cli.query, ..ChatArgs::default() };
+            chat(paths, config, &global, args, true).await
+        }
+        Some(Command::Doctor) | Some(Command::Config { .. }) => unreachable!("handled above"),
+    }
+}
+
+/// Runtime options from the global flags.
+fn runtime_options(
+    paths: Paths,
+    config: Config,
+    global: &GlobalArgs,
+    platform: &str,
+) -> anyhow::Result<RuntimeOptions> {
+    let (provider, model) = global.provider_and_model(|p| commands::known_provider(&config, p));
+    let resume = if let Some(r) = &global.resume {
+        Some(r.clone())
+    } else if global.continue_last {
+        match commands::latest_session(&paths)? {
+            Some(id) => Some(id),
+            None => anyhow::bail!("there is no earlier session to continue"),
+        }
+    } else {
+        None
+    };
+    let cwd = match &global.cwd {
+        Some(dir) => {
+            let dir = if dir.is_absolute() { dir.clone() } else { std::env::current_dir()?.join(dir) };
+            anyhow::ensure!(dir.is_dir(), "--cwd {} is not a directory", dir.display());
+            Some(dir)
+        }
+        None => None,
+    };
+    Ok(RuntimeOptions {
+        paths,
+        config,
+        platform: platform.to_string(),
+        provider,
+        model,
+        toolsets: global.toolset_list(),
+        cwd,
+        yolo: global.yolo,
+        resume,
+        max_turns: global.max_turns,
+    })
+}
+
+/// Whether an interactive chat opens in the TUI: the default command on a terminal, or
+/// `chat --tui`; never with options only the plain prompt takes.
+fn wants_tui(args: &ChatArgs, default_command: bool, global: &GlobalArgs, terminal: bool) -> bool {
+    if args.classic || !terminal {
+        return false;
+    }
+    if args.tui {
+        return true;
+    }
+    if global.toolsets.is_some() || global.max_turns.is_some() || !args.image.is_empty() {
+        return false;
+    }
+    default_command
+}
+
+async fn chat(
+    paths: Paths,
+    config: Config,
+    global: &GlobalArgs,
+    args: ChatArgs,
+    default_command: bool,
+) -> anyhow::Result<i32> {
+    if let Some(query) = args.query.clone() {
+        let options = runtime_options(paths, config, global, "cli")?;
+        let rt = Runtime::new(options, Arc::new(repl::StdinApprover::new())).await?;
+        let opts = repl::OneShot { json: args.json, quiet: args.quiet, images: args.image.clone() };
+        return repl::run_single_query(rt, &query, opts).await;
+    }
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if wants_tui(&args, default_command, global, terminal) {
+        let options = runtime_options(paths, config, global, "tui")?;
+        return clite_tui::run(options).await;
+    }
+    let options = runtime_options(paths, config, global, "cli")?;
+    let rt = Runtime::new(options, Arc::new(repl::StdinApprover::new())).await?;
+    repl::run_repl(rt, args.image.clone()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use cli::{ConfigCommand, ExportFormat, SessionsCommand};
+    use std::path::PathBuf;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("clite-rust").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn clap_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn global_flags_work_before_and_after_the_command() {
+        let cli = parse(&["-p", "work", "--provider", "openai", "-m", "gpt-x", "--yolo", "chat", "-q", "hi"]);
+        assert_eq!(cli.global.profile.as_deref(), Some("work"));
+        assert_eq!(cli.global.provider.as_deref(), Some("openai"));
+        assert_eq!(cli.global.model.as_deref(), Some("gpt-x"));
+        assert!(cli.global.yolo);
+        match cli.command {
+            Some(Command::Chat(args)) => assert_eq!(args.query.as_deref(), Some("hi")),
+            other => panic!("{other:?}"),
+        }
+        let cli = parse(&["chat", "--cwd", "/tmp", "-r", "abc", "--yolo"]);
+        assert_eq!(cli.global.cwd, Some(PathBuf::from("/tmp")));
+        assert_eq!(cli.global.resume.as_deref(), Some("abc"));
+        assert!(cli.global.yolo);
+    }
+
+    #[test]
+    fn default_command_takes_a_query_and_continue() {
+        let cli = parse(&["-q", "what time is it"]);
+        assert!(cli.command.is_none());
+        assert_eq!(cli.query.as_deref(), Some("what time is it"));
+        let cli = parse(&["-c"]);
+        assert!(cli.global.continue_last);
+        assert!(Cli::try_parse_from(["clite-rust", "-c", "-r", "x"]).is_err());
+    }
+
+    #[test]
+    fn sessions_subcommands() {
+        match parse(&["sessions", "list", "-n", "5"]).command {
+            Some(Command::Sessions(SessionsCommand::List { limit: 5, all: false })) => {}
+            other => panic!("{other:?}"),
+        }
+        match parse(&["sessions", "export", "abc", "--format", "json"]).command {
+            Some(Command::Sessions(SessionsCommand::Export {
+                session,
+                format: ExportFormat::Json,
+                output: None,
+            })) => {
+                assert_eq!(session, "abc")
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(&["sessions", "export", "abc"]).command {
+            Some(Command::Sessions(SessionsCommand::Export { format: ExportFormat::Md, .. })) => {}
+            other => panic!("{other:?}"),
+        }
+        match parse(&["sessions", "search", "rust", "port"]).command {
+            Some(Command::Sessions(SessionsCommand::Search { query, limit: 20 })) => {
+                assert_eq!(query, ["rust", "port"])
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            parse(&["sessions", "show", "x"]).command,
+            Some(Command::Sessions(SessionsCommand::Show { .. }))
+        ));
+        assert!(matches!(
+            parse(&["sessions", "delete", "x"]).command,
+            Some(Command::Sessions(SessionsCommand::Delete { .. }))
+        ));
+        assert!(Cli::try_parse_from(["clite-rust", "sessions", "export", "x", "--format", "pdf"]).is_err());
+    }
+
+    #[test]
+    fn config_model_providers_doctor() {
+        assert!(matches!(parse(&["config"]).command, Some(Command::Config { action: None })));
+        assert!(matches!(
+            parse(&["config", "path"]).command,
+            Some(Command::Config { action: Some(ConfigCommand::Path) })
+        ));
+        match parse(&["config", "set", "compression.threshold", "0.7"]).command {
+            Some(Command::Config { action: Some(ConfigCommand::Set { key, value }) }) => {
+                assert_eq!((key.as_str(), value.as_str()), ("compression.threshold", "0.7"))
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            parse(&["config", "get", "a.b"]).command,
+            Some(Command::Config { action: Some(ConfigCommand::Get { .. }) })
+        ));
+        assert!(matches!(parse(&["model"]).command, Some(Command::Model { name: None })));
+        assert!(matches!(parse(&["model", "openai:gpt-x"]).command, Some(Command::Model { name: Some(_) })));
+        assert!(matches!(parse(&["providers"]).command, Some(Command::Providers)));
+        assert!(matches!(parse(&["doctor"]).command, Some(Command::Doctor)));
+    }
+
+    #[test]
+    fn provider_model_shorthand() {
+        let g = GlobalArgs { model: Some("anthropic:claude-x".into()), ..GlobalArgs::default() };
+        assert_eq!(
+            g.provider_and_model(|p| p == "anthropic"),
+            (Some("anthropic".into()), Some("claude-x".into()))
+        );
+        // Unknown prefix: the colon is part of the model id (e.g. an ollama tag).
+        let g = GlobalArgs { model: Some("llama3:8b".into()), ..GlobalArgs::default() };
+        assert_eq!(g.provider_and_model(|_| false), (None, Some("llama3:8b".into())));
+        let g = GlobalArgs { toolsets: Some("file, terminal,,web".into()), ..GlobalArgs::default() };
+        assert_eq!(g.toolset_list().unwrap(), vec!["file", "terminal", "web"]);
+    }
+
+    #[test]
+    fn tui_only_on_a_terminal_for_the_default_command() {
+        let none = GlobalArgs::default();
+        let plain = ChatArgs::default();
+        assert!(wants_tui(&plain, true, &none, true));
+        assert!(!wants_tui(&plain, true, &none, false));
+        assert!(!wants_tui(&plain, false, &none, true));
+        assert!(wants_tui(&ChatArgs { tui: true, ..ChatArgs::default() }, false, &none, true));
+        assert!(!wants_tui(&ChatArgs { classic: true, ..ChatArgs::default() }, true, &none, true));
+        let limited = GlobalArgs { max_turns: Some(3), ..GlobalArgs::default() };
+        assert!(!wants_tui(&plain, true, &limited, true));
+    }
+
+    #[test]
+    fn version_flag() {
+        let err = Cli::try_parse_from(["clite-rust", "--version"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+    }
+}

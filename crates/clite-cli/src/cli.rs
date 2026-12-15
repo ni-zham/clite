@@ -1,0 +1,199 @@
+//! The command line, as clap types (port of `clite/cli/main.py` and its subcommands).
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "clite-rust",
+    version = clite_core::VERSION,
+    about = "C-lite (Rust): a terminal AI agent that reads, writes and runs things for you.",
+    after_help = "With no command, opens the terminal UI (or a plain prompt when not on a terminal).\n\
+                  Use -p/--profile NAME to run any command in another profile."
+)]
+pub struct Cli {
+    #[command(flatten)]
+    pub global: GlobalArgs,
+    /// Run one prompt and exit (the answer goes to stdout). Same as `chat -q`.
+    #[arg(short = 'q', long = "query", value_name = "TEXT")]
+    pub query: Option<String>,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Clone, Default, Args)]
+pub struct GlobalArgs {
+    /// Use this profile (a separate home with its own config, sessions and memory).
+    #[arg(short = 'p', long, global = true, value_name = "NAME")]
+    pub profile: Option<String>,
+    /// Provider for this run.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub provider: Option<String>,
+    /// Model for this run, optionally as provider:model.
+    #[arg(short = 'm', long, global = true, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Skip command approval prompts (hard refusals still apply).
+    #[arg(long, global = true)]
+    pub yolo: bool,
+    /// Working directory for tools.
+    #[arg(long, global = true, value_name = "DIR")]
+    pub cwd: Option<PathBuf>,
+    /// Resume a session by id, id prefix or title.
+    #[arg(short = 'r', long, global = true, value_name = "SESSION", conflicts_with = "continue_last")]
+    pub resume: Option<String>,
+    /// Resume the most recent session.
+    #[arg(short = 'c', long = "continue", global = true)]
+    pub continue_last: bool,
+    /// Comma-separated toolsets for this run.
+    #[arg(short = 't', long, global = true, value_name = "LIST")]
+    pub toolsets: Option<String>,
+    /// Limit tool-calling iterations per turn.
+    #[arg(long, global = true, value_name = "N")]
+    pub max_turns: Option<u32>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Talk to the agent: a plain prompt, or one query with -q.
+    Chat(ChatArgs),
+    /// List, show, search, export or delete sessions.
+    #[command(subcommand)]
+    Sessions(SessionsCommand),
+    /// Show or change settings.
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigCommand>,
+    },
+    /// Show the current model, or set the default one.
+    Model {
+        /// Model id, or provider:model, to save as the default.
+        name: Option<String>,
+    },
+    /// List providers and whether they are configured.
+    Providers,
+    /// Check the installation.
+    Doctor,
+}
+
+#[derive(Debug, Clone, Default, Args)]
+pub struct ChatArgs {
+    /// Run one prompt and exit (the answer goes to stdout).
+    #[arg(short = 'q', long = "query", value_name = "TEXT")]
+    pub query: Option<String>,
+    /// Attach an image to the prompt (repeat for more than one).
+    #[arg(long, value_name = "PATH")]
+    pub image: Vec<String>,
+    /// With -q: print the full result as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// With -q: print nothing but the answer.
+    #[arg(long)]
+    pub quiet: bool,
+    /// Open the terminal UI for this chat.
+    #[arg(long, conflicts_with = "classic")]
+    pub tui: bool,
+    /// Use the plain prompt even on a terminal.
+    #[arg(long)]
+    pub classic: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionsCommand {
+    /// List recent sessions.
+    List {
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        /// Include archived sessions.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Print a session's messages.
+    Show {
+        session: String,
+        /// Include the notes the agent wrote to itself.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Set a session's title.
+    Rename {
+        session: String,
+        #[arg(required = true, num_args = 1..)]
+        title: Vec<String>,
+    },
+    /// Delete a session.
+    Delete { session: String },
+    /// Write a session as Markdown or JSON.
+    Export {
+        session: String,
+        #[arg(long, value_enum, default_value_t = ExportFormat::Md)]
+        format: ExportFormat,
+        /// Write to this file instead of stdout.
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+    /// Full-text search across all sessions.
+    Search {
+        #[arg(required = true, num_args = 1..)]
+        query: Vec<String>,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ExportFormat {
+    Md,
+    Json,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Print the config file path.
+    Path,
+    /// Print the settings you changed (--all: with the defaults).
+    Show {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Print one value.
+    Get { key: String },
+    /// Set a value (dotted key).
+    Set { key: String, value: String },
+    /// Return a value to its default.
+    Unset { key: String },
+}
+
+impl GlobalArgs {
+    /// `-m provider:model` splits when the prefix names a known provider.
+    pub fn provider_and_model(
+        &self,
+        known_provider: impl Fn(&str) -> bool,
+    ) -> (Option<String>, Option<String>) {
+        let mut provider = self.provider.clone().filter(|p| !p.trim().is_empty());
+        let mut model = self.model.clone().filter(|m| !m.trim().is_empty());
+        if provider.is_none()
+            && let Some(m) = &model
+            && let Some((p, rest)) = m.split_once(':')
+            && !p.is_empty()
+            && !rest.is_empty()
+            && known_provider(p)
+        {
+            provider = Some(p.to_string());
+            model = Some(rest.to_string());
+        }
+        (provider, model)
+    }
+
+    pub fn toolset_list(&self) -> Option<Vec<String>> {
+        let list: Vec<String> = self
+            .toolsets
+            .as_deref()?
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        (!list.is_empty()).then_some(list)
+    }
+}

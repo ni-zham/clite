@@ -1,0 +1,13 @@
+//! The built-in tools, one module each.
+
+pub mod clarify;
+pub mod code;
+pub mod delegate;
+pub mod file;
+pub mod process;
+pub mod search;
+pub mod skills;
+pub mod terminal;
+pub mod todo;
+pub mod web;
+pub mod web_search;
