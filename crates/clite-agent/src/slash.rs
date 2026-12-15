@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use clite_core::{Message, Role};
+use clite_core::{Message, PermissionMode, Role};
 use clite_state::MemoryTarget;
 use serde_json::{Value, json};
 
@@ -55,7 +55,14 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
         "Show or set the reasoning effort",
         false,
     ),
-    cmd("yolo", &[], "", "Toggle command approval for this session", false),
+    cmd("yolo", &[], "", "Bypass needs the start flag; see /mode", false),
+    cmd(
+        "mode",
+        &["permissions"],
+        "[normal|accept-edits|plan|auto]",
+        "Show or switch the permission mode (Shift+Tab cycles)",
+        true,
+    ),
     cmd("config", &[], "[key]", "Show a setting or the config file path", false),
     cmd("profile", &[], "", "Show the active profile and list the others", false),
     cmd(
@@ -80,7 +87,7 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
 
 fn category(name: &str) -> &'static str {
     match name {
-        "model" | "provider" | "reasoning" | "yolo" | "config" | "profile" | "verbose" => "Configuration",
+        "model" | "provider" | "reasoning" | "mode" | "config" | "profile" | "verbose" => "Configuration",
         "skills" | "memory" => "Tools & Skills",
         "help" | "status" | "context" | "usage" | "tasks" | "copy" | "debug" => "Info",
         _ => "Session",
@@ -180,7 +187,7 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
         "model" => handle_model(rt, args),
         "provider" => handle_provider(rt),
         "reasoning" => handle_reasoning(rt, args),
-        "yolo" => handle_yolo(rt),
+        "mode" => handle_mode(rt, args),
         "config" => handle_config(rt, args),
         "profile" => handle_profile(rt),
         "verbose" => handle_verbose(rt, args),
@@ -193,6 +200,7 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
         "tasks" => handle_tasks(rt),
         "copy" => handle_copy(rt),
         "debug" => handle_debug(rt),
+        "yolo" => err(crate::runtime::BYPASS_NEEDS_FLAG),
         other => err(format!("Unknown command: /{other}. Type /help to list commands.")),
     }
 }
@@ -720,16 +728,37 @@ fn handle_reasoning(rt: &Runtime, args: &str) -> SlashResult {
     ))
 }
 
-fn handle_yolo(rt: &Runtime) -> SlashResult {
-    let agent = rt.agent();
-    let on = !agent.yolo();
-    agent.set_yolo(on);
-    let text = if on {
-        "Approvals are OFF for this session: commands run without asking. /yolo turns them back on."
-    } else {
-        "Approvals are back on."
+fn handle_mode(rt: &Runtime, args: &str) -> SlashResult {
+    let wanted = args.trim();
+    if wanted.is_empty() {
+        let mode = rt.mode();
+        let mut text = format!("Permission mode: {}.", mode.label());
+        text.push_str(" Modes: normal, accept-edits, plan, auto");
+        if rt.bypass_allowed() {
+            text.push_str(", bypass");
+        }
+        text.push_str(". Shift+Tab cycles them; /mode <name> picks one.");
+        return SlashResult {
+            text,
+            data: json!({"mode": mode.as_str(), "bypass_allowed": rt.bypass_allowed()}),
+            ..Default::default()
+        };
+    }
+    let parsed = match wanted.to_ascii_lowercase().as_str() {
+        "bypass" | "off" | "yolo" => Some(PermissionMode::Bypass),
+        other => PermissionMode::parse(other),
     };
-    SlashResult { text: text.into(), data: json!({"yolo": on}), ..Default::default() }
+    let Some(mode) = parsed else {
+        return err(format!("Unknown mode {wanted:?}. Choose normal, accept-edits, plan or auto."));
+    };
+    match rt.set_mode(mode) {
+        Ok(mode) => SlashResult {
+            text: format!("Permission mode: {}.", mode.label()),
+            data: json!({"mode": mode.as_str(), "bypass_allowed": rt.bypass_allowed()}),
+            ..Default::default()
+        },
+        Err(message) => err(message),
+    }
 }
 
 fn handle_config(rt: &Runtime, args: &str) -> SlashResult {
@@ -895,7 +924,7 @@ fn status_info(rt: &Runtime) -> Value {
         "provider": route.provider,
         "cwd": rt.cwd().display().to_string(),
         "busy": agent.is_busy(),
-        "yolo": agent.yolo(),
+        "mode": rt.mode().as_str(),
         "message_count": agent.message_count(),
         "tools": tools,
         "toolsets": rt.config().get_list("toolsets"),
@@ -940,9 +969,9 @@ fn handle_status(rt: &Runtime) -> SlashResult {
         ),
         format!("Folder:   {}", s("cwd")),
         format!(
-            "State:    {}{}",
+            "State:    {}; mode {}",
             if info["busy"].as_bool().unwrap_or(false) { "working" } else { "idle" },
-            if info["yolo"].as_bool().unwrap_or(false) { "; approvals OFF" } else { "" }
+            rt.mode().label()
         ),
     ];
     SlashResult { text: lines.join("\n"), data: info, ..Default::default() }

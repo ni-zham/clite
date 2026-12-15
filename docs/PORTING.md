@@ -134,14 +134,14 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 - [ ] Workflow GitHub Actions: fmt, clippy `-D warnings`, `cargo test --workspace`
 
 ### Fase 1: mode persetujuan
-- [ ] Mode `normal`, `accept-edits`, `plan`, `auto`; Shift+Tab di TUI; mode tampil di status bar
-- [ ] Plan: hanya tool baca; tool tulis dan perintah ditolak dengan pesan jelas
-- [ ] Accept edits: edit file di dalam workspace lolos tanpa tanya, perintah tetap lewat gate
-- [ ] Auto: pemeriksa model murah (`auxiliary.approval` di config) memutuskan izinkan/tahan;
+- [x] Mode `normal`, `accept-edits`, `plan`, `auto`; Shift+Tab di TUI; mode tampil di status bar
+- [x] Plan: hanya tool baca; tool tulis dan perintah ditolak dengan pesan jelas
+- [x] Accept edits: edit file di dalam workspace lolos tanpa tanya, perintah tetap lewat gate
+- [x] Auto: pemeriksa model murah (`auxiliary.approval` di config) memutuskan izinkan/tahan;
       tanpa model pemeriksa, auto jatuh ke bertanya
-- [ ] Path terlindung selalu diperiksa; perubahan pengaturan C-lite sendiri selalu bertanya
-- [ ] Flag `--dangerously-skip-approvals` sebagai satu-satunya jalan ke bypass
-- [ ] Mode `smart` lama dipetakan ke `auto`
+- [x] Path terlindung selalu diperiksa; perubahan pengaturan C-lite sendiri selalu bertanya
+- [x] Flag `--dangerously-skip-approvals` sebagai satu-satunya jalan ke bypass
+- [x] Mode `smart` lama dipetakan ke `auto`
 
 ### Fase 2: panel subagent, `/goal`, checkpoint
 - [ ] Event progres subagent dari `delegation.rs` ke TUI; grid 1/2/2x2/3x2 sesuai jumlah

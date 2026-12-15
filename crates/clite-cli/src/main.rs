@@ -124,6 +124,7 @@ fn runtime_options(
         toolsets: global.toolset_list(),
         cwd,
         yolo: global.yolo,
+        mode: global.permission_mode,
         resume,
         max_turns: global.max_turns,
     })
@@ -198,6 +199,15 @@ mod tests {
         assert_eq!(cli.global.cwd, Some(PathBuf::from("/tmp")));
         assert_eq!(cli.global.resume.as_deref(), Some("abc"));
         assert!(cli.global.yolo);
+    }
+
+    #[test]
+    fn permission_flags() {
+        let cli = parse(&["--dangerously-skip-approvals"]);
+        assert!(cli.global.yolo);
+        let cli = parse(&["chat", "--permission-mode", "plan"]);
+        assert_eq!(cli.global.permission_mode, Some(clite_core::PermissionMode::Plan));
+        assert!(Cli::try_parse_from(["clite-rust", "--permission-mode", "bypass"]).is_err());
     }
 
     #[test]

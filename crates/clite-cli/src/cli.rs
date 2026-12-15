@@ -33,9 +33,13 @@ pub struct GlobalArgs {
     /// Model for this run, optionally as provider:model.
     #[arg(short = 'm', long, global = true, value_name = "MODEL")]
     pub model: Option<String>,
-    /// Skip command approval prompts (hard refusals still apply).
-    #[arg(long, global = true)]
+    /// Start in bypass mode: nothing is asked (hard refusals still apply). The only way into
+    /// bypass; `--yolo` is the old name.
+    #[arg(long = "dangerously-skip-approvals", alias = "yolo", global = true)]
     pub yolo: bool,
+    /// Permission mode to start in: normal, accept-edits, plan or auto (Shift+Tab cycles them).
+    #[arg(long, global = true, value_name = "MODE", value_parser = parse_mode)]
+    pub permission_mode: Option<clite_core::PermissionMode>,
     /// Working directory for tools.
     #[arg(long, global = true, value_name = "DIR")]
     pub cwd: Option<PathBuf>,
@@ -196,4 +200,12 @@ impl GlobalArgs {
             .collect();
         (!list.is_empty()).then_some(list)
     }
+}
+
+fn parse_mode(value: &str) -> Result<clite_core::PermissionMode, String> {
+    clite_core::PermissionMode::parse(value).ok_or_else(|| {
+        format!(
+            "unknown mode {value:?}: choose normal, accept-edits, plan or auto (bypass needs --dangerously-skip-approvals)"
+        )
+    })
 }

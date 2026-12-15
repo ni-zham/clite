@@ -10,7 +10,10 @@ pub mod provider;
 pub mod tool;
 pub mod types;
 
-pub use approval::{ApprovalChoice, ApprovalRequest, Approver};
+pub use approval::{
+    ActionReviewer, ApprovalChoice, ApprovalRequest, Approver, ModeCell, PermissionMode, ReviewRequest,
+    ReviewVerdict,
+};
 pub use config::Config;
 pub use error::ProviderError;
 pub use events::{AgentEvent, EventSink, StatusKind, SubagentEvent};

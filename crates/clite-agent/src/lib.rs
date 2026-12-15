@@ -8,6 +8,7 @@ pub mod deps;
 pub mod memory;
 pub mod messages;
 pub mod prompt;
+pub mod reviewer;
 pub mod runtime;
 pub mod settings;
 pub mod slash;

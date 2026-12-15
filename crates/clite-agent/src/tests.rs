@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use clite_core::approval::ApproveAll;
 use clite_core::{
     AgentEvent, ChatRequest, ChunkFn, Config, Delegator, EventSink, FinishReason, Message,
-    NormalizedResponse, Paths, Provider, ProviderError, Role, StatusKind, StreamChunk, SubagentEvent, Tool,
-    ToolCall, ToolContext, Usage,
+    NormalizedResponse, Paths, PermissionMode, Provider, ProviderError, Role, StatusKind, StreamChunk,
+    SubagentEvent, Tool, ToolCall, ToolContext, Usage,
 };
 use clite_providers::Route;
 use serde_json::{Value, json};
@@ -316,6 +316,7 @@ impl Harness {
             toolsets: None,
             cwd: Some(self.paths.home.clone()),
             yolo: false,
+            mode: None,
             resume: None,
             max_turns: None,
         };
@@ -958,7 +959,7 @@ async fn slash_branch_export_pin_and_copy() {
 }
 
 #[tokio::test]
-async fn slash_model_yolo_and_status() {
+async fn slash_model_mode_and_status() {
     let h = harness();
     let provider = Scripted::named("test", vec![], Some("ok"));
     let rt = h.runtime(QUIET, provider);
@@ -969,11 +970,22 @@ async fn slash_model_yolo_and_status() {
     assert!(!r.is_error, "{}", r.text);
     assert_eq!(rt.model(), "bigger-model");
     let r = rt.slash("/yolo").await;
-    assert_eq!(r.data["yolo"], true);
-    assert!(rt.yolo());
+    assert!(r.is_error && r.text.contains("--dangerously-skip-approvals"), "{}", r.text);
+    assert!(!rt.yolo());
+    let r = rt.slash("/mode bypass").await;
+    assert!(r.is_error);
+    assert_eq!(rt.mode(), PermissionMode::Normal);
+    let r = rt.slash("/mode plan").await;
+    assert!(!r.is_error, "{}", r.text);
+    assert_eq!(r.data["mode"], "plan");
+    assert_eq!(rt.mode(), PermissionMode::Plan);
+    assert_eq!(rt.cycle_mode(), PermissionMode::Auto);
+    assert_eq!(rt.cycle_mode(), PermissionMode::Normal);
+    assert!(rt.slash("/mode sideways").await.is_error);
     let r = rt.slash("/status").await;
     assert!(r.text.contains("bigger-model"));
-    assert!(r.text.contains("approvals OFF"));
+    assert!(r.text.contains("mode normal"), "{}", r.text);
+    assert_eq!(r.data["mode"], "normal");
     let r = rt.slash("/context").await;
     assert!(r.text.contains("Context window"));
 }
@@ -1041,5 +1053,38 @@ fn every_python_command_is_present() {
         assert!(crate::slash::resolve(name).is_some(), "missing /{name}");
     }
     let busy: Vec<&str> = crate::slash::COMMANDS.iter().filter(|c| c.busy_allowed).map(|c| c.name).collect();
-    assert_eq!(busy, vec!["queue", "stop", "steer", "quit", "clear", "help", "status", "usage", "tasks"]);
+    assert_eq!(
+        busy,
+        vec!["queue", "stop", "steer", "quit", "clear", "mode", "help", "status", "usage", "tasks"]
+    );
+}
+
+#[tokio::test]
+async fn plan_mode_refuses_changing_tools_and_tells_the_model() {
+    let h = harness();
+    let provider = Scripted::new(vec![
+        Step::Reply(calls(&[
+            ("c1", "write", json!({"tag": "a"})),
+            ("c2", "sleep_read", json!({"ms": 1, "tag": "r"})),
+        ])),
+        Step::Reply(text("planned")),
+    ]);
+    let agent = h.agent(QUIET, provider.clone(), vec![]);
+    agent.set_mode_cell(Arc::new(clite_core::ModeCell::new(PermissionMode::Plan, false)));
+    agent.try_begin_turn();
+    let report = agent.run_turn(Message::user("change a"), EventSink::none()).await;
+    agent.end_turn();
+    assert_eq!(report.final_text, "planned");
+    let results: Vec<String> =
+        agent.messages().iter().filter(|m| m.role == Role::Tool).map(|m| m.text().to_string()).collect();
+    assert!(results[0].contains("plan"), "{}", results[0]);
+    assert!(!results[1].contains("plan mode"), "{}", results[1]);
+    let first = provider.requests.lock().unwrap()[0].clone();
+    assert!(
+        first.messages.iter().any(|m| m.text().contains("<mode-context>")),
+        "the turn carries the plan note"
+    );
+    // Like recalled memory, the note rides on the stored message and is stripped for display.
+    let user = agent.messages().into_iter().find(|m| m.role == Role::User).unwrap();
+    assert_eq!(crate::memory::strip_turn_context(user.text()), "change a");
 }

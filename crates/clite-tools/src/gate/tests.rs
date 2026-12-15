@@ -11,6 +11,7 @@ mod decision;
 mod differential;
 mod environment;
 mod files;
+mod modes;
 mod python_reading;
 mod redaction;
 mod tables;
@@ -162,7 +163,10 @@ impl World {
         let mut ctx = ToolContext::for_test(PathBuf::from("/tmp"), paths);
         ctx.session_id = "s1".into();
         ctx.platform = platform.into();
-        ctx.approval_mode = mode.into();
+        ctx.mode = match mode {
+            "off" | "bypass" => clite_core::PermissionMode::Bypass,
+            other => clite_core::PermissionMode::parse(other).unwrap_or_default(),
+        };
         ctx.config = Arc::new(config);
         ctx.approver = approver;
         ctx

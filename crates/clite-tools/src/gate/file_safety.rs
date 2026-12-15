@@ -382,6 +382,11 @@ pub fn path_text(path: &str) -> String {
     normpath(&path)
 }
 
+/// Whether the resolved `target` lies inside the working directory `cwd`.
+pub(crate) fn inside_workspace(target: &Path, cwd: &Path) -> bool {
+    is_within(target, cwd)
+}
+
 fn is_within(path: &Path, parent: &Path) -> bool {
     path.starts_with(resolve(parent)) || path.starts_with(lexical(parent))
 }
@@ -398,7 +403,7 @@ fn relative_parts(path: &Path, parent: &Path) -> Option<Vec<String>> {
     )
 }
 
-fn resolve_target(path: &Path, cwd: &Path) -> PathBuf {
+pub(crate) fn resolve_target(path: &Path, cwd: &Path) -> PathBuf {
     let expanded = expand_user(&path.to_string_lossy());
     let absolute = if expanded.is_absolute() { expanded } else { cwd.join(expanded) };
     resolve(&absolute)

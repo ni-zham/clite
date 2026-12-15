@@ -82,3 +82,204 @@ impl Approver for ApproveAll {
         ApprovalChoice::Once
     }
 }
+
+// ── permission modes ─────────────────────────────────────────────────────────────────────
+
+/// How much the agent may do before it asks. Shift+Tab in the TUI cycles
+/// normal → accept-edits → plan → auto (→ bypass, only when started with the bypass flag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
+    /// Dangerous commands and edits outside the workspace are asked about.
+    #[default]
+    Normal,
+    /// File edits pass without asking (protected paths still ask); commands as in normal.
+    AcceptEdits,
+    /// Read only: the agent investigates and proposes a plan; nothing is changed.
+    Plan,
+    /// A reviewer model decides what normal would ask about. Changes to C-lite's own settings
+    /// still ask the user.
+    Auto,
+    /// Nothing is asked. Only reachable with a start flag; hardline refusals still apply.
+    Bypass,
+}
+
+impl PermissionMode {
+    /// The order Shift+Tab walks through.
+    pub const CYCLE: [PermissionMode; 4] =
+        [PermissionMode::Normal, PermissionMode::AcceptEdits, PermissionMode::Plan, PermissionMode::Auto];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PermissionMode::Normal => "normal",
+            PermissionMode::AcceptEdits => "accept-edits",
+            PermissionMode::Plan => "plan",
+            PermissionMode::Auto => "auto",
+            PermissionMode::Bypass => "bypass",
+        }
+    }
+
+    /// Words for the status bar.
+    pub fn label(&self) -> &'static str {
+        match self {
+            PermissionMode::Normal => "normal",
+            PermissionMode::AcceptEdits => "accept edits",
+            PermissionMode::Plan => "plan (read only)",
+            PermissionMode::Auto => "auto (reviewed)",
+            PermissionMode::Bypass => "bypass (nothing asked)",
+        }
+    }
+
+    /// A mode name from a flag, a setting or `/mode`. The old `approvals.mode` values map on:
+    /// `manual` is normal, `smart` is auto. Bypass is never parsed here: it comes only from
+    /// the start flag (see [`PermissionMode::from_setting`]).
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().replace(['_', ' '], "-").as_str() {
+            "normal" | "default" | "manual" | "on" | "ask" => Some(PermissionMode::Normal),
+            "accept-edits" | "acceptedits" | "edits" | "accept" => Some(PermissionMode::AcceptEdits),
+            "plan" | "read-only" | "readonly" => Some(PermissionMode::Plan),
+            "auto" | "smart" | "reviewed" => Some(PermissionMode::Auto),
+            _ => None,
+        }
+    }
+
+    /// The mode `approvals.mode` asks for at start. `off`/`yolo` no longer turn approvals off
+    /// (bypass needs the start flag) and fall back to normal, as does anything unknown.
+    pub fn from_setting(text: &str) -> Self {
+        PermissionMode::parse(text).unwrap_or_default()
+    }
+
+    /// The mode after this one. Bypass joins the cycle only when it was allowed at start.
+    pub fn next(&self, bypass_allowed: bool) -> Self {
+        match self {
+            PermissionMode::Normal => PermissionMode::AcceptEdits,
+            PermissionMode::AcceptEdits => PermissionMode::Plan,
+            PermissionMode::Plan => PermissionMode::Auto,
+            PermissionMode::Auto if bypass_allowed => PermissionMode::Bypass,
+            PermissionMode::Auto | PermissionMode::Bypass => PermissionMode::Normal,
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            PermissionMode::Normal => 0,
+            PermissionMode::AcceptEdits => 1,
+            PermissionMode::Plan => 2,
+            PermissionMode::Auto => 3,
+            PermissionMode::Bypass => 4,
+        }
+    }
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => PermissionMode::AcceptEdits,
+            2 => PermissionMode::Plan,
+            3 => PermissionMode::Auto,
+            4 => PermissionMode::Bypass,
+            _ => PermissionMode::Normal,
+        }
+    }
+}
+
+/// The live mode of one conversation, shared by the agent, its subagents and the UI.
+#[derive(Debug, Default)]
+pub struct ModeCell {
+    mode: std::sync::atomic::AtomicU8,
+    bypass_allowed: bool,
+}
+
+impl ModeCell {
+    /// `bypass_allowed` is the start flag; without it `Bypass` is never entered.
+    pub fn new(mode: PermissionMode, bypass_allowed: bool) -> Self {
+        let mode =
+            if mode == PermissionMode::Bypass && !bypass_allowed { PermissionMode::Normal } else { mode };
+        ModeCell { mode: std::sync::atomic::AtomicU8::new(mode.to_u8()), bypass_allowed }
+    }
+    pub fn get(&self) -> PermissionMode {
+        PermissionMode::from_u8(self.mode.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    /// Set the mode; `Bypass` without the start flag is refused (returns false).
+    pub fn set(&self, mode: PermissionMode) -> bool {
+        if mode == PermissionMode::Bypass && !self.bypass_allowed {
+            return false;
+        }
+        self.mode.store(mode.to_u8(), std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+    /// Step to the next mode and return it.
+    pub fn cycle(&self) -> PermissionMode {
+        let next = self.get().next(self.bypass_allowed);
+        self.set(next);
+        next
+    }
+    pub fn bypass_allowed(&self) -> bool {
+        self.bypass_allowed
+    }
+}
+
+// ── reviewer (auto mode) ─────────────────────────────────────────────────────────────────
+
+/// What auto mode shows the reviewer model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewRequest {
+    /// The command, or a description of the file change.
+    pub action: String,
+    /// Why it was flagged.
+    pub reason: String,
+    pub tool_name: String,
+}
+
+/// The reviewer's answer. Anything but a clear allow or block is `Unsure`, which asks the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewVerdict {
+    Allow,
+    Block(String),
+    Unsure,
+}
+
+/// Decides, in auto mode, what normal mode would ask the user about. Implemented in
+/// `clite-agent` with a (cheap) side model.
+#[async_trait]
+pub trait ActionReviewer: Send + Sync {
+    async fn review(&self, request: ReviewRequest) -> ReviewVerdict;
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[test]
+    fn cycle_skips_bypass_without_the_flag() {
+        let cell = ModeCell::new(PermissionMode::Normal, false);
+        let seen: Vec<_> = (0..5).map(|_| cell.cycle()).collect();
+        assert_eq!(
+            seen,
+            [
+                PermissionMode::AcceptEdits,
+                PermissionMode::Plan,
+                PermissionMode::Auto,
+                PermissionMode::Normal,
+                PermissionMode::AcceptEdits
+            ]
+        );
+        assert!(!cell.set(PermissionMode::Bypass));
+        assert_eq!(cell.get(), PermissionMode::AcceptEdits);
+    }
+
+    #[test]
+    fn cycle_includes_bypass_with_the_flag() {
+        let cell = ModeCell::new(PermissionMode::Auto, true);
+        assert_eq!(cell.cycle(), PermissionMode::Bypass);
+        assert_eq!(cell.cycle(), PermissionMode::Normal);
+    }
+
+    #[test]
+    fn settings_map_old_names_and_never_bypass() {
+        assert_eq!(PermissionMode::from_setting("manual"), PermissionMode::Normal);
+        assert_eq!(PermissionMode::from_setting("smart"), PermissionMode::Auto);
+        assert_eq!(PermissionMode::from_setting("accept_edits"), PermissionMode::AcceptEdits);
+        assert_eq!(PermissionMode::from_setting("off"), PermissionMode::Normal);
+        assert_eq!(PermissionMode::from_setting("yolo"), PermissionMode::Normal);
+        assert_eq!(PermissionMode::parse("bypass"), None);
+        assert_eq!(ModeCell::new(PermissionMode::Bypass, false).get(), PermissionMode::Normal);
+    }
+}

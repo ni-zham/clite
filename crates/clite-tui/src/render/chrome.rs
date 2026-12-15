@@ -616,8 +616,10 @@ pub fn welcome_rows(app: &App, w: usize, theme: &Theme) -> Vec<WLine> {
     if !cwd.is_empty() {
         rows.push(field("cwd", crate::text::truncate_front(&cwd, inner.saturating_sub(11)), theme.text));
     }
-    if app.status.yolo {
-        rows.push(field("approval", "off (yolo): commands run without asking".into(), theme.error));
+    match app.status.mode.as_str() {
+        "bypass" => rows.push(field("approval", "bypass: nothing is asked".into(), theme.error)),
+        "" | "normal" => {}
+        other => rows.push(field("approval", format!("{other} · shift+tab to change"), theme.text)),
     }
     rows.push(WLine::blank());
     rows.push(clip(

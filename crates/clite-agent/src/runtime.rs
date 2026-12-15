@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
-use clite_core::{Approver, Config, EventSink, Message, Paths, Usage};
+use clite_core::{Approver, Config, EventSink, Message, ModeCell, Paths, PermissionMode, Usage};
 use clite_state::SessionInfo;
 use serde_json::Value;
 
@@ -27,8 +27,11 @@ pub struct RuntimeOptions {
     pub model: Option<String>,
     pub toolsets: Option<Vec<String>>,
     pub cwd: Option<PathBuf>,
-    /// --yolo: approval mode "off" (hardline refusals still apply).
+    /// The bypass start flag (`--dangerously-skip-approvals`, alias `--yolo`): start in bypass
+    /// and let Shift+Tab reach it. The only way into bypass; hardline refusals still apply.
     pub yolo: bool,
+    /// The mode to start in (`--permission-mode`); default: `approvals.mode` from the config.
+    pub mode: Option<PermissionMode>,
     /// Resume this session id instead of starting a new one.
     pub resume: Option<String>,
     pub max_turns: Option<u32>,
@@ -123,6 +126,8 @@ pub struct Runtime {
     pub(crate) cwd: PathBuf,
     pub(crate) pending_images: Mutex<Vec<Value>>,
     pub(crate) tool_progress: Mutex<Option<String>>,
+    /// The live permission mode, shared with every agent of this runtime.
+    pub(crate) mode: Arc<ModeCell>,
 }
 
 fn profile_name(paths: &Paths) -> String {
@@ -202,6 +207,7 @@ impl Runtime {
             }
             None => None,
         };
+        let mode = Arc::new(start_mode(&options, &config));
         let runtime = Runtime {
             approver: approver.clone(),
             config: RwLock::new(config),
@@ -213,10 +219,10 @@ impl Runtime {
             cwd,
             pending_images: Mutex::new(Vec::new()),
             tool_progress: Mutex::new(None),
+            mode,
             options,
         };
         let agent = runtime.make_agent(session_id, parts.route, parts.provider);
-        agent.set_yolo(runtime.options.yolo);
         *runtime.agent.write().unwrap() = agent;
         Ok(Arc::new(runtime))
     }
@@ -244,14 +250,15 @@ impl Runtime {
         route: clite_providers::Route,
         provider: Arc<dyn clite_core::Provider>,
     ) -> Arc<Agent> {
-        Agent::new(self.setup(), session_id, route, provider)
+        let agent = Agent::new(self.setup(), session_id, route, provider);
+        agent.set_mode_cell(self.mode.clone());
+        agent
     }
 
-    /// Replace the conversation (keeping the model, yolo and reasoning effort).
+    /// Replace the conversation (keeping the model, the mode and the reasoning effort).
     pub(crate) fn replace_agent(&self, session_id: Option<String>) -> Arc<Agent> {
         let old = self.agent();
         let agent = self.make_agent(session_id, old.route(), old.provider());
-        agent.set_yolo(old.yolo());
         agent.set_reasoning_effort(&old.reasoning_effort());
         *self.agent.write().unwrap() = agent.clone();
         agent
@@ -295,8 +302,41 @@ impl Runtime {
     pub fn is_busy(&self) -> bool {
         self.agent().is_busy()
     }
+    /// Whether nothing is asked (bypass mode, from the start flag).
     pub fn yolo(&self) -> bool {
-        self.agent().yolo()
+        self.mode() == PermissionMode::Bypass
+    }
+    /// The permission mode in force.
+    pub fn mode(&self) -> PermissionMode {
+        self.mode.get()
+    }
+    /// Whether the session was started with the bypass flag.
+    pub fn bypass_allowed(&self) -> bool {
+        self.mode.bypass_allowed()
+    }
+    /// Switch to `mode`. Bypass is refused unless the session started with the bypass flag.
+    /// A running turn is told about the change.
+    pub fn set_mode(&self, mode: PermissionMode) -> Result<PermissionMode, String> {
+        let before = self.mode();
+        if !self.mode.set(mode) {
+            return Err(BYPASS_NEEDS_FLAG.to_string());
+        }
+        self.tell_turn_about_mode(before, mode);
+        Ok(mode)
+    }
+    /// Step to the next mode (Shift+Tab) and return it.
+    pub fn cycle_mode(&self) -> PermissionMode {
+        let before = self.mode();
+        let after = self.mode.cycle();
+        self.tell_turn_about_mode(before, after);
+        after
+    }
+    fn tell_turn_about_mode(&self, before: PermissionMode, after: PermissionMode) {
+        let agent = self.agent();
+        if before == after || !agent.is_busy() {
+            return;
+        }
+        agent.queue_note(&mode_change_note(after));
     }
     /// How much tool progress the surface should show (`display.tool_progress`, or `/verbose`).
     pub fn tool_progress(&self) -> String {
@@ -516,4 +556,47 @@ fn placeholder_agent() -> Arc<Agent> {
         api_mode: "mock".into(),
     };
     Agent::new(setup, Some("placeholder".into()), route, Arc::new(Nothing))
+}
+
+/// What `/mode bypass` and `/yolo` answer: bypass is a start flag only.
+pub const BYPASS_NEEDS_FLAG: &str = "Bypass (nothing asked) can only be turned on at start: run clite-rust \
+with --dangerously-skip-approvals. Use Shift+Tab or /mode to switch between normal, accept-edits, plan \
+and auto.";
+
+/// The mode a runtime starts in: the flags first, then `approvals.mode` (old names map on; `off`
+/// no longer turns approvals off).
+fn start_mode(options: &RuntimeOptions, config: &Config) -> ModeCell {
+    if options.yolo {
+        return ModeCell::new(PermissionMode::Bypass, true);
+    }
+    let mode = options.mode.unwrap_or_else(|| {
+        let setting = config.get_str("approvals.mode");
+        let setting = setting.trim();
+        if matches!(setting.to_ascii_lowercase().as_str(), "off" | "yolo" | "false" | "bypass") {
+            tracing::warn!(
+                "approvals.mode: {setting} no longer turns approvals off; starting in normal mode. \
+                 Bypass needs the --dangerously-skip-approvals flag."
+            );
+        }
+        PermissionMode::from_setting(setting)
+    });
+    ModeCell::new(mode, false)
+}
+
+/// The note a running turn gets when the user switches mode mid-turn.
+pub fn mode_change_note(mode: PermissionMode) -> String {
+    let what = match mode {
+        PermissionMode::Plan => crate::agent::PLAN_MODE_NOTE,
+        PermissionMode::Normal => {
+            "The user switched to normal mode: changes are allowed again; risky ones are asked about."
+        }
+        PermissionMode::AcceptEdits => {
+            "The user switched to accept-edits mode: file edits in the workspace go ahead without asking."
+        }
+        PermissionMode::Auto => {
+            "The user switched to auto mode: a reviewer decides on risky actions instead of asking the user."
+        }
+        PermissionMode::Bypass => "The user switched to bypass mode: nothing is asked.",
+    };
+    format!("[{what}]")
 }

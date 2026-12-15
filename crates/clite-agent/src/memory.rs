@@ -76,8 +76,14 @@ pub fn wrap_memory_context(text: &str) -> String {
     )
 }
 
-static CONTEXT_BLOCK: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?s)<memory-context>.*?</memory-context>\s*").unwrap());
+/// A note about the permission mode that rides on the user's message (plan mode).
+pub fn wrap_mode_context(text: &str) -> String {
+    format!("<mode-context>\n[{}]\n</mode-context>", text.trim())
+}
+
+static CONTEXT_BLOCK: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?s)<memory-context>.*?</memory-context>\s*|\s*<mode-context>.*?</mode-context>\s*").unwrap()
+});
 
 /// The user's own words: the recalled block and the nudge that rode on the message removed.
 pub fn strip_turn_context(text: &str) -> String {

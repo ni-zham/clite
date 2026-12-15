@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::approval::Approver;
+use crate::approval::{ActionReviewer, Approver, PermissionMode};
 use crate::config::Config;
 use crate::events::EventSink;
 use crate::paths::Paths;
@@ -42,8 +42,10 @@ pub struct ToolContext {
     pub approver: Arc<dyn Approver>,
     pub events: EventSink,
     pub cancel: CancellationToken,
-    /// "on" (default), "smart", or "off" (what --yolo sets).
-    pub approval_mode: String,
+    /// The permission mode in force for this call (normal, accept-edits, plan, auto, bypass).
+    pub mode: PermissionMode,
+    /// Decides, in auto mode, what normal mode would ask about. None: auto asks the user.
+    pub reviewer: Option<Arc<dyn ActionReviewer>>,
     pub delegator: Option<Arc<dyn Delegator>>,
     /// Delegation depth of the calling agent.
     pub depth: u32,
@@ -72,7 +74,8 @@ impl ToolContext {
             approver: Arc::new(crate::approval::DenyAll),
             events: EventSink::none(),
             cancel: CancellationToken::new(),
-            approval_mode: "on".into(),
+            mode: PermissionMode::Normal,
+            reviewer: None,
             delegator: None,
             depth: 0,
             session_state: Arc::new(SessionState::default()),

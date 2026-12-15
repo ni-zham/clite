@@ -208,7 +208,8 @@ fn slash_menu_shows_matching_commands() {
     let mut a = app();
     typ(&mut a, "/mo");
     let s = joined(&screen(&mut a, 80, 24));
-    assert!(s.contains("❯ /model"), "{s}");
+    assert!(s.contains("❯ /mode"), "{s}");
+    assert!(s.contains("/model"));
     assert!(s.contains("/mouse"));
     assert!(!s.contains("/undo"));
 }

@@ -17,9 +17,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use clite_core::{
-    AgentEvent, Approver, ChatRequest, Config, Delegator, EventSink, FinishReason, Message,
-    NormalizedResponse, Paths, Provider, ProviderError, RequestParams, Role, SessionState, StatusKind,
-    StreamChunk, Tool, ToolCall, ToolContext, ToolSchema, Usage, tool_error,
+    ActionReviewer, AgentEvent, Approver, ChatRequest, Config, Delegator, EventSink, FinishReason, Message,
+    ModeCell, NormalizedResponse, Paths, PermissionMode, Provider, ProviderError, RequestParams, Role,
+    SessionState, StatusKind, StreamChunk, Tool, ToolCall, ToolContext, ToolSchema, Usage, tool_error,
 };
 use clite_providers::Route;
 use futures::StreamExt;
@@ -132,7 +132,7 @@ pub struct Agent {
     events: Mutex<EventSink>,
     pub session_state: Arc<SessionState>,
     pub memory: Arc<MemoryManager>,
-    yolo: AtomicBool,
+    mode: Mutex<Arc<ModeCell>>,
     reasoning_effort: Mutex<String>,
     max_turns: Option<u32>,
     running: AtomicBool,
@@ -280,7 +280,7 @@ impl Agent {
                 events: Mutex::new(EventSink::none()),
                 session_state: Arc::new(SessionState::default()),
                 memory,
-                yolo: AtomicBool::new(false),
+                mode: Mutex::new(Arc::new(ModeCell::default())),
                 reasoning_effort: Mutex::new(reasoning),
                 max_turns,
                 running: AtomicBool::new(false),
@@ -362,11 +362,16 @@ impl Agent {
     pub fn is_busy(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
-    pub fn yolo(&self) -> bool {
-        self.yolo.load(Ordering::SeqCst)
+    /// The permission mode in force (shared with subagents and the UI).
+    pub fn mode(&self) -> PermissionMode {
+        self.mode.lock().unwrap().get()
     }
-    pub fn set_yolo(&self, on: bool) {
-        self.yolo.store(on, Ordering::SeqCst)
+    pub fn mode_cell(&self) -> Arc<ModeCell> {
+        self.mode.lock().unwrap().clone()
+    }
+    /// Share `cell` as this agent's mode (the runtime's, or a parent's).
+    pub fn set_mode_cell(&self, cell: Arc<ModeCell>) {
+        *self.mode.lock().unwrap() = cell;
     }
     pub fn reasoning_effort(&self) -> String {
         self.reasoning_effort.lock().unwrap().clone()
@@ -625,6 +630,9 @@ impl Agent {
                 }
             }
         }
+        if self.depth == 0 && self.mode() == PermissionMode::Plan {
+            extra.push(crate::memory::wrap_mode_context(PLAN_MODE_NOTE));
+        }
         if !extra.is_empty() {
             let addition = extra.join("\n\n");
             user.content = Some(messages::append_text(user.text(), &addition));
@@ -687,9 +695,16 @@ impl Agent {
     }
 
     fn refund_iteration(&self) {
-        let _ = self
-            .iterations_used
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)));
+        // A compare-and-swap loop: works on the minimum Rust (1.88) and on newer releases, where
+        // fetch_update is deprecated in favour of try_update.
+        let mut current = self.iterations_used.load(Ordering::SeqCst);
+        loop {
+            let next = current.saturating_sub(1);
+            match self.iterations_used.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(seen) => current = seen,
+            }
+        }
     }
 
     async fn begin_iteration(&self, st: &mut TurnState) -> Flow {
@@ -1039,15 +1054,14 @@ impl Agent {
         self.tools.iter().find(|t| t.name() == name).cloned()
     }
 
-    fn approval_mode(&self) -> String {
-        if self.yolo() || self.setup.config.get_str("approvals.mode") == "off" {
-            "off".into()
-        } else {
-            "on".into()
-        }
+    fn reviewer(&self, mode: PermissionMode) -> Option<Arc<dyn ActionReviewer>> {
+        (mode == PermissionMode::Auto).then(|| {
+            Arc::new(crate::reviewer::AgentReviewer::new(self.weak_self.clone())) as Arc<dyn ActionReviewer>
+        })
     }
 
     fn tool_context(&self, call_id: &str, cancel: &CancellationToken) -> ToolContext {
+        let mode = self.mode();
         let max_depth =
             self.setup.config.get_u64("delegation.max_spawn_depth").filter(|v| *v > 0).unwrap_or(1) as u32;
         let delegator: Option<Arc<dyn Delegator>> = if self.depth < max_depth {
@@ -1066,7 +1080,8 @@ impl Agent {
             approver: self.setup.approver.clone(),
             events: self.events(),
             cancel: cancel.clone(),
-            approval_mode: self.approval_mode(),
+            mode,
+            reviewer: self.reviewer(mode),
             delegator,
             depth: self.depth,
             session_state: self.session_state.clone(),
@@ -1095,6 +1110,9 @@ impl Agent {
         let started = Instant::now();
         let result = match self.find_tool(&call.name) {
             None => tool_error(format!("Unknown tool: {}", call.name)),
+            Some(tool) if self.mode() == PermissionMode::Plan && !allowed_in_plan(tool.as_ref()) => {
+                tool_error(clite_tools::gate::PLAN_REFUSAL)
+            }
             Some(tool) => {
                 let ctx = self.tool_context(&call.id, cancel);
                 tokio::select! {
@@ -1388,9 +1406,26 @@ impl Agent {
             Some(self.session_id.clone()),
             Some(self.cancel_token()),
         );
-        child.set_yolo(self.yolo());
+        child.set_mode_cell(self.mode_cell());
         child
     }
+}
+
+/// What the model reads at the start of every turn while plan mode is on.
+pub const PLAN_MODE_NOTE: &str = "Plan mode is on. Do not change anything: no file edits, no commands \
+that write, install, delete or push. Read and investigate as much as you need, then answer with a \
+concrete step-by-step plan for the user to approve. The user switches the mode when they want the \
+plan carried out.";
+
+/// The tools plan mode keeps: those that only read, plus the ones that plan (todo), ask
+/// (clarify), hand reading work to subagents (which inherit plan mode), and the terminal, whose
+/// commands the gate limits to reading ones.
+pub fn allowed_in_plan(tool: &dyn Tool) -> bool {
+    tool.read_only()
+        || matches!(
+            tool.name(),
+            "terminal" | "todo" | "clarify" | "delegate_task" | "session_search" | "memory"
+        )
 }
 
 pub fn new_session_id() -> String {

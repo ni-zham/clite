@@ -134,7 +134,7 @@ async fn a_remembered_delete_does_not_cover_wiping_the_home_directory() {
 }
 
 #[tokio::test]
-async fn mode_off_skips_the_prompt() {
+async fn bypass_skips_the_prompt() {
     let world = World::new();
     let fake = Fake::answering(Deny);
     let ctx = world.ctx("cli", "off", fake.clone());
@@ -142,10 +142,9 @@ async fn mode_off_skips_the_prompt() {
     assert!(decision.approved && decision.reason == "approvals are off");
     assert!(fake.asked().is_empty());
 
-    // The config's approvals.mode: off does the same; smart counts as manual.
+    // The config no longer turns approvals off: only the start flag does (the gate reads the
+    // session's mode, never approvals.mode).
     world.write_config("approvals:\n  mode: off\n");
-    assert!(world.check("rm -rf build", false, &world.ctx("cli", "on", fake.clone())).await.approved);
-    world.write_config("approvals:\n  mode: smart\n");
     assert!(!world.check("rm -rf build", false, &world.ctx("cli", "on", fake.clone())).await.approved);
     assert_eq!(fake.asked().len(), 1);
 }

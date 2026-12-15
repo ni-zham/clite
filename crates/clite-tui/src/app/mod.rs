@@ -82,7 +82,8 @@ pub struct RuntimeInfo {
     pub title: String,
     pub cwd: String,
     pub home: String,
-    pub yolo: bool,
+    /// The permission mode (`PermissionMode::as_str`).
+    pub mode: String,
     pub context_used: u64,
     pub context_total: u64,
     pub usage: Usage,
@@ -159,6 +160,8 @@ pub enum Effect {
     SetMouse(bool),
     /// Repaint the whole screen (Ctrl+L).
     Redraw,
+    /// Step to the next permission mode (Shift+Tab).
+    CycleMode,
 }
 
 /// What the last frame measured: the renderer's report, so scrolling works in lines.
@@ -406,6 +409,9 @@ impl App {
     }
 
     fn set_info(&mut self, info: RuntimeInfo) {
+        if !self.info.mode.is_empty() && info.mode != self.info.mode {
+            self.flash(format!("Mode: {} (Shift+Tab to change)", mode_label(&info.mode)), Level::Info);
+        }
         let s = &mut self.status;
         s.model = info.model.clone();
         s.provider = info.provider.clone();
@@ -413,7 +419,7 @@ impl App {
         s.title = info.title.clone();
         s.cwd = info.cwd.clone();
         s.home = info.home.clone();
-        s.yolo = info.yolo;
+        s.mode = info.mode.clone();
         s.context_used = info.context_used;
         s.context_total = info.context_total;
         self.info = info;
@@ -495,6 +501,7 @@ impl App {
             KeyCode::Enter if m.shift || m.alt => self.newline(),
             KeyCode::Enter => self.enter(m.ctrl, fx),
             KeyCode::Tab => self.tab(),
+            KeyCode::BackTab => fx.push(Effect::CycleMode),
             KeyCode::Up | KeyCode::Down if !self.popup().is_empty() => {
                 let n = self.popup().len();
                 self.popup_selected = if key.code == KeyCode::Up {
@@ -1088,3 +1095,14 @@ pub fn default_catalog() -> Vec<CommandEntry> {
 
 #[cfg(test)]
 mod tests;
+
+/// How a permission mode reads in a flash message.
+fn mode_label(mode: &str) -> &str {
+    match mode {
+        "accept-edits" => "accept edits",
+        "plan" => "plan (read only)",
+        "auto" => "auto (reviewed)",
+        "bypass" => "bypass (nothing asked)",
+        other => other,
+    }
+}

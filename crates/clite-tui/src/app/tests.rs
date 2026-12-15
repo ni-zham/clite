@@ -563,7 +563,7 @@ fn status_reflects_the_running_turn() {
         provider: "p".into(),
         session_id: "abc".into(),
         title: "T".into(),
-        yolo: true,
+        mode: "auto".into(),
         context_used: 10,
         context_total: 100,
         ..Default::default()
@@ -580,7 +580,7 @@ fn status_reflects_the_running_turn() {
         model: "m".into(),
     });
     let s = h.app.status_state();
-    assert!(s.busy && s.yolo);
+    assert!(s.busy && s.mode == "auto");
     assert_eq!(s.activity, "running terminal");
     assert_eq!(s.input_tokens, 150);
     assert_eq!(s.ttft, Some(Duration::from_millis(300)));
