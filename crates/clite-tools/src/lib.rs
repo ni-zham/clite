@@ -43,6 +43,8 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(web_search::WebSearchTool),
         Arc::new(skills::SkillsListTool),
         Arc::new(skills::SkillViewTool),
+        Arc::new(messaging::SendMessageTool),
+        Arc::new(messaging::SendFileTool),
     ]
 }
 

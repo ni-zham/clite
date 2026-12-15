@@ -167,9 +167,21 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
   Telegram/WhatsApp dan pengiriman jawaban webhook ke channel (fase 4)
 
 ### Fase 4: gateway pesan
-- [ ] Telegram (polling dan webhook, persetujuan dengan tombol, pemilih model dan reasoning, suara)
-- [ ] Discord, Slack; pairing dan kontrol akses
-- [ ] `send_message`, `send_file`, home channel
+- [x] Crate `clite-gateway`: runner (sesi per chat, antrean dan mode sibuk, `/new`, `/approve`,
+      `/deny`, `/sethome`, `/restart`, reset harian dan sesi menganggur), persetujuan dengan tombol
+      atau teks, pertanyaan klarifikasi, progres tool, streaming dengan edit pesan, tombol salin
+      blok kode, lampiran (gambar diteruskan ke model, dokumen disimpan, batas ukuran)
+- [x] Pairing dan kontrol akses: `allowed_users`, kode pairing, `clite-rust gateway pair`
+- [x] Telegram: long polling dan webhook (rahasia wajib, dicek waktu-konstan), MarkdownV2 dengan
+      cadangan teks biasa, flood/conflict retry, penerima update anti-dobel, menu perintah,
+      unduh/unggah file; diuji ke Bot API tiruan
+- [x] Tool `send_message` dan `send_file`, home channel
+- [x] `clite-rust gateway run|status|install|uninstall|start|stop|restart|logs|pair`;
+      layanan user systemd/launchd; `clite-rust serve --gateway` menerima webhook Telegram di
+      `/api/webhooks/telegram`
+- [ ] Fase 4b: Discord, Slack, pemilih `/model` dan `/reasoning`
+- Menunggu fase berikutnya: transkripsi suara (fase 9), reaksi dan streaming draft, IP cadangan
+  saat api.telegram.org diblokir
 
 ### Fase 5: cron dan otonomi
 - [ ] Jadwal dan job, tool `cronjob`, `clite-rust cron`

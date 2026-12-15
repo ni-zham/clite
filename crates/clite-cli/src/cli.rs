@@ -94,6 +94,12 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<ServeAction>,
     },
+    /// Run the messaging gateway (Telegram now; Discord and Slack later) or manage it as a
+    /// user service.
+    Gateway {
+        #[command(subcommand)]
+        action: Option<GatewayAction>,
+    },
     /// Run the server and open the web dashboard.
     Dashboard {
         #[command(flatten)]
@@ -121,6 +127,49 @@ pub struct ServeArgs {
     /// Allow binding beyond loopback without TLS (the token would cross the network in clear text).
     #[arg(long)]
     pub insecure: bool,
+    /// Also run the messaging gateway in this process (it then takes Telegram's webhook on
+    /// /api/webhooks/telegram).
+    #[arg(long)]
+    pub gateway: bool,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum GatewayAction {
+    /// Run the gateway in the foreground (the default).
+    Run {
+        /// Seconds to let running turns finish when stopping.
+        #[arg(long, default_value_t = 60)]
+        drain: u64,
+    },
+    /// Show the platforms, whether the gateway runs, and the paired users.
+    Status,
+    /// Write a user service (systemd on Linux, launchd on macOS) that runs `gateway run`.
+    Install,
+    /// Remove the user service.
+    Uninstall,
+    /// Start the user service.
+    Start,
+    /// Stop the user service.
+    Stop,
+    /// Restart the user service.
+    Restart,
+    /// Show the user service's recent log.
+    Logs,
+    /// List, approve or revoke the users who may talk to the gateway.
+    Pair {
+        #[command(subcommand)]
+        action: Option<PairAction>,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum PairAction {
+    /// Show pending codes and approved users.
+    List,
+    /// Approve the user who was given this code.
+    Approve { platform: String, code: String },
+    /// Take a user's access away.
+    Revoke { platform: String, user_id: String },
 }
 
 #[derive(Debug, Clone, Subcommand)]

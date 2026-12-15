@@ -2,6 +2,7 @@
 
 mod cli;
 mod commands;
+mod gateway;
 mod repl;
 
 use std::io::IsTerminal;
@@ -99,6 +100,10 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             Ok(serve_tokens(&paths, action))
         }
         Some(Command::Serve { options, action: None }) => serve(paths, config, &global, options, false).await,
+        Some(Command::Gateway { action }) => {
+            gateway::command(paths, config, &global, action.unwrap_or(cli::GatewayAction::Run { drain: 60 }))
+                .await
+        }
         Some(Command::Dashboard { options, no_open }) => {
             serve(paths, config, &global, options, !no_open).await
         }
@@ -118,6 +123,7 @@ async fn serve(
     args: cli::ServeArgs,
     open_browser: bool,
 ) -> anyhow::Result<i32> {
+    let args_gateway = args.gateway;
     let mut factory = clite_rpc::hub::DefaultFactory::new(paths.clone());
     factory.provider = global.provider.clone();
     factory.max_turns = global.max_turns;
@@ -136,7 +142,17 @@ async fn serve(
         open_browser,
         ..clite_server::ServeOptions::default()
     };
-    clite_server::serve(hub, options).await
+    if !args_gateway {
+        return clite_server::serve(hub, options).await;
+    }
+    let stop = tokio_util::sync::CancellationToken::new();
+    let gateway = tokio::spawn(gateway::run_in_process(paths.clone(), global.clone(), stop.clone()));
+    let code = clite_server::serve(hub, options).await;
+    stop.cancel();
+    if let Ok(Err(e)) = gateway.await {
+        eprintln!("clite-rust: gateway: {e:#}");
+    }
+    code
 }
 
 /// `clite-rust serve token create|list|revoke`.

@@ -5,6 +5,7 @@ pub mod config;
 pub mod error;
 pub mod events;
 pub mod io;
+pub mod messaging;
 pub mod paths;
 pub mod provider;
 pub mod tool;

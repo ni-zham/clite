@@ -252,10 +252,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/ws", get(api_ws))
         .route("/", get(index))
         .route("/assets/{*path}", get(asset));
+    // Telegram signs its deliveries with its own secret header and cannot send the token. The
+    // route answers 404 unless a gateway runs in this process (`serve --gateway`), whose
+    // adapter checks that header.
+    open = open.route("/api/webhooks/telegram", post(crate::webhooks::telegram));
     if webhooks {
-        // Telegram and WhatsApp sign their own deliveries and cannot send the token; they
-        // reach the gateway's adapters, which are not in this build yet.
-        open = open.route("/api/webhooks/telegram", post(crate::webhooks::platform_not_here)).route(
+        // WhatsApp's adapter is not in this build yet.
+        open = open.route(
             "/api/webhooks/whatsapp",
             get(crate::webhooks::platform_not_here).post(crate::webhooks::platform_not_here),
         );

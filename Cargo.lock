@@ -392,12 +392,14 @@ dependencies = [
  "clap",
  "clite-agent",
  "clite-core",
+ "clite-gateway",
  "clite-providers",
  "clite-rpc",
  "clite-server",
  "clite-state",
  "clite-tools",
  "clite-tui",
+ "dirs",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -425,6 +427,36 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "clite-gateway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "clite-agent",
+ "clite-core",
+ "clite-rpc",
+ "clite-state",
+ "clite-tools",
+ "futures",
+ "getrandom 0.2.17",
+ "hmac",
+ "libc",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "uuid",
 ]
 
@@ -478,6 +510,7 @@ name = "clite-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "chrono",

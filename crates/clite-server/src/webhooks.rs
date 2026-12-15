@@ -43,6 +43,21 @@ pub async fn platform_not_here() -> Response {
     not_found()
 }
 
+/// A Telegram update pushed to `/api/webhooks/telegram`. It reaches the gateway running in this
+/// process (`clite-rust serve --gateway`), whose adapter checks Telegram's secret header; with
+/// no gateway here the route does not exist.
+pub async fn telegram(headers: HeaderMap, raw: Bytes) -> Response {
+    let Some(gateway) = clite_core::messaging::active() else {
+        return not_found();
+    };
+    let secret = headers
+        .get("x-telegram-bot-api-secret-token")
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+    let (status, ok) = gateway.webhook("telegram", &raw, secret.as_deref()).await;
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+    (status, axum::Json(json!({"ok": ok}))).into_response()
+}
+
 pub async fn receive(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,

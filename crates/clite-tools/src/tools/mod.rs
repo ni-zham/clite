@@ -4,6 +4,7 @@ pub mod clarify;
 pub mod code;
 pub mod delegate;
 pub mod file;
+pub mod messaging;
 pub mod process;
 pub mod search;
 pub mod skills;

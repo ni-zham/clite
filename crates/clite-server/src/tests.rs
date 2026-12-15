@@ -462,7 +462,57 @@ async fn webhooks_need_their_signature() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(h.post("/api/webhooks/off", &[("authorization", &auth)], body).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(h.post("/api/webhooks/telegram", &[], body).await.0, StatusCode::NOT_FOUND);
+}
+
+/// The one test that sets the process-wide gateway, so no other test sees it.
+#[tokio::test]
+async fn telegram_updates_reach_the_gateway_running_here() {
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Fake {
+        seen: Mutex<Vec<(String, String, Option<String>)>>,
+    }
+    #[async_trait::async_trait]
+    impl clite_core::messaging::MessageGateway for Fake {
+        async fn send_to(&self, _: &str, _: &str, _: Option<&Value>) -> Result<String, String> {
+            Err("not here".into())
+        }
+        async fn send_file_to(&self, _: &str, _: &str, _: &str, _: Option<&Value>) -> Result<String, String> {
+            Err("not here".into())
+        }
+        async fn webhook(&self, platform: &str, body: &[u8], secret: Option<&str>) -> (u16, bool) {
+            self.seen.lock().unwrap().push((
+                platform.into(),
+                String::from_utf8_lossy(body).into(),
+                secret.map(str::to_string),
+            ));
+            if secret == Some("right") { (200, true) } else { (403, false) }
+        }
+    }
+
+    let h = harness_with(QUIET, None);
+    let update = r#"{"update_id": 7}"#;
+    clite_core::messaging::set_active(None);
+    assert_eq!(h.post("/api/webhooks/telegram", &[], update).await.0, StatusCode::NOT_FOUND);
+
+    let fake = Arc::new(Fake::default());
+    clite_core::messaging::set_active(Some(fake.clone()));
+    let (status, body) =
+        h.post("/api/webhooks/telegram", &[("x-telegram-bot-api-secret-token", "right")], update).await;
+    let (wrong, _) =
+        h.post("/api/webhooks/telegram", &[("x-telegram-bot-api-secret-token", "wrong")], update).await;
+    let (missing, _) = h.post("/api/webhooks/telegram", &[], update).await;
+    clite_core::messaging::set_active(None);
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], json!(true));
+    assert_eq!(wrong, StatusCode::FORBIDDEN);
+    assert_eq!(missing, StatusCode::FORBIDDEN);
+    let seen = fake.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0], ("telegram".into(), update.into(), Some("right".into())));
+    assert_eq!(seen[2].2, None, "no header reaches the adapter as no secret");
 }
 
 // ── the WebSocket ────────────────────────────────────────────────────────────────────────
