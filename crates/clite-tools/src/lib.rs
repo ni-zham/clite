@@ -5,6 +5,7 @@
 //! `web_fetch`, `web_search`, `skills_list`, `skill_view`. Each one reaches the approval gate
 //! (`gate`) through `guard`.
 
+pub mod checkpoints;
 pub mod env;
 pub mod gate;
 mod guard;

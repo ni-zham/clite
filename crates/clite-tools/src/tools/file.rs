@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use clite_core::{Tool, ToolContext};
 use serde_json::{Value, json};
 
+use crate::checkpoints;
 use crate::env::resolve_path;
 use crate::guard;
 use crate::patching::{PatchHunk, apply_replacement, find_tolerant_match, parse_v4a_patch};
@@ -213,11 +214,14 @@ impl Tool for WriteFileTool {
         if !decision.approved {
             return error(guard::refusal("write", &path, &decision.reason));
         }
-        let existed = path.is_file();
+        let before = checkpoints::capture(&path);
+        let existed = before.existed;
         if let Err(e) = clite_core::io::atomic_write(&path, content.as_bytes()) {
             return error(format!("could not write {shown}: {e}"));
         }
-        json!({"path": shown, "bytes_written": content.len(), "created": !existed}).to_string()
+        let checkpointed = checkpoints::record(ctx, before, false);
+        json!({"path": shown, "bytes_written": content.len(), "created": !existed, "checkpointed": checkpointed})
+            .to_string()
     }
 }
 
@@ -327,9 +331,11 @@ impl Tool for PatchTool {
             };
             (apply_replacement(&content, span, new), 1, m.level)
         };
+        let before = checkpoints::capture(&path);
         if let Err(e) = clite_core::io::atomic_write(&path, updated.as_bytes()) {
             return error(format!("could not write {shown}: {e}"));
         }
+        checkpoints::record(ctx, before, false);
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let diff = util::unified_diff(&content, &updated, &name);
         json!({
@@ -453,6 +459,8 @@ async fn patch_mode(args: &Value, ctx: &ToolContext) -> String {
         }
         planned.push((hunk, path));
     }
+    // The state before the patch, for /rollback (recorded only once the whole patch applied).
+    let captured: Vec<checkpoints::Before> = planned.iter().map(|(_, p)| checkpoints::capture(p)).collect();
     let mut applied: Vec<Applied> = Vec::new();
     for (hunk, path) in planned {
         match apply_hunk(hunk, &path) {
@@ -462,6 +470,12 @@ async fn patch_mode(args: &Value, ctx: &ToolContext) -> String {
                 rollback(&applied);
                 return error_with(message, json!({"rolled_back": true}));
             }
+        }
+    }
+    for before in captured {
+        if applied.iter().any(|e| e.path == before.path) {
+            let deleted = !before.path.exists();
+            checkpoints::record(ctx, before, deleted);
         }
     }
     let files: Vec<Value> = applied

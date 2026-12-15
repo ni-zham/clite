@@ -640,6 +640,11 @@ impl Agent {
                 parts.push(json!({"type": "text", "text": addition}));
             }
         }
+        if self.depth == 0 && !messages::is_internal(&user) {
+            // Edits from here on are one checkpoint turn for /rollback (goal follow-ups and
+            // subagents included).
+            clite_tools::checkpoints::begin_turn(&self.session_state, &self.setup.paths, &self.session_id);
+        }
         self.append_message(user);
 
         let route = self.route();
@@ -1407,6 +1412,10 @@ impl Agent {
             Some(self.cancel_token()),
         );
         child.set_mode_cell(self.mode_cell());
+        // A subagent's edits belong to the parent's checkpoint turn.
+        if let Some(turn) = self.session_state.get(clite_tools::checkpoints::STATE_KEY) {
+            child.session_state.set(clite_tools::checkpoints::STATE_KEY, turn);
+        }
         child
     }
 }

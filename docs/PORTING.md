@@ -144,10 +144,14 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 - [x] Mode `smart` lama dipetakan ke `auto`
 
 ### Fase 2: panel subagent, `/goal`, checkpoint
-- [ ] Event progres subagent dari `delegation.rs` ke TUI; grid 1/2/2x2/3x2 sesuai jumlah
-- [ ] `/goal <target>`: loop sampai pemeriksa menyatakan target tercapai, batas langkah dan biaya,
-      bisa dihentikan dengan Esc atau `/stop`
-- [ ] Checkpoint per turn sebelum file ditulis; `/checkpoints` dan `/rollback`
+- [x] Event progres subagent dari `delegation.rs` ke TUI; grid 1/2/2x2/3x2 sesuai jumlah
+      (Ctrl+G menyembunyikan panel; tampilan ringkas di layar pendek)
+- [x] `/goal <target>`: loop sampai pemeriksa menyatakan target tercapai, batas langkah dan biaya,
+      bisa dihentikan dengan Esc atau `/stop` (`goal.max_turns`, `goal.max_tokens`,
+      `auxiliary.goal` untuk model pemeriksa; `/goal stop`, BLOCKED menunggu jawaban pengguna)
+- [x] Checkpoint per turn sebelum file ditulis; `/checkpoints` dan `/rollback` (write_file dan
+      patch; edit subagent dan satu run `/goal` masuk turn yang sama; dipangkas menurut
+      `sessions.retention_days` dan `checkpoints.max_bytes`)
 
 ### Fase 3: server RPC dan HTTP
 - [ ] Crate `clite-rpc`: kontrak dari `contracts.generated.ts`, dispatch, replay event

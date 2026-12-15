@@ -1037,6 +1037,8 @@ fn every_python_command_is_present() {
         "pin",
         "archive",
         "compress",
+        "rollback",
+        "checkpoints",
         "stop",
         "steer",
         "quit",
@@ -1255,4 +1257,72 @@ async fn goal_slash_forms() {
     assert!(rt.slash("/status").await.text.contains("Goal:     stop the flaky test (0 turns so far)"));
     assert_eq!(rt.slash("/goal clear").await.text, "Goal cleared.");
     assert!(rt.goal().is_none());
+}
+
+// ── checkpoints and /rollback ───────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn rollback_undoes_the_file_tools_turn_by_turn() {
+    let h = harness();
+    let work = h._dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = work.canonicalize().unwrap();
+    let file = work.join("a.txt");
+    let provider = Scripted::new(vec![
+        Step::Reply(calls(&[("w1", "write_file", json!({"path": "a.txt", "content": "one\n"}))])),
+        Step::Reply(text("Created.")),
+        Step::Reply(calls(&[(
+            "p1",
+            "patch",
+            json!({"path": "a.txt", "old_string": "one", "new_string": "two"}),
+        )])),
+        Step::Reply(text("Patched.")),
+    ]);
+    let options = RuntimeOptions {
+        paths: h.paths.clone(),
+        config: config(GOAL_QUIET),
+        platform: "cli".into(),
+        provider: None,
+        model: None,
+        toolsets: None,
+        cwd: Some(work.clone()),
+        yolo: false,
+        mode: None,
+        resume: None,
+        max_turns: None,
+    };
+    let source = Arc::new(Source { providers: vec![("test".into(), provider.clone())], fallbacks: vec![] });
+    let builtin = clite_tools::builtin_tools();
+    let tools: Vec<Arc<dyn Tool>> =
+        builtin.into_iter().filter(|t| matches!(t.name(), "write_file" | "patch")).collect();
+    let rt = Runtime::with_parts(
+        options,
+        Arc::new(ApproveAll),
+        RuntimeParts {
+            route: route("test"),
+            provider,
+            source,
+            store: Some(h.store.clone() as Arc<dyn Store>),
+            memory: None,
+            tools,
+        },
+    )
+    .unwrap();
+    assert_eq!(rt.slash("/checkpoints").await.text, crate::slash::NO_CHECKPOINTS);
+    rt.run_turn("make a.txt".into(), EventSink::none()).await.unwrap();
+    rt.run_turn("change it".into(), EventSink::none()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+    let listing = rt.slash("/checkpoints").await.text;
+    assert!(listing.contains("turn 1"), "{listing}");
+    assert!(listing.contains(&format!("  created  {}", file.display())), "{listing}");
+    assert!(listing.contains(&format!("  modified {}", file.display())), "{listing}");
+    assert!(rt.slash("/rollback two").await.is_error);
+    assert!(rt.slash("/rollback 0").await.is_error);
+    let r = rt.slash("/rollback").await;
+    assert_eq!(r.text, "Rolled back 1 turn: 1 file restored, 0 files removed.");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+    let r = rt.slash("/rollback").await;
+    assert_eq!(r.text, "Rolled back 1 turn: 0 files restored, 1 file removed.");
+    assert!(!file.exists());
+    assert_eq!(rt.slash("/rollback").await.text, crate::slash::NO_CHECKPOINTS);
 }

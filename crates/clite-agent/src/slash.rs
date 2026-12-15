@@ -41,6 +41,8 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
     cmd("pin", &[], "", "Mark this session so it is never pruned", false),
     cmd("archive", &[], "", "Hide this session from the session list", false),
     cmd("compress", &[], "[focus]", "Summarise older turns to free context", false),
+    cmd("rollback", &[], "[turns]", "Undo the files the agent changed in the last turn(s)", false),
+    cmd("checkpoints", &[], "", "List the file checkpoints kept for this session", false),
     cmd("stop", &[], "", "Interrupt the running turn", true),
     cmd("steer", &[], "<text>", "Guide the running turn without interrupting it", true),
     cmd("goal", &["goals"], "[target | stop]", "Keep working until a target is met", true),
@@ -183,6 +185,8 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
         "archive" => handle_flag(rt, false),
         "compress" => handle_compress(rt, args).await,
         "stop" => handle_stop(rt),
+        "rollback" => handle_rollback(rt, args),
+        "checkpoints" => handle_checkpoints(rt),
         "goal" => handle_goal(rt, args),
         "quit" => with_action("Goodbye.", SlashAction::Quit),
         "clear" => with_action("", SlashAction::Clear),
@@ -567,6 +571,64 @@ fn handle_stop(rt: &Runtime) -> SlashResult {
     }
     rt.interrupt();
     with_action("Stopping…", SlashAction::Stop)
+}
+
+/// What `/rollback` and `/checkpoints` answer when nothing is stored.
+pub const NO_CHECKPOINTS: &str = "No file checkpoints for this session. Only write_file and patch are \
+recorded; a file changed by a terminal command is not.";
+
+fn handle_rollback(rt: &Runtime, args: &str) -> SlashResult {
+    let args = args.trim();
+    let turns = if args.is_empty() {
+        1
+    } else {
+        match args.parse::<usize>() {
+            Ok(0) => return err("turns must be 1 or more."),
+            Ok(n) => n,
+            Err(_) => {
+                return err(
+                    "Usage: /rollback [turns]. /rollback undoes the last turn; /rollback 3 undoes the \
+                            last three. /checkpoints lists them.",
+                );
+            }
+        }
+    };
+    let result = clite_tools::checkpoints::rollback(&rt.paths(), &rt.session_id(), turns);
+    if result.is_empty() {
+        return ok(NO_CHECKPOINTS);
+    }
+    SlashResult {
+        text: result.summary(),
+        data: json!({
+            "turns": result.restored_groups, "restored": result.restored, "removed": result.removed,
+            "skipped": result.skipped.iter().map(|(p, r)| json!({"path": p, "reason": r})).collect::<Vec<_>>(),
+        }),
+        ..Default::default()
+    }
+}
+
+fn handle_checkpoints(rt: &Runtime) -> SlashResult {
+    let groups = clite_tools::checkpoints::list(&rt.paths(), &rt.session_id());
+    if groups.is_empty() {
+        return ok(NO_CHECKPOINTS);
+    }
+    let mut lines = Vec::new();
+    for group in &groups {
+        let n = group.changes.len();
+        lines.push(format!(
+            "turn {}  {}  {n} file{}",
+            group.turn,
+            when(group.created_at),
+            if n == 1 { "" } else { "s" }
+        ));
+        lines.extend(group.changes.iter().map(|c| format!("  {:<8} {}", c.kind, c.path)));
+    }
+    lines.push("Undo the last turn with /rollback, or the last N with /rollback N.".into());
+    SlashResult {
+        text: lines.join("\n"),
+        data: serde_json::to_value(&groups).unwrap_or_default(),
+        ..Default::default()
+    }
 }
 
 /// What `/goal add|list|pause ...` answers: Python's long-term goals are a cron feature.

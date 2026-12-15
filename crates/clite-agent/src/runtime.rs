@@ -178,6 +178,11 @@ impl Runtime {
         } else {
             None
         };
+        clite_tools::checkpoints::prune(
+            &paths,
+            config.get_f64("sessions.retention_days").unwrap_or(90.0),
+            config.get_u64("checkpoints.max_bytes").unwrap_or(100_000_000),
+        );
         let tools = clite_tools::enabled_tools(&config, &clite_tools::builtin_tools());
         let source: Arc<dyn ProviderSource> =
             Arc::new(DefaultProviderSource { paths: paths.clone(), config: Arc::new(config.clone()) });
