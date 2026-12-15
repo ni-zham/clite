@@ -196,6 +196,8 @@ pub fn progress_line(event: &AgentEvent, display: &Display) -> Option<String> {
                 SubagentEvent::Complete => {
                     Some(format!("  ┊ subagent {}", payload["status"].as_str().unwrap_or("finished")))
                 }
+                // The plain REPL prints steps, not the subagent's streaming text.
+                SubagentEvent::Text => None,
             }
         }
         _ => None,

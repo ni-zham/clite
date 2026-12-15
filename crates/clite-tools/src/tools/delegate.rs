@@ -121,7 +121,7 @@ impl Tool for DelegateTaskTool {
                 let delegator = delegator.clone();
                 async move {
                     let started = Instant::now();
-                    let outcome = delegator.delegate(goal.clone(), context, toolsets, ctx).await;
+                    let outcome = delegator.delegate(index, goal.clone(), context, toolsets, ctx).await;
                     let seconds = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
                     match outcome {
                         Ok(summary) => json!({

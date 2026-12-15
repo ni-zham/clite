@@ -16,9 +16,11 @@ use crate::paths::Paths;
 #[async_trait]
 pub trait Delegator: Send + Sync {
     /// Run one subagent on `goal` (with optional `context`) restricted to `toolsets`
-    /// (empty = the parent's), and return its final report text.
+    /// (empty = the parent's), and return its final report text. `index` is the task's place
+    /// in its `delegate_task` call (0-based), for progress events.
     async fn delegate(
         &self,
+        index: usize,
         goal: String,
         context: String,
         toolsets: Vec<String>,

@@ -79,6 +79,7 @@ pub fn child_tools(parent: &Agent, toolsets: &[String]) -> Vec<Arc<dyn Tool>> {
 impl Delegator for AgentDelegator {
     async fn delegate(
         &self,
+        index: usize,
         goal: String,
         context: String,
         toolsets: Vec<String>,
@@ -132,7 +133,7 @@ impl Delegator for AgentDelegator {
         let spawn_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let goal_preview: String = goal.chars().take(120).collect();
         let base = json!({
-            "index": 0,
+            "index": index,
             "goal": goal_preview,
             "model": route.model,
             "spawn_id": spawn_id,
@@ -160,6 +161,12 @@ impl Delegator for AgentDelegator {
             while let Some(event) = rx.recv().await {
                 match event {
                     AgentEvent::Step { iteration: i } => iteration = i,
+                    AgentEvent::Delta { text } if !text.is_empty() => {
+                        let mut payload = base_fwd.clone();
+                        payload["iteration"] = json!(iteration);
+                        payload["text"] = json!(text);
+                        parent_events.emit(AgentEvent::Subagent { event: SubagentEvent::Text, payload });
+                    }
                     AgentEvent::ToolStart { name, args, .. } => {
                         let mut payload = base_fwd.clone();
                         payload["iteration"] = json!(iteration);

@@ -2,11 +2,13 @@
 //!
 //! The screen, bottom up: the status bar (one or two rows), a footer hint row, the composer
 //! (or the card, picker or question that replaces it), the slash menu and the queue above it,
-//! the spinner line while a turn runs, and the transcript viewport filling the rest. The
+//! the spinner line while a turn runs, the subagent panes while subagents work, and the
+//! transcript viewport filling the rest. The
 //! welcome box is the transcript's first item, so it scrolls away like everything else.
 
 pub mod chrome;
 pub mod items;
+pub mod panes;
 
 use std::sync::Arc;
 
@@ -19,6 +21,9 @@ use crate::app::{App, Metrics, Scroll};
 use crate::text::WLine;
 use crate::theme::Theme;
 use items::{ItemCache, ItemCtx, gap_between};
+
+/// Rows the transcript keeps when the subagent panes are up.
+const MIN_TRANSCRIPT_ROWS: usize = 4;
 
 /// A link drawn on screen, for the driver's OSC 8 pass.
 #[derive(Debug, Clone, PartialEq)]
@@ -102,9 +107,16 @@ impl Renderer {
                 report.cursor = Some((area.x + col as u16, cy as u16));
             }
         }
-        place(&above, buf, &mut report.links, top);
+        let mut above_spinner = place(&above, buf, &mut report.links, top);
         if let Some(s) = spinner {
-            place(&[WLine::blank(), s], buf, &mut report.links, top);
+            above_spinner = place(&[WLine::blank(), s], buf, &mut report.links, top);
+        }
+        // The panes take at most about half the screen and leave the transcript a few rows.
+        let room = (above_spinner.saturating_sub(top) as usize).saturating_sub(MIN_TRANSCRIPT_ROWS);
+        let pane_max = (area.height as usize / 2).min(room);
+        let panes = panes::pane_rows(app, w, pane_max, theme);
+        if !panes.is_empty() {
+            place(&panes, buf, &mut report.links, top);
         }
         let viewport = Rect::new(area.x, top, area.width, y.saturating_sub(top));
 

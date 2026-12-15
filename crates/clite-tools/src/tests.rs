@@ -661,18 +661,21 @@ async fn clarify_asks_the_user_or_says_there_is_nobody() {
 struct Echo {
     running: std::sync::atomic::AtomicUsize,
     peak: std::sync::atomic::AtomicUsize,
+    indexes: std::sync::Mutex<Vec<usize>>,
 }
 
 #[async_trait]
 impl Delegator for Echo {
     async fn delegate(
         &self,
+        index: usize,
         goal: String,
         context: String,
         toolsets: Vec<String>,
         _ctx: &ToolContext,
     ) -> Result<String, String> {
         use std::sync::atomic::Ordering::SeqCst;
+        self.indexes.lock().unwrap().push(index);
         let now = self.running.fetch_add(1, SeqCst) + 1;
         self.peak.fetch_max(now, SeqCst);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -707,6 +710,9 @@ async fn delegate_runs_tasks_concurrently_and_reports_in_order() {
     assert!(s(&r["results"][5]["summary"]).starts_with("t5|"), "{r}");
     let peak = echo.peak.load(SeqCst);
     assert!((2..=3).contains(&peak), "peak concurrency {peak}");
+    let mut indexes = echo.indexes.lock().unwrap().clone();
+    indexes.sort();
+    assert_eq!(indexes, vec![0, 0, 1, 2, 3, 4, 5], "each task gets its place in the call");
     let r = run(&delegate::DelegateTaskTool, json!({"goal": "  "}), &ctx).await;
     assert!(r.get("error").is_some(), "{r}");
     ctx.depth = 5;

@@ -786,7 +786,7 @@ async fn delegation_runs_a_child_and_reports_progress() {
     let (sink, mut rx) = EventSink::channel();
     let mut ctx = ToolContext::for_test(h.paths.home.clone(), h.paths.clone());
     ctx.events = sink;
-    let result = delegator.delegate("write the tag".into(), "".into(), vec![], &ctx).await;
+    let result = delegator.delegate(2, "write the tag".into(), "".into(), vec![], &ctx).await;
     assert_eq!(result, Ok("child finished".to_string()));
     assert_eq!(*h.done.lock().unwrap(), vec!["child"]);
     let events = drain(&mut rx);
@@ -797,7 +797,19 @@ async fn delegation_runs_a_child_and_reports_progress() {
             _ => None,
         })
         .collect();
-    assert_eq!(kinds, vec![SubagentEvent::Start, SubagentEvent::Tool, SubagentEvent::Complete]);
+    assert_eq!(
+        kinds,
+        vec![SubagentEvent::Start, SubagentEvent::Tool, SubagentEvent::Text, SubagentEvent::Complete]
+    );
+    let payloads: Vec<&Value> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Subagent { payload, .. } => Some(payload),
+            _ => None,
+        })
+        .collect();
+    assert!(payloads.iter().all(|p| p["index"] == 2), "every event carries the task's place");
+    assert_eq!(payloads[2]["text"], "child finished");
     // The parent's history is untouched.
     assert_eq!(agent.message_count(), 0);
 }
@@ -811,7 +823,7 @@ async fn delegation_depth_limit() {
     assert_eq!(child.depth, 1);
     let delegator = AgentDelegator { parent: Arc::downgrade(&child) };
     let ctx = ToolContext::for_test(h.paths.home.clone(), h.paths.clone());
-    let result = delegator.delegate("deeper".into(), "".into(), vec![], &ctx).await;
+    let result = delegator.delegate(0, "deeper".into(), "".into(), vec![], &ctx).await;
     let err = result.unwrap_err();
     assert!(err.contains("Delegation depth limit reached (1)"), "{err}");
 }
@@ -831,7 +843,7 @@ async fn interrupting_the_parent_cancels_the_child() {
     });
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        delegator.delegate("hang".into(), "".into(), vec![], &ctx),
+        delegator.delegate(0, "hang".into(), "".into(), vec![], &ctx),
     )
     .await
     .expect("child not cancelled");

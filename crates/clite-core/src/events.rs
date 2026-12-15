@@ -23,6 +23,8 @@ pub enum StatusKind {
 pub enum SubagentEvent {
     Start,
     Tool,
+    /// The subagent's answer as it streams: `text` holds the new piece.
+    Text,
     Complete,
 }
 
