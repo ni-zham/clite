@@ -22,6 +22,7 @@ pub mod stdio;
 pub mod transport;
 
 pub use hub::{Hub, HubOptions, RuntimeFactory};
+pub use methods::status_of;
 pub use protocol::{PROTOCOL_VERSION, RpcError};
 pub use server::RpcServer;
 pub use transport::{ChannelTransport, Transport};

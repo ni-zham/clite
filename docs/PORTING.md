@@ -154,11 +154,17 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       `sessions.retention_days` dan `checkpoints.max_bytes`)
 
 ### Fase 3: server RPC dan HTTP
-- [ ] Crate `clite-rpc`: kontrak dari `contracts.generated.ts`, dispatch, replay event
-- [ ] Crate `clite-server` (axum): WebSocket RPC, token (`serve token create`), cek Host/Origin,
-      batas pesan, API kompatibel OpenAI, webhook, audit
-- [ ] `clite-rust serve` menyajikan build dashboard web
-- [ ] Uji silang: TUI Node, web, dan Android ke server Rust
+- [x] Crate `clite-rpc`: kontrak dari `contracts.generated.ts`, dispatch, replay event,
+      `clite-rust rpc` (stdio)
+- [x] Crate `clite-server` (axum): WebSocket RPC, token (`serve token create`), cek Host/Origin,
+      batas pesan, API kompatibel OpenAI, webhook, audit, TLS (`--tls-cert`/`--tls-key`)
+- [x] `clite-rust serve` dan `clite-rust dashboard` menyajikan build dashboard web
+      (`server.dashboard_dir`, bawaan `<home>/dashboard`)
+- [x] Uji silang: TUI Node (mode plain) ke `clite-rust rpc`; dashboard web dan klien WebSocket ke
+      `clite-rust serve` lewat TLS
+- [ ] Uji silang Android ke server Rust (butuh perangkat; dicoba di fase aplikasi)
+- Menunggu fase berikutnya: daftar halaman plugin (fase 6), cron di RPC (fase 5), webhook
+  Telegram/WhatsApp dan pengiriman jawaban webhook ke channel (fase 4)
 
 ### Fase 4: gateway pesan
 - [ ] Telegram (polling dan webhook, persetujuan dengan tombol, pemilih model dan reasoning, suara)

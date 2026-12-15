@@ -95,11 +95,107 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             clite_rpc::stdio::serve(hub, &platform, tokio::io::stdin(), tokio::io::stdout()).await?;
             Ok(0)
         }
+        Some(Command::Serve { action: Some(cli::ServeAction::Token { action }), .. }) => {
+            Ok(serve_tokens(&paths, action))
+        }
+        Some(Command::Serve { options, action: None }) => serve(paths, config, &global, options, false).await,
+        Some(Command::Dashboard { options, no_open }) => {
+            serve(paths, config, &global, options, !no_open).await
+        }
         None => {
             let args = ChatArgs { query: cli.query, ..ChatArgs::default() };
             chat(paths, config, &global, args, true).await
         }
         Some(Command::Doctor) | Some(Command::Config { .. }) => unreachable!("handled above"),
+    }
+}
+
+/// `clite-rust serve` and `clite-rust dashboard`.
+async fn serve(
+    paths: Paths,
+    config: Config,
+    global: &cli::GlobalArgs,
+    args: cli::ServeArgs,
+    open_browser: bool,
+) -> anyhow::Result<i32> {
+    let mut factory = clite_rpc::hub::DefaultFactory::new(paths.clone());
+    factory.provider = global.provider.clone();
+    factory.max_turns = global.max_turns;
+    let hub = clite_rpc::Hub::new(std::sync::Arc::new(factory), clite_rpc::HubOptions::from_config(&config));
+    let configured_host = config.get_str("server.host");
+    let options = clite_server::ServeOptions {
+        host: args.host.unwrap_or(if configured_host.is_empty() {
+            "127.0.0.1".into()
+        } else {
+            configured_host
+        }),
+        port: args.port.unwrap_or_else(|| config.get_u64("server.port").unwrap_or(0) as u16),
+        tls_cert: args.tls_cert,
+        tls_key: args.tls_key,
+        insecure: args.insecure,
+        open_browser,
+        ..clite_server::ServeOptions::default()
+    };
+    clite_server::serve(hub, options).await
+}
+
+/// `clite-rust serve token create|list|revoke`.
+fn serve_tokens(paths: &Paths, action: cli::TokenAction) -> i32 {
+    let store = clite_server::TokenStore::for_home(&paths.home);
+    let when = |t: f64| {
+        chrono::DateTime::from_timestamp(t as i64, 0)
+            .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_default()
+    };
+    match action {
+        cli::TokenAction::Create { name, days } => match store.create(&name, days) {
+            Ok((record, secret)) => {
+                // The only time the value is shown: it is stored as a hash.
+                println!(
+                    "Token '{}' created. Copy it now; it is not stored and cannot be shown again.",
+                    record.name
+                );
+                println!("{secret}");
+                if let Some(at) = record.expires_at {
+                    println!("It expires {}.", when(at));
+                }
+                0
+            }
+            Err(e) => {
+                println!("{e}");
+                1
+            }
+        },
+        cli::TokenAction::List => {
+            let records = store.list();
+            if records.is_empty() {
+                println!("No named tokens. Create one with `clite-rust serve token create <name>`.");
+            }
+            for r in records {
+                let expires = r.expires_at.map(when).unwrap_or_else(|| "never".into());
+                let used = r.last_used_at.map(when).unwrap_or_else(|| "never".into());
+                let state = if r.expired() { "expired" } else { "active" };
+                println!("{:<24} {state:<8} expires: {expires:<20} last used: {used}", r.name);
+            }
+            0
+        }
+        cli::TokenAction::Revoke { name } => match store.revoke(&name) {
+            Ok(true) => {
+                println!(
+                    "Revoked '{}'. A client already connected with it is cut off on its next message.",
+                    name.trim()
+                );
+                0
+            }
+            Ok(false) => {
+                println!("No token named '{}'.", name.trim());
+                1
+            }
+            Err(e) => {
+                println!("{e}");
+                1
+            }
+        },
     }
 }
 

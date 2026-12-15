@@ -224,10 +224,15 @@ fn dirs_home() -> Option<String> {
 // ── system ───────────────────────────────────────────────────────────────────────────────
 
 fn system_info(server: &RpcServer) -> Outcome {
-    let paths = server.hub().factory.paths();
-    let config = server.config();
+    Ok(status_of(server.hub()))
+}
+
+/// What `system.info` answers, also served by the HTTP server's `/api/status`.
+pub fn status_of(hub: &crate::hub::Hub) -> Value {
+    let paths = hub.factory.paths();
+    let config = hub.factory.config();
     let route = clite_providers::resolve_route(&paths, &config, None, None).ok();
-    Ok(json!({
+    json!({
         "version": env!("CARGO_PKG_VERSION"),
         "protocol_version": PROTOCOL_VERSION,
         "home": display_home(&paths),
@@ -236,7 +241,7 @@ fn system_info(server: &RpcServer) -> Outcome {
         "model": route.as_ref().map(|r| r.model.clone()).unwrap_or_default(),
         "provider": route.as_ref().map(|r| r.provider.clone()).unwrap_or_default(),
         "notifications": config.get_bool("dashboard.notifications", true),
-    }))
+    })
 }
 
 fn profiles_list(server: &RpcServer) -> Outcome {

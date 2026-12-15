@@ -85,6 +85,66 @@ pub enum Command {
         #[arg(long, value_name = "NAME")]
         platform: Option<String>,
     },
+    /// Run the HTTP and WebSocket server (the dashboard, the desktop and Android apps, remote
+    /// clients). The session token is read from CLITE_SESSION_TOKEN; without it one is made.
+    /// For a token that outlives this process, see `serve token create`.
+    Serve {
+        #[command(flatten)]
+        options: ServeArgs,
+        #[command(subcommand)]
+        action: Option<ServeAction>,
+    },
+    /// Run the server and open the web dashboard.
+    Dashboard {
+        #[command(flatten)]
+        options: ServeArgs,
+        /// Do not open a browser.
+        #[arg(long)]
+        no_open: bool,
+    },
+}
+
+#[derive(Debug, Clone, clap::Args, Default)]
+pub struct ServeArgs {
+    /// Address to bind (default: server.host, then 127.0.0.1).
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Port to bind (default: server.port); 0 picks a free one and reports it on stdout.
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// PEM certificate; required to bind beyond loopback.
+    #[arg(long, value_name = "FILE")]
+    pub tls_cert: Option<std::path::PathBuf>,
+    /// PEM private key for --tls-cert.
+    #[arg(long, value_name = "FILE")]
+    pub tls_key: Option<std::path::PathBuf>,
+    /// Allow binding beyond loopback without TLS (the token would cross the network in clear text).
+    #[arg(long)]
+    pub insecure: bool,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ServeAction {
+    /// Create, list or revoke named tokens.
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum TokenAction {
+    /// Make a token and print it once.
+    Create {
+        name: String,
+        /// Expire after this many days.
+        #[arg(long)]
+        days: Option<f64>,
+    },
+    /// Show the tokens and when they were last used.
+    List,
+    /// Drop a token; a client connected with it is cut off on its next message.
+    Revoke { name: String },
 }
 
 #[derive(Debug, Clone, Default, Args)]

@@ -17,6 +17,7 @@ clite-state.workspace = true
 clite-agent.workspace = true
 clite-tui.workspace = true
 clite-rpc.workspace = true
+clite-server.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
