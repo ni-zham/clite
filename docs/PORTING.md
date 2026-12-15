@@ -1,0 +1,198 @@
+# Rencana porting C-lite ke Rust
+
+Tujuan: seluruh C-lite berjalan dari repo ini, bukan hanya CLI-nya. Acuan perilaku adalah C-lite
+Python + TypeScript (repo mirror, branch `main` @ `eddbb69`, 13 Des 2026). Repo ini dimulai dari
+`clite-rust` (commit `eebc7a1`, 490 tes lulus) yang baru mencakup inti agent dan TUI.
+
+Dokumen ini diperbarui di setiap fase: kolom **Status** di tabel inventaris dan daftar centang di
+tiap fase.
+
+## Ukuran acuan
+
+| Bagian | Bahasa | Baris |
+| --- | --- | --- |
+| Backend `src/clite` | Python | ~78.000 |
+| TUI `apps/tui`, web `apps/web`, desktop `apps/desktop`, `packages/shared` | TypeScript | ~29.000 |
+| Android `apps/android` | Java | ~1.200 |
+| clite-rust saat ini | Rust | ~42.000 |
+
+## Keputusan arsitektur
+
+1. **Satu binary, banyak permukaan.** `clite-rust` tetap satu binary: TUI, `chat`, `serve`,
+   `gateway`, `cron`, `mcp` adalah subcommand. Crate baru ditambahkan per lapisan, bukan satu
+   crate raksasa.
+2. **Protokol RPC dipertahankan.** Web dashboard, aplikasi desktop, Android, dan TUI Node lama
+   berbicara JSON-RPC lewat WebSocket dengan kontrak di `packages/shared/src/contracts.generated.ts`
+   (~60 method dan event: `session.*`, `prompt.submit`, `message.delta`, `approval.request`, dst).
+   Server Rust akan menjawab kontrak yang sama, sehingga klien yang ada langsung bisa memakai
+   backend Rust tanpa ditulis ulang. Ini fase dengan hasil terbesar per baris kode.
+3. **Frontend tetap di bahasa platformnya.** Halaman web tetap HTML/TS di browser (disajikan oleh
+   server Rust), Android tetap Java (klien dari server). Yang dipindah ke Rust adalah semua logika
+   backend dan cangkang desktop (Electron diganti cangkang Rust yang membuka dashboard).
+4. **Home terpisah.** Data tetap di `~/.clite-rust`; `~/.clite` hanya dibaca (config lama, `.env`).
+   Migrasi data sesi dari `~/.clite/state.db` dibuat sebagai perintah impor yang eksplisit.
+5. **Tampilan tidak bergaya "AI".** Semua UI (TUI, web, desktop) memakai palet sendiri tanpa
+   gradien ungu/biru dan warna stok AI.
+6. **Aturan repo.** Commit dan PR hanya atas nama pemilik repo. Repo publik: tidak ada kunci,
+   token, atau rahasia di kode, tes, maupun fixture.
+
+## Inventaris komponen
+
+Status: **ada** (sudah di Rust), **sebagian**, **belum**.
+
+### Inti agent
+
+| Komponen Python | Isi | Rust | Status |
+| --- | --- | --- | --- |
+| `agent/` loop, turn, budget, review, verifier, title, todo | Loop agent, retry, fallback | `clite-agent` | ada |
+| `agent/context` | Kompresi konteks, hitung token | `clite-agent/compress.rs` | ada |
+| `agent/delegation` | Subagent (`delegate_task`) | `clite-agent/delegation.rs` | ada |
+| `agent/memory` vault, recall, konsolidasi, koreksi, konsep | Memori jangka panjang | `MEMORY.md`/`USER.md` saja | sebagian |
+| `agent/prompt` | Prompt sistem, caching, file konteks | `clite-agent/prompt.rs` | ada |
+| `state/` db, search, insights | SQLite + FTS5 | `clite-state` | sebagian (insights belum) |
+| `core/` config, profil, redaksi, integritas, constitution | Fondasi | `clite-core` | sebagian (profil, integritas belum) |
+| `runtime/` session, slash, batch, trajectory, home_channel | Orkestrasi sesi | `clite-agent/runtime.rs`, `slash.rs` | sebagian |
+
+### Provider
+
+| Komponen | Status |
+| --- | --- |
+| Chat Completions (OpenAI, OpenRouter, DeepSeek, Gemini, Ollama, kustom) | ada |
+| Anthropic Messages | ada |
+| Mock | ada |
+| Responses API OpenAI | belum |
+| OAuth (`providers/oauth.py`, `cli/subcommands/auth.py`) | belum |
+| Bedrock, Vertex | belum |
+| Embeddings, pricing, auxiliary model, model_switch | belum |
+
+### Tool
+
+| Tool | Status |
+| --- | --- |
+| read_file, write_file, patch, search_files, terminal, process, execute_code, todo, clarify, delegate_task, web_fetch, web_search (Tavily), skills_list, skill_view, memory, session_search | ada |
+| recall, agent_task, cronjob, send_message, send_file, skill_manage | belum |
+| browser, vision_analyze, image_generate, text_to_speech | belum |
+| Gate persetujuan (shell, python, file_safety, self_access, redaksi) | ada |
+| Mode persetujuan `smart` (reviewer model) | belum (berjalan seperti `manual`) |
+| Checkpoint dan rollback (`tools/checkpoints.py`, `/rollback`, `/checkpoints`) | belum |
+| Lingkungan eksekusi docker, ssh, hosts, remote_search | belum |
+
+### Slash command
+
+Ada di Rust: new, image, retry, undo, history, title, sessions, resume, branch, queue, export, pin,
+archive, compress, stop, steer, quit, clear, model, provider, reasoning, yolo, config, profile,
+verbose, skills, memory, help, status, context, usage, tasks, copy, debug.
+
+Belum: rollback, checkpoints, reload, plugins, hooks, mcp, cron, logs, insights, sethome, restart.
+
+### Subcommand CLI
+
+Ada: chat, sessions, config, model, providers, doctor.
+
+Belum: auth, backup, batch, completion, cron, embeddings, eval, evolve, gateway, goals, hooks,
+hosts, integrity, mcp, plugins, profile, serve, setup, skills, tasks, tools, uninstall, update,
+webhook.
+
+### Permukaan lain
+
+| Komponen | Isi | Status |
+| --- | --- | --- |
+| `rpc/` + `server/` | JSON-RPC WebSocket, token, webhook, API kompatibel OpenAI, audit, batas | belum |
+| `gateway/` | Telegram (termasuk suara), Discord, Slack, pairing, pemilih model | belum |
+| Plugin bawaan | email, whatsapp, signal, matrix, audit-log, memory-sqlite, web-search-ddg, dll (14) | belum |
+| `cron/` | Jadwal, job, goal list, loop otonom, laporan, sandbox, spending guard | belum |
+| `plugins/`, hook, shell hook | Sistem plugin dan hook | belum |
+| `tools/mcp`, `mcp_server/` | Klien MCP (stdio/HTTP) dan server MCP | belum |
+| `skills/` hub, curator, index, search | Pencarian dan pengelolaan skill | sebagian (list/view) |
+| Skill bawaan (`bundled/skills`, ~30) | Disalin apa adanya | belum |
+| `acp/` | Agent Client Protocol untuk editor | belum |
+| `evals/` | Eval dan evolve harness | belum |
+| `apps/web` | Dashboard React | dipakai ulang lewat server Rust |
+| `apps/desktop` | Electron | diganti cangkang Rust |
+| `apps/android` | Klien Java | dipakai ulang lewat server Rust |
+
+## Fitur baru dari briefing 15 Des 2026
+
+1. **Mode persetujuan berganti dengan Shift+Tab.** Shift+Tab berputar normal → terima edit → plan → auto.
+   Auto memakai model pemeriksa murah untuk menahan tindakan berisiko. Path terlindung (`.git`,
+   pengaturan C-lite sendiri, file rc shell seperti `.bashrc`) selalu lewat pemeriksaan. Perintah
+   yang mengubah pengaturan C-lite sendiri tetap bertanya walau di auto. Mode bypass hanya lewat
+   flag saat start.
+2. **Panel subagent di TUI.** Saat beberapa subagent jalan, tampilkan grid kotak kecil (2x2 untuk
+   empat), tiap kotak menunjukkan apa yang sedang dikerjakan subagent itu.
+3. **Mode `/goal`.** Agent terus bekerja sampai target yang disebut tercapai. Daftar goal versi
+   Python (add/show/pause/resume/done/remove lewat cron) ikut diport di fase cron.
+4. **Tool MikroTik native** lewat RouterOS API (8728, 8729 TLS) atau REST API RouterOS v7.
+5. **Computer use.**
+
+## Fase
+
+Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru punya tes.
+
+### Fase 0: rencana dan CI
+- [x] Inventaris dan rencana (dokumen ini)
+- [ ] Workflow GitHub Actions: fmt, clippy `-D warnings`, `cargo test --workspace`
+
+### Fase 1: mode persetujuan
+- [ ] Mode `normal`, `accept-edits`, `plan`, `auto`; Shift+Tab di TUI; mode tampil di status bar
+- [ ] Plan: hanya tool baca; tool tulis dan perintah ditolak dengan pesan jelas
+- [ ] Accept edits: edit file di dalam workspace lolos tanpa tanya, perintah tetap lewat gate
+- [ ] Auto: pemeriksa model murah (`auxiliary.approval` di config) memutuskan izinkan/tahan;
+      tanpa model pemeriksa, auto jatuh ke bertanya
+- [ ] Path terlindung selalu diperiksa; perubahan pengaturan C-lite sendiri selalu bertanya
+- [ ] Flag `--dangerously-skip-approvals` sebagai satu-satunya jalan ke bypass
+- [ ] Mode `smart` lama dipetakan ke `auto`
+
+### Fase 2: panel subagent, `/goal`, checkpoint
+- [ ] Event progres subagent dari `delegation.rs` ke TUI; grid 1/2/2x2/3x2 sesuai jumlah
+- [ ] `/goal <target>`: loop sampai pemeriksa menyatakan target tercapai, batas langkah dan biaya,
+      bisa dihentikan dengan Esc atau `/stop`
+- [ ] Checkpoint per turn sebelum file ditulis; `/checkpoints` dan `/rollback`
+
+### Fase 3: server RPC dan HTTP
+- [ ] Crate `clite-rpc`: kontrak dari `contracts.generated.ts`, dispatch, replay event
+- [ ] Crate `clite-server` (axum): WebSocket RPC, token (`serve token create`), cek Host/Origin,
+      batas pesan, API kompatibel OpenAI, webhook, audit
+- [ ] `clite-rust serve` menyajikan build dashboard web
+- [ ] Uji silang: TUI Node, web, dan Android ke server Rust
+
+### Fase 4: gateway pesan
+- [ ] Telegram (polling dan webhook, persetujuan dengan tombol, pemilih model dan reasoning, suara)
+- [ ] Discord, Slack; pairing dan kontrol akses
+- [ ] `send_message`, `send_file`, home channel
+
+### Fase 5: cron dan otonomi
+- [ ] Jadwal dan job, tool `cronjob`, `clite-rust cron`
+- [ ] Daftar goal, loop otonom, laporan, spending guard, sandbox
+
+### Fase 6: ekstensi
+- [ ] Plugin dan hook (manifest, shell hook), `/plugins`, `/hooks`
+- [ ] Klien MCP (stdio, HTTP) dan server MCP
+- [ ] Skill hub, curator, pencarian; salin skill bawaan
+
+### Fase 7: lingkungan eksekusi
+- [ ] Backend docker dan ssh, `hosts`, pencarian jarak jauh
+
+### Fase 8: provider dan memori lanjutan
+- [ ] Responses API, OAuth, Bedrock, Vertex, embeddings, pricing
+- [ ] Vault memori, recall, konsolidasi; insights; eval dan evolve
+
+### Fase 9: media
+- [ ] Browser, vision, pembuat gambar, TTS/STT; ACP
+
+### Fase 10: MikroTik dan computer use
+- [ ] Tool `mikrotik` (RouterOS API/REST) dengan gate persetujuan untuk perintah yang mengubah
+- [ ] Computer use
+
+### Fase 11: aplikasi
+- [ ] Cangkang desktop Rust (pengganti Electron) yang menjalankan `serve` dan membuka dashboard
+- [ ] Restyle dashboard web tanpa gaya "AI"
+- [ ] Android diuji ke server Rust; paket rilis Linux, Windows, macOS
+
+## Cara memeriksa
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
