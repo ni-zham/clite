@@ -44,6 +44,7 @@ const INTERNAL_PREFIXES: &[&str] = &[
     STEER_PREFIX,
     BUDGET_PREFIX,
     BACKGROUND_PREFIX,
+    crate::goal::GOAL_PREFIX,
 ];
 
 pub fn internal_user_message(text: impl Into<String>) -> Message {

@@ -76,13 +76,19 @@ pub fn review_prompt(request: &str, review: &ReviewRequest) -> String {
 /// The model the reviewer uses: `auxiliary.approval.provider`/`model` when set (provider
 /// "main" or empty keeps the conversation's provider), else the conversation's own.
 fn reviewer_model(agent: &Agent) -> Option<(String, Arc<dyn Provider>)> {
-    let config = agent.config();
-    let provider_name = config.get_str("auxiliary.approval.provider");
-    let model = config.get_str("auxiliary.approval.model");
-    let main = agent.route();
-    if main.api_mode == "mock" {
+    if agent.route().api_mode == "mock" {
         return None;
     }
+    auxiliary_model(agent, "approval")
+}
+
+/// The model for a side task: `auxiliary.<task>.provider`/`model` when set (provider "main" or
+/// empty keeps the conversation's provider), else the conversation's own.
+pub(crate) fn auxiliary_model(agent: &Agent, task: &str) -> Option<(String, Arc<dyn Provider>)> {
+    let config = agent.config();
+    let provider_name = config.get_str(&format!("auxiliary.{task}.provider"));
+    let model = config.get_str(&format!("auxiliary.{task}.model"));
+    let main = agent.route();
     let provider_name = provider_name.trim();
     if provider_name.is_empty() || provider_name == "main" {
         let model = if model.trim().is_empty() { main.model.clone() } else { model.trim().to_string() };

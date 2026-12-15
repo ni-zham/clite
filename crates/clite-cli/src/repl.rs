@@ -161,6 +161,7 @@ fn status_label(kind: &StatusKind) -> &'static str {
         StatusKind::Warning => "warning",
         StatusKind::Title => "title",
         StatusKind::Review => "review",
+        StatusKind::Goal => "goal",
     }
 }
 

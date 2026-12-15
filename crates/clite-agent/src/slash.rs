@@ -43,6 +43,7 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
     cmd("compress", &[], "[focus]", "Summarise older turns to free context", false),
     cmd("stop", &[], "", "Interrupt the running turn", true),
     cmd("steer", &[], "<text>", "Guide the running turn without interrupting it", true),
+    cmd("goal", &["goals"], "[target | stop]", "Keep working until a target is met", true),
     cmd("quit", &["exit", "q"], "", "Exit", true),
     cmd("clear", &[], "", "Clear the screen", true),
     // Configuration
@@ -182,6 +183,7 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
         "archive" => handle_flag(rt, false),
         "compress" => handle_compress(rt, args).await,
         "stop" => handle_stop(rt),
+        "goal" => handle_goal(rt, args),
         "quit" => with_action("Goodbye.", SlashAction::Quit),
         "clear" => with_action("", SlashAction::Clear),
         "model" => handle_model(rt, args),
@@ -565,6 +567,83 @@ fn handle_stop(rt: &Runtime) -> SlashResult {
     }
     rt.interrupt();
     with_action("Stopping…", SlashAction::Stop)
+}
+
+/// What `/goal add|list|pause ...` answers: Python's long-term goals are a cron feature.
+pub const LONG_TERM_GOALS_LATER: &str = "Long-term goals that are reviewed on a schedule come with \
+the autonomy port. In this session, /goal <target> keeps working until the target is met.";
+
+fn handle_goal(rt: &Runtime, args: &str) -> SlashResult {
+    let args = args.trim();
+    // Keywords count only on their own, so "/goal stop the flaky test" is a target. Python's
+    // long-term goal commands take at most an id after the word.
+    let words: Vec<String> = args.split_whitespace().map(str::to_ascii_lowercase).collect();
+    let keyword = match words.as_slice() {
+        [] => "",
+        [word] => word.as_str(),
+        [word, _id] if matches!(word.as_str(), "show" | "pause" | "resume" | "done" | "remove") => {
+            if word == "show" { "list" } else { word.as_str() }
+        }
+        _ => "\u{0}",
+    };
+    match keyword {
+        "" | "status" | "show" => {
+            let Some(goal) = rt.goal() else {
+                return ok("No goal set. /goal <target> keeps working until the target is met; \
+                           Esc or /goal stop ends it.");
+            };
+            let limits = crate::goal::GoalLimits::from_config(&rt.config());
+            let mut text = format!("Goal: {}\nTurns: {} of {}", goal.target, goal.steps, limits.max_turns);
+            let tokens = goal.usage.total_tokens();
+            if limits.max_tokens > 0 {
+                text.push_str(&format!(
+                    "\nTokens: {} of {}",
+                    thousands(tokens),
+                    thousands(limits.max_tokens)
+                ));
+            } else {
+                text.push_str(&format!("\nTokens: {}", thousands(tokens)));
+            }
+            if let Some(question) = &goal.blocked {
+                text.push_str(&format!("\nWaiting on you: {question}"));
+            } else if !goal.missing.is_empty() {
+                text.push_str(&format!("\nStill missing: {}", goal.missing));
+            }
+            SlashResult {
+                text,
+                data: json!({
+                    "target": goal.target, "turns": goal.steps, "max_turns": limits.max_turns,
+                    "tokens": tokens, "max_tokens": limits.max_tokens,
+                    "blocked": goal.blocked, "missing": goal.missing,
+                }),
+                ..Default::default()
+            }
+        }
+        "stop" | "clear" | "cancel" | "off" => match rt.end_goal() {
+            Some(goal) if rt.is_busy() => ok(format!(
+                "Goal cleared after {} turn{}. The turn that is running finishes; no more follow.",
+                goal.steps,
+                if goal.steps == 1 { "" } else { "s" }
+            )),
+            Some(_) => ok("Goal cleared."),
+            None => ok("No goal set."),
+        },
+        "list" | "pause" | "resume" | "done" | "remove" => err(LONG_TERM_GOALS_LATER),
+        _ => {
+            if rt.is_busy() {
+                return err("A turn is running. Wait for it, or /stop it, then set the goal.");
+            }
+            rt.set_goal(args);
+            let limits = crate::goal::GoalLimits::from_config(&rt.config());
+            with_action(
+                format!(
+                    "Goal set. I'll keep working until it is met (at most {} turns); Esc or /goal stop ends it.",
+                    limits.max_turns
+                ),
+                SlashAction::Submit(args.to_string()),
+            )
+        }
+    }
 }
 
 // ── configuration ────────────────────────────────────────────────────────────────────────
@@ -974,7 +1053,11 @@ fn handle_status(rt: &Runtime) -> SlashResult {
             rt.mode().label()
         ),
     ];
-    SlashResult { text: lines.join("\n"), data: info, ..Default::default() }
+    let mut text = lines.join("\n");
+    if let Some(goal) = rt.goal() {
+        text.push_str(&format!("\nGoal:     {} ({} turns so far)", clip(&goal.target, 80), goal.steps));
+    }
+    SlashResult { text, data: info, ..Default::default() }
 }
 
 fn handle_context(rt: &Runtime) -> SlashResult {
