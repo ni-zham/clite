@@ -76,6 +76,16 @@ pub struct Profile {
     pub oauth: Option<OAuthConfig>,
     /// Request signing that replaces the key header (Bedrock, Vertex).
     pub signing: Signing,
+    /// Embedding models served on the OpenAI-style `/embeddings` route (empty: none known; a
+    /// user can still name one in `embeddings.model`).
+    pub embedding_models: Vec<String>,
+    pub default_embedding_model: String,
+    /// The body field that asks for a vector size; empty when the API cannot resize.
+    pub embedding_dimensions_param: String,
+    /// Inputs per request (some APIs cap it low).
+    pub embedding_batch_size: usize,
+    /// Model id prefix -> text put before a search query (instruction-tuned embedders).
+    pub embedding_query_prefixes: Vec<(String, String)>,
     /// Defined under `providers:` in config.yaml.
     pub from_config: bool,
 }
@@ -109,6 +119,11 @@ impl Profile {
             quirks: Quirks::Plain,
             oauth: None,
             signing: Signing::None,
+            embedding_models: Vec::new(),
+            default_embedding_model: String::new(),
+            embedding_dimensions_param: "dimensions".to_string(),
+            embedding_batch_size: 64,
+            embedding_query_prefixes: Vec::new(),
             from_config: false,
         }
     }
@@ -185,6 +200,16 @@ impl Profile {
         self.auth_none
             || self.find_key(paths, &self.env_vars).is_some()
             || (self.supports_oauth() && crate::oauth::stored_token(&paths.home, &self.name).is_some())
+    }
+
+    /// The query instruction for `model` (longest matching prefix, case-insensitive).
+    pub fn embedding_query_prefix(&self, model: &str) -> &str {
+        let lowered = model.to_lowercase();
+        self.embedding_query_prefixes
+            .iter()
+            .filter(|(k, _)| lowered.starts_with(&k.to_lowercase()))
+            .max_by_key(|(k, _)| k.len())
+            .map_or("", |(_, v)| v.as_str())
     }
 
     /// True when this provider can authenticate with an OAuth login.
@@ -585,7 +610,38 @@ fn builtin() -> Vec<Profile> {
     v
 }
 
-static BUILTIN: Lazy<Vec<Profile>> = Lazy::new(builtin);
+const QWEN3_QUERY: &str = "Instruct: Given a user message, retrieve stored notes and past conversation passages relevant to it\nQuery:";
+
+/// What each built-in provider serves on its `/embeddings` route.
+fn with_embeddings(mut profiles: Vec<Profile>) -> Vec<Profile> {
+    let qwen3 = |keys: &[&str]| keys.iter().map(|k| (k.to_string(), QWEN3_QUERY.to_string())).collect();
+    for p in &mut profiles {
+        let (models, batch): (&[&str], usize) = match p.name.as_str() {
+            "openai" => (&["text-embedding-3-small", "text-embedding-3-large"], 64),
+            "mistral" => (&["mistral-embed", "codestral-embed"], 32),
+            "dashscope" => (&["text-embedding-v4", "text-embedding-v3"], 10),
+            "ollama" => (&["qwen3-embedding:0.6b", "nomic-embed-text"], 64),
+            _ => (&[], 64),
+        };
+        p.embedding_models = models.iter().map(|m| m.to_string()).collect();
+        p.default_embedding_model = models.first().map(|m| m.to_string()).unwrap_or_default();
+        p.embedding_batch_size = batch;
+        match p.name.as_str() {
+            "mistral" => p.embedding_dimensions_param = "output_dimension".into(),
+            "ollama" => {
+                p.embedding_dimensions_param = String::new();
+                p.embedding_query_prefixes = qwen3(&["qwen3-embedding"]);
+            }
+            "custom" | "lmstudio" | "vllm" => {
+                p.embedding_query_prefixes = qwen3(&["qwen/qwen3-embedding", "qwen3-embedding"]);
+            }
+            _ => {}
+        }
+    }
+    profiles
+}
+
+static BUILTIN: Lazy<Vec<Profile>> = Lazy::new(|| with_embeddings(builtin()));
 
 fn as_str(v: Option<&Value>) -> String {
     match v {

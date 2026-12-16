@@ -238,6 +238,20 @@ pub async fn get_json(
         .ok_or_else(|| ProviderError::BadResponse(format!("response is not JSON: {}", truncate(&text, 200))))
 }
 
+/// POST a JSON body and read one JSON document back (embeddings).
+pub async fn post_json(
+    client: &reqwest::Client,
+    request: &HttpRequest,
+    timeout_secs: f64,
+    cancel: &CancellationToken,
+) -> Result<Value, ProviderError> {
+    let limit = timeout_of(timeout_secs);
+    let response = send(client, reqwest::Method::POST, request, limit, cancel).await?;
+    let text = guarded(response.text(), limit, cancel).await?.map_err(|e| connection_error(&e))?;
+    parse_json(&text)
+        .ok_or_else(|| ProviderError::BadResponse(format!("response is not JSON: {}", truncate(&text, 200))))
+}
+
 pub fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }

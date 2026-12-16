@@ -18,6 +18,7 @@ use clite_core::{
 
 pub mod anthropic;
 pub mod chat_completions;
+pub mod embeddings;
 pub mod endpoint;
 pub mod errors;
 pub mod http;
