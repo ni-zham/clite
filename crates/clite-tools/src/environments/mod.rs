@@ -30,6 +30,9 @@ use crate::env::{ExecResult, Stop};
 /// The backends `terminal.backend` may name.
 pub const BACKENDS: &[&str] = &["docker", "local", "ssh"];
 
+/// A client command line and its whole environment (`None`: this process's).
+pub type ClientCommand = (Vec<String>, Option<Vec<(String, String)>>);
+
 /// A non-local environment.
 #[derive(Debug, Clone)]
 pub enum Remote {
@@ -113,7 +116,7 @@ impl Remote {
         &self,
         command: &str,
         cwd: &str,
-    ) -> Result<(Vec<String>, Option<Vec<(String, String)>>), String> {
+    ) -> Result<ClientCommand, String> {
         match self {
             Remote::Docker(d) => {
                 let container = d.ensure_container()?;

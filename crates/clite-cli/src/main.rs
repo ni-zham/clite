@@ -3,6 +3,7 @@
 mod cli;
 mod commands;
 mod gateway;
+mod hosts;
 mod repl;
 
 use std::io::IsTerminal;
@@ -104,6 +105,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             gateway::command(paths, config, &global, action.unwrap_or(cli::GatewayAction::Run { drain: 60 }))
                 .await
         }
+        Some(Command::Hosts { action }) => Ok(hosts::command(&paths, &config, action).await),
         Some(Command::Dashboard { options, no_open }) => {
             serve(paths, config, &global, options, !no_open).await
         }

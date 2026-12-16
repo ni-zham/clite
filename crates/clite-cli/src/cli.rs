@@ -100,6 +100,11 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<GatewayAction>,
     },
+    /// Machines the agent may run commands on over SSH (the `hosts:` inventory).
+    Hosts {
+        #[command(subcommand)]
+        action: Option<HostsAction>,
+    },
     /// Run the server and open the web dashboard.
     Dashboard {
         #[command(flatten)]
@@ -131,6 +136,17 @@ pub struct ServeArgs {
     /// /api/webhooks/telegram).
     #[arg(long)]
     pub gateway: bool,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum HostsAction {
+    /// Show the hosts inventory (the default).
+    List,
+    /// Connect to each host (or the named ones) and run a harmless command.
+    Check {
+        /// Only these hosts.
+        names: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]

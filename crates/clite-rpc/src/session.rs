@@ -592,6 +592,9 @@ impl RpcSession {
             q.waiting.clear();
         }
         self.runtime.interrupt();
+        // Release the session's container or remote connections (docker rm, ssh -O exit).
+        let session_id = self.runtime.session_id();
+        std::thread::spawn(move || clite_tools::environments::cleanup_environment(&session_id));
     }
 }
 

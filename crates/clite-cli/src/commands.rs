@@ -408,6 +408,13 @@ pub fn doctor(paths: &Paths, config: Result<&Config, &anyhow::Error>, global: &G
     if !unavailable.is_empty() {
         c.check("Tools that cannot run here", false, &unavailable.join(", "), false);
     }
+    let backend = clite_tools::environments::backend(config);
+    c.check(
+        "Terminal backend exists",
+        clite_tools::environments::BACKENDS.contains(&backend.as_str()),
+        &backend,
+        false,
+    );
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
     c.check("Shell for the terminal tool", std::path::Path::new(&shell).exists(), &shell, false);
     let soul = paths.soul_file();

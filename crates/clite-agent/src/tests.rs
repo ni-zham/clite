@@ -1326,3 +1326,14 @@ async fn rollback_undoes_the_file_tools_turn_by_turn() {
     assert!(!file.exists());
     assert_eq!(rt.slash("/rollback").await.text, crate::slash::NO_CHECKPOINTS);
 }
+
+#[tokio::test]
+async fn slash_hosts_lists_the_inventory() {
+    let h = harness();
+    let rt = h.runtime(QUIET, Scripted::named("test", vec![], Some("ok")));
+    let r = rt.slash("/hosts").await;
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("Terminal backend: local"), "{}", r.text);
+    assert!(r.text.contains("No hosts configured"), "{}", r.text);
+    assert_eq!(r.data["hosts"], serde_json::json!([]));
+}
