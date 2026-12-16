@@ -182,31 +182,51 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 - [x] Fase 4b: Discord (gateway WebSocket, tombol, edit, file; intents ditambah GUILDS dan
       DIRECT_MESSAGES yang hilang di versi Python) dan Slack (Socket Mode, blok tombol,
       `chat.update`, unggah file tiga langkah); `gateway status` menyebut kunci yang belum diisi
-- [ ] Fase 4c: pemilih `/model` dan `/reasoning` dengan tombol
+- [x] Fase 4c: pemilih `/model` (provider, grup, model, per halaman) dan `/reasoning` dengan tombol;
+      batas label tombol per platform (Telegram 64, Discord 80, Slack 75 byte)
 - Menunggu fase berikutnya: transkripsi suara (fase 9), reaksi dan streaming draft, IP cadangan
   saat api.telegram.org diblokir
 
 ### Fase 5: cron dan otonomi
-- [ ] Jadwal dan job, tool `cronjob`, `clite-rust cron`
-- [ ] Daftar goal, loop otonom, laporan, spending guard, sandbox
+- [x] Crate `clite-cron`: jadwal (`30m`, `every 2h`, cron 5 kolom, ISO), `cron/jobs.json` format Python,
+      riwayat dan antrean kirim ulang, pemeriksa output, guard (stop switch, anggaran harian,
+      tripwire, log audit berantai hash), scheduler di `gateway run` dan `serve --gateway`
+- [x] Tool `cronjob` dan `agent_task`, `clite-rust cron` dan `clite-rust goals`, RPC `cron.*`
+- [x] Daftar goal (add/show/pause/resume/done/remove) dan review goal oleh scheduler
+- [ ] Antrean task dan loop otonom (`tasks.py`), laporan, tangga model spending, sandbox docker,
+      tombol operator, initiative, konsolidasi memori
 
 ### Fase 6: ekstensi
-- [ ] Plugin dan hook (manifest, shell hook), `/plugins`, `/hooks`
-- [ ] Klien MCP (stdio, HTTP) dan server MCP
-- [ ] Skill hub, curator, pencarian; salin skill bawaan
+- [x] Crate `clite-ext`: bus hook (22 event), plugin (manifest, enable/disable, install lokal, `new`,
+      `check`), shell hook dengan persetujuan, `/plugins`, `/hooks`, `/reload`; plugin Rust membawa
+      `hooks:` di plugin.yaml dan folder `skills/` (kode plugin Python tidak bisa jalan)
+- [x] Klien MCP (stdio, Streamable HTTP/SSE; tools, resources, prompts), `/mcp`,
+      `clite-rust mcp list|add|remove|test`
+- [x] Crate `clite-mcp-server`: `clite-rust mcp serve` (stdio dan HTTP dengan token)
+- [x] `clite-rust skills list|search|view`
+- [ ] Hub plugin dan skill dari jaringan, curator, salin skill bawaan, sampling dan OAuth MCP,
+      hook yang belum dipanggil (transform_terminal_output, transform_llm_output, pre_memory_write)
 
 ### Fase 7: lingkungan eksekusi
-- [ ] Backend docker dan ssh, `hosts`, pencarian jarak jauh
+- [x] Backend docker (termasuk mode strict) dan ssh (ControlMaster), `hosts`, `/hosts`,
+      `clite-rust hosts list|check`, pencarian jarak jauh; perintah jarak jauh lewat gate yang sama
+- [ ] Edit file lewat ssh belum masuk checkpoint; kontainer chat gateway baru dibuang saat proses keluar
 
 ### Fase 8: provider dan memori lanjutan
-- [ ] Responses API, OAuth, Bedrock, Vertex, embeddings, pricing
+- [x] Responses API (model Codex memakainya otomatis), tabel harga dan biaya per panggilan di `/usage`,
+      OAuth (PKCE, device code) dan `clite-rust auth login|status|logout`, Bedrock (SigV4, cocok
+      dengan vektor uji AWS), Vertex (JWT service account), embeddings
+- [ ] Token OAuth belum didaftarkan ke redactor; biaya di daftar sesi RPC masih kosong
 - [ ] Vault memori, recall, konsolidasi; insights; eval dan evolve
 
 ### Fase 9: media
 - [ ] Browser, vision, pembuat gambar, TTS/STT; ACP
 
 ### Fase 10: MikroTik dan computer use
-- [ ] Tool `mikrotik` (RouterOS API/REST) dengan gate persetujuan untuk perintah yang mengubah
+- [x] Tool `mikrotik`: RouterOS API 8728/8729 (rustls, pin CA) dan REST v7, `mikrotik.routers` dengan
+      `password_env`, toolset `mikrotik` mati secara bawaan, `clite-rust mikrotik list|test`;
+      perintah yang mengubah lewat gate, kelas berisiko (user, firewall, reboot, script) selalu ditanya
+- [ ] Login RouterOS sebelum 6.43 (MD5) tidak didukung
 - [ ] Computer use
 
 ### Fase 11: aplikasi
