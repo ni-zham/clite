@@ -112,11 +112,7 @@ impl Remote {
 
     /// The client command line of a background process in `cwd`, and its environment
     /// (`None`: this process's). Blocking: it may start the container or the connection.
-    pub fn background_command(
-        &self,
-        command: &str,
-        cwd: &str,
-    ) -> Result<ClientCommand, String> {
+    pub fn background_command(&self, command: &str, cwd: &str) -> Result<ClientCommand, String> {
         match self {
             Remote::Docker(d) => {
                 let container = d.ensure_container()?;
