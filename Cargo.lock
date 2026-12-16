@@ -364,6 +364,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "clite-core",
+ "clite-ext",
  "clite-providers",
  "clite-state",
  "clite-tools",

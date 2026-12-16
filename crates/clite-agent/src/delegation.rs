@@ -150,6 +150,18 @@ impl Delegator for AgentDelegator {
             events.emit(AgentEvent::Subagent { event, payload });
         };
         emit(&ctx.events, SubagentEvent::Start, 0, json!({}));
+        let home = parent.setup().paths.home.clone();
+        let child_id = child.session_id.clone();
+        crate::ext::fire(
+            &home,
+            "subagent_start",
+            vec![
+                ("parent_session_id", json!(parent.session_id)),
+                ("session_id", json!(child_id)),
+                ("goal", json!(goal)),
+            ],
+        )
+        .await;
 
         // The child's events become progress events on the parent's stream.
         let (child_sink, mut rx) = EventSink::channel();
@@ -209,6 +221,16 @@ impl Delegator for AgentDelegator {
             Some(r) => ("failed", Err(r.error.unwrap_or_else(|| r.final_text.clone()))),
         };
         emit(&ctx.events, SubagentEvent::Complete, iteration, json!({"status": status}));
+        crate::ext::fire(
+            &home,
+            "subagent_stop",
+            vec![
+                ("parent_session_id", json!(parent.session_id)),
+                ("session_id", json!(child_id)),
+                ("status", json!(status)),
+            ],
+        )
+        .await;
         result
     }
 }

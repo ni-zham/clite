@@ -68,6 +68,7 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
     ),
     cmd("config", &[], "[key]", "Show a setting or the config file path", false),
     cmd("profile", &[], "", "Show the active profile and list the others", false),
+    cmd("reload", &[], "", "Reload config and plugins", false),
     cmd(
         "verbose",
         &["tool_progress"],
@@ -78,6 +79,9 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
     // Tools & Skills
     cmd("skills", &[], "[filter]", "List skills", false),
     cmd("memory", &[], "", "Show what is in persistent memory", false),
+    cmd("plugins", &[], "", "List plugins and their status", false),
+    cmd("hooks", &[], "", "List shell hooks and which await approval", false),
+    cmd("mcp", &[], "[name]", "Show the status of the MCP servers", false),
     // Info
     cmd("help", &["?"], "", "List commands", true),
     cmd("status", &[], "", "Show model, session and context usage", true),
@@ -90,8 +94,10 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
 
 fn category(name: &str) -> &'static str {
     match name {
-        "model" | "provider" | "reasoning" | "mode" | "config" | "profile" | "verbose" => "Configuration",
-        "skills" | "memory" => "Tools & Skills",
+        "model" | "provider" | "reasoning" | "mode" | "config" | "profile" | "verbose" | "reload" => {
+            "Configuration"
+        }
+        "skills" | "memory" | "plugins" | "hooks" | "mcp" => "Tools & Skills",
         "help" | "status" | "context" | "usage" | "tasks" | "copy" | "debug" => "Info",
         _ => "Session",
     }
@@ -159,6 +165,11 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
         return err("Not a command.");
     }
     let Some(command) = resolve(&name) else {
+        if !rt.is_busy()
+            && let Some(result) = crate::ext::run_mcp_prompt(rt, &name, &args).await
+        {
+            return result;
+        }
         return err(format!("Unknown command: /{name}. Type /help to list commands."));
     };
     if rt.is_busy() && !command.busy_allowed {
@@ -199,6 +210,10 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
         "verbose" => handle_verbose(rt, args),
         "skills" => handle_skills(rt, args),
         "memory" => handle_memory(rt),
+        "plugins" => crate::ext::handle_plugins(rt),
+        "hooks" => crate::ext::handle_hooks(rt),
+        "mcp" => crate::ext::handle_mcp(rt, args),
+        "reload" => crate::ext::handle_reload(rt),
         "help" => handle_help(),
         "status" => handle_status(rt),
         "context" => handle_context(rt),
@@ -215,6 +230,11 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
 
 fn handle_new(rt: &Runtime) -> SlashResult {
     rt.pending_images.lock().unwrap().clear();
+    crate::ext::fire_detached(
+        &rt.paths().home,
+        "on_session_reset",
+        vec![("session_id", json!(rt.session_id())), ("platform", json!(rt.platform()))],
+    );
     let agent = rt.replace_agent(None);
     SlashResult {
         text: "Started a new session.".into(),

@@ -463,6 +463,15 @@ impl Agent {
                 }
             }
             self.memory.initialize(&self.session_id);
+            crate::ext::fire_detached(
+                &self.setup.paths.home,
+                "on_session_start",
+                vec![
+                    ("session_id", json!(self.session_id)),
+                    ("platform", json!(self.setup.platform)),
+                    ("model", json!(self.route().model)),
+                ],
+            );
         }
     }
 
@@ -633,6 +642,18 @@ impl Agent {
         if self.depth == 0 && self.mode() == PermissionMode::Plan {
             extra.push(crate::memory::wrap_mode_context(PLAN_MODE_NOTE));
         }
+        let first_turn = !self.state.lock().unwrap().messages.iter().any(|m| m.role == Role::User);
+        extra.extend(
+            crate::ext::pre_llm_call(
+                &self.setup.paths.home,
+                &self.session_id,
+                &user_text,
+                &self.setup.platform,
+                &self.route().model,
+                first_turn,
+            )
+            .await,
+        );
         if !extra.is_empty() {
             let addition = extra.join("\n\n");
             user.content = Some(messages::append_text(user.text(), &addition));
@@ -1120,13 +1141,30 @@ impl Agent {
             }
             Some(tool) => {
                 let ctx = self.tool_context(&call.id, cancel);
-                tokio::select! {
-                    r = tool.call(args.clone(), &ctx) => r,
-                    _ = cancel.cancelled() => tool_error(TOOL_INTERRUPTED),
+                let hook = crate::ext::ToolHookCall {
+                    home: &self.setup.paths.home,
+                    tool_name: &call.name,
+                    session_id: &self.session_id,
+                    platform: &self.setup.platform,
+                    tool_call_id: &call.id,
+                    cwd: &self.setup.cwd,
+                };
+                match hook.before(args.clone()).await {
+                    Err(blocked) => blocked,
+                    Ok(hook_args) => {
+                        let started = Instant::now();
+                        let result = tokio::select! {
+                            r = tool.call(hook_args.clone(), &ctx) => r,
+                            _ = cancel.cancelled() => tool_error(TOOL_INTERRUPTED),
+                        };
+                        let result = hook.transform(&hook_args, result).await;
+                        let result = crate::deps::truncate_output(&result, &self.setup.config);
+                        hook.after(&hook_args, &result, started.elapsed().as_secs_f64()).await;
+                        result
+                    }
                 }
             }
         };
-        let result = crate::deps::truncate_output(&result, &self.setup.config);
         events.emit(AgentEvent::ToolComplete {
             call_id: call.id.clone(),
             name: call.name.clone(),
@@ -1206,6 +1244,21 @@ impl Agent {
             }
             None => st.partial_text.clone(),
         };
+        crate::ext::fire(
+            &self.setup.paths.home,
+            "post_llm_call",
+            vec![
+                ("session_id", json!(self.session_id)),
+                ("user_message", json!(user_text)),
+                ("assistant_response", json!(final_text)),
+                ("platform", json!(self.setup.platform)),
+                ("model", json!(st.route.model)),
+                ("completed", json!(st.completed)),
+                ("interrupted", json!(st.interrupted)),
+                ("api_calls", json!(st.api_calls)),
+            ],
+        )
+        .await;
         if st.completed {
             self.maybe_generate_title(user_text).await;
         }
