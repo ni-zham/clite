@@ -11,6 +11,7 @@
 //! (clients print the kind as a label), and a subagent's streamed text, which version 1 has no
 //! event for, is left out.
 
+mod cron;
 pub mod hub;
 mod methods;
 pub mod protocol;

@@ -2,6 +2,8 @@
 
 mod cli;
 mod commands;
+mod cron;
+mod ext;
 mod gateway;
 mod hosts;
 mod repl;
@@ -31,6 +33,7 @@ fn main() {
     });
     // Background tool processes (terminal sessions) die with us.
     clite_tools::shutdown();
+    clite_ext::mcp::shutdown_mcp_servers();
     runtime.shutdown_timeout(std::time::Duration::from_millis(200));
     std::process::exit(code);
 }
@@ -106,6 +109,12 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                 .await
         }
         Some(Command::Hosts { action }) => Ok(hosts::command(&paths, &config, action).await),
+        Some(Command::Cron { action }) => {
+            cron::command(paths, config, &global, action.unwrap_or(cli::CronCommand::List)).await
+        }
+        Some(Command::Goals { action }) => {
+            Ok(cron::goals(&paths, &config, action.unwrap_or(cli::GoalsCommand::List)))
+        }
         Some(Command::Dashboard { options, no_open }) => {
             serve(paths, config, &global, options, !no_open).await
         }
@@ -113,6 +122,10 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             let args = ChatArgs { query: cli.query, ..ChatArgs::default() };
             chat(paths, config, &global, args, true).await
         }
+        Some(Command::Mcp { action }) => ext::mcp(&paths, config, &global, action).await,
+        Some(Command::Plugins { action }) => ext::plugins(&paths, &config, &global, action),
+        Some(Command::Hooks { action }) => ext::hooks(&paths, &config, action),
+        Some(Command::Skills { action }) => Ok(ext::skills(&paths, &config, &global, action)),
         Some(Command::Doctor) | Some(Command::Config { .. }) => unreachable!("handled above"),
     }
 }
@@ -439,5 +452,75 @@ mod tests {
     fn version_flag() {
         let err = Cli::try_parse_from(["clite-rust", "--version"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+    }
+
+    #[test]
+    fn extension_commands_parse() {
+        use crate::ext::{HooksAction, McpAction, PluginsAction};
+        assert!(matches!(parse(&["mcp"]).command, Some(Command::Mcp { action: None })));
+        match parse(&[
+            "mcp",
+            "add",
+            "files",
+            "--command",
+            "npx",
+            "--args",
+            "-y server /notes",
+            "--header",
+            "A=b",
+        ])
+        .command
+        {
+            Some(Command::Mcp { action: Some(McpAction::Add { name, command, args, header, .. }) }) => {
+                assert_eq!(name, "files");
+                assert_eq!(command.as_deref(), Some("npx"));
+                assert_eq!(crate::ext::split_args(&args), ["-y", "server", "/notes"]);
+                assert_eq!(crate::ext::parse_headers(&header).unwrap()["A"], "b");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(crate::ext::parse_headers(&["novalue".into()]).is_err());
+        match parse(&["--cwd", "/tmp", "mcp", "serve", "--transport", "http", "--port", "9000"]) {
+            Cli {
+                command: Some(Command::Mcp { action: Some(McpAction::Serve { transport, port, .. }) }),
+                global,
+                ..
+            } => {
+                assert_eq!((transport.as_deref(), port), (Some("http"), Some(9000)));
+                assert_eq!(global.cwd.as_deref(), Some(std::path::Path::new("/tmp")));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(Cli::try_parse_from(["clite-rust", "mcp", "serve", "--transport", "ws"]).is_err());
+        assert!(matches!(
+            parse(&["mcp", "test", "x", "--json"]).command,
+            Some(Command::Mcp { action: Some(McpAction::Test { json: true, .. }) })
+        ));
+        assert!(matches!(
+            parse(&["plugins", "enable", "demo"]).command,
+            Some(Command::Plugins { action: Some(PluginsAction::Enable { .. }) })
+        ));
+        assert!(matches!(
+            parse(&["plugins", "new", "demo", "--dir", "/tmp"]).command,
+            Some(Command::Plugins { action: Some(PluginsAction::New { .. }) })
+        ));
+        assert!(matches!(
+            parse(&["hooks", "approve", "--yes"]).command,
+            Some(Command::Hooks { action: Some(HooksAction::Approve { yes: true }) })
+        ));
+        assert!(matches!(
+            parse(&["hooks", "revoke", "--all"]).command,
+            Some(Command::Hooks { action: Some(HooksAction::Revoke { all: true, hook_command: None }) })
+        ));
+        match parse(&["hooks", "test", "pre_tool_call"]).command {
+            Some(Command::Hooks { action: Some(HooksAction::Test { tool, input, .. }) }) => {
+                assert_eq!(tool, "terminal");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&input).unwrap()["command"],
+                    "echo hello"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
