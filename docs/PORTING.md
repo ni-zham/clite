@@ -179,7 +179,10 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 - [x] `clite-rust gateway run|status|install|uninstall|start|stop|restart|logs|pair`;
       layanan user systemd/launchd; `clite-rust serve --gateway` menerima webhook Telegram di
       `/api/webhooks/telegram`
-- [ ] Fase 4b: Discord, Slack, pemilih `/model` dan `/reasoning`
+- [x] Fase 4b: Discord (gateway WebSocket, tombol, edit, file; intents ditambah GUILDS dan
+      DIRECT_MESSAGES yang hilang di versi Python) dan Slack (Socket Mode, blok tombol,
+      `chat.update`, unggah file tiga langkah); `gateway status` menyebut kunci yang belum diisi
+- [ ] Fase 4c: pemilih `/model` dan `/reasoning` dengan tombol
 - Menunggu fase berikutnya: transkripsi suara (fase 9), reaksi dan streaming draft, IP cadangan
   saat api.telegram.org diblokir
 

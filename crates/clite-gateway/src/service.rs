@@ -22,11 +22,25 @@ pub const RESTART_EXIT_CODE: i32 = 75;
 
 /// The adapters this build has, by the name used under `gateway.platforms`.
 pub fn platform_factories() -> Vec<(&'static str, PlatformFactory)> {
-    vec![("telegram", crate::telegram::TelegramAdapter::from_config as PlatformFactory)]
+    vec![
+        ("telegram", crate::telegram::TelegramAdapter::from_config as PlatformFactory),
+        ("discord", crate::discord::DiscordAdapter::from_config as PlatformFactory),
+        ("slack", crate::slack::SlackAdapter::from_config as PlatformFactory),
+    ]
 }
 
 /// Platforms named in the config that have no adapter in this build yet.
-pub const NOT_YET_PORTED: &[&str] = &["discord", "slack", "whatsapp"];
+pub const NOT_YET_PORTED: &[&str] = &["whatsapp"];
+
+/// The `.env` keys each platform needs.
+pub fn required_secrets(platform: &str) -> &'static [&'static str] {
+    match platform {
+        "telegram" => &[crate::telegram::TOKEN_ENV],
+        "discord" => &[crate::discord::TOKEN_ENV],
+        "slack" => &[crate::slack::APP_TOKEN_ENV, crate::slack::BOT_TOKEN_ENV],
+        _ => &[],
+    }
+}
 
 /// `(name, enabled)` for every configured platform.
 pub fn configured_platforms(config: &clite_core::Config) -> Vec<(String, bool, Value)> {
@@ -365,10 +379,12 @@ pub fn status_report(paths: &Paths, config: &clite_core::Config) -> String {
         } else {
             "  (no adapter for this name)"
         };
-        let token = if name == "telegram" && paths.secret(crate::telegram::TOKEN_ENV).is_none() {
-            "  (TELEGRAM_BOT_TOKEN is not set)"
+        let missing: Vec<&str> =
+            required_secrets(&name).iter().copied().filter(|key| paths.secret(key).is_none()).collect();
+        let token = if missing.is_empty() {
+            String::new()
         } else {
-            ""
+            format!("  ({} {} not set)", missing.join(", "), if missing.len() > 1 { "are" } else { "is" })
         };
         out.push(format!("{name:<12} {}{note}{token}", if enabled { "enabled" } else { "disabled" }));
     }
@@ -415,13 +431,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::at(dir.path());
         let config: clite_core::Config = serde_yaml_like(
-            "gateway:\n  platforms:\n    telegram:\n      enabled: true\n    discord:\n      enabled: false\n",
+            "gateway:\n  platforms:\n    telegram:\n      enabled: true\n    discord:\n      enabled: false\n    slack: {}\n    whatsapp: {}\n",
             dir.path(),
         );
         let report = status_report(&paths, &config);
         assert!(report.contains("Gateway: not running"));
         assert!(report.contains("telegram     enabled  (TELEGRAM_BOT_TOKEN is not set)"), "{report}");
-        assert!(report.contains("discord      disabled  (not in clite-rust yet)"), "{report}");
+        assert!(report.contains("discord      disabled  (DISCORD_BOT_TOKEN is not set)"), "{report}");
+        assert!(
+            report.contains("slack        enabled  (SLACK_APP_TOKEN, SLACK_BOT_TOKEN are not set)"),
+            "{report}"
+        );
+        assert!(report.contains("whatsapp     enabled  (not in clite-rust yet)"), "{report}");
         let empty = status_report(&paths, &clite_core::Config::default());
         assert!(empty.contains("No platform is configured"));
     }

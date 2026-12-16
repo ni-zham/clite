@@ -604,25 +604,7 @@ impl TelegramAdapter {
         file_name: &str,
         data: &[u8],
     ) -> (String, Vec<u8>) {
-        let boundary = format!("----clite{}", crate::token(12));
-        let mut body = Vec::new();
-        for (name, value) in fields {
-            body.extend(
-                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
-                    .as_bytes(),
-            );
-        }
-        let safe_name: String =
-            file_name.chars().map(|c| if c == '"' || c == '\r' || c == '\n' { '_' } else { c }).collect();
-        body.extend(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
-            )
-            .as_bytes(),
-        );
-        body.extend(data);
-        body.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
-        (boundary, body)
+        crate::http::multipart(fields, file_field, file_name, data)
     }
 }
 

@@ -45,6 +45,8 @@ pub struct Profile {
     pub supports_model_listing: bool,
     /// Picked by auto resolution; false for local/offline providers and config endpoints.
     pub auto_select: bool,
+    /// A router in front of many vendors (`vendor/model` ids): pickers ask for the vendor first.
+    pub grouped_models: bool,
     pub fallback_models: Vec<String>,
     pub default_model: String,
     /// Exact id or id prefix -> tokens (longest prefix wins).
@@ -75,6 +77,7 @@ impl Profile {
             auth_scheme: "Bearer".to_string(),
             supports_model_listing: true,
             auto_select: true,
+            grouped_models: false,
             fallback_models: Vec::new(),
             default_model: String::new(),
             context_lengths: Vec::new(),
@@ -565,6 +568,7 @@ fn config_layer(config: &Config) -> Vec<Profile> {
         p.supports_model_listing =
             spec.get("supports_model_listing").and_then(Value::as_bool).unwrap_or(true);
         p.auto_select = false;
+        p.grouped_models = spec.get("grouped_models").and_then(Value::as_bool).unwrap_or(false);
         p.from_config = true;
         out.push(p);
     }

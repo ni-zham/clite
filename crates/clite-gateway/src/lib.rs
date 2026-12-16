@@ -5,13 +5,16 @@
 //! session a message joins, what waits for an approval, and how a turn is shown.
 
 pub mod controls;
+pub mod discord;
 pub mod event;
+pub mod http;
 pub mod live;
 pub mod local;
 pub mod media;
 pub mod platform;
 pub mod runner;
 pub mod service;
+pub mod slack;
 pub mod split;
 pub mod store;
 pub mod telegram;

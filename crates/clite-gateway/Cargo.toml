@@ -28,6 +28,7 @@ hmac.workspace = true
 subtle.workspace = true
 getrandom.workspace = true
 libc = "0.2"
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 
 [dev-dependencies]
 tempfile.workspace = true
