@@ -1,0 +1,463 @@
+//! Scheduled jobs and goals from the command line (ports of `cli/subcommands/cron.py` and
+//! `goals.py`), and the runner that gives each scheduled run a fresh unattended agent.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use clite_agent::{Runtime, RuntimeOptions};
+use clite_core::{AgentEvent, Config, EventSink, Paths};
+use clite_cron::scheduler::{
+    Deliverer, GatewayDeliverer, JobRunner, RunRequest, RunResult, Scheduler, TickOptions,
+};
+use clite_cron::{CronHistory, GoalStore, JobStore, NewJob, local_when};
+use tokio_util::sync::CancellationToken;
+
+use crate::cli::{CronCommand, GlobalArgs, GoalsCommand};
+
+/// How long an interrupted run may take to wind down before it is left behind.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(30);
+
+/// Runs each scheduled job in a fresh `cron` session: no one to ask (every approval is
+/// refused), the `clite-cron` toolset unless the job names its own, and a watchdog that
+/// interrupts a run after `cron.inactivity_timeout_seconds` without any activity.
+pub struct AgentRunner {
+    pub paths: Paths,
+    /// Forced provider (`--provider`), ahead of the job's own choice.
+    pub provider: Option<String>,
+    pub max_turns: Option<u32>,
+    pub cwd: Option<PathBuf>,
+}
+
+impl AgentRunner {
+    pub fn new(paths: Paths, global: &GlobalArgs) -> Self {
+        AgentRunner {
+            paths,
+            provider: global.provider.clone(),
+            max_turns: global.max_turns,
+            cwd: global.cwd.clone(),
+        }
+    }
+
+    fn config(&self) -> Config {
+        Config::load(&self.paths.config_file()).unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl JobRunner for AgentRunner {
+    async fn run(&self, request: RunRequest) -> anyhow::Result<RunResult> {
+        let options = RuntimeOptions {
+            paths: self.paths.clone(),
+            config: self.config(),
+            platform: "cron".into(),
+            provider: self.provider.clone().or(request.provider.clone()),
+            model: request.model.clone(),
+            toolsets: Some(request.toolsets.clone().unwrap_or_else(|| vec!["clite-cron".into()])),
+            cwd: self.cwd.clone(),
+            yolo: false,
+            mode: None,
+            resume: None,
+            max_turns: self.max_turns,
+        };
+        let runtime = Runtime::new(options, Arc::new(clite_core::approval::DenyAll)).await?;
+        runtime.agent().set_title(&request.label);
+        let session_id = runtime.session_id();
+        let (events, mut rx) = EventSink::channel();
+        let turn = {
+            let runtime = runtime.clone();
+            let prompt = request.prompt.clone();
+            tokio::spawn(async move { runtime.run_turn(prompt, events).await })
+        };
+        tokio::pin!(turn);
+        let timeout = request.inactivity_timeout;
+        let mut last = Instant::now();
+        let check = if timeout.is_zero() {
+            Duration::from_secs(3600)
+        } else {
+            (timeout / 4).max(Duration::from_millis(10))
+        };
+        let outcome = loop {
+            tokio::select! {
+                done = &mut turn => break done,
+                event = rx.recv() => {
+                    if event.is_some_and(|e| !matches!(e, AgentEvent::Usage { .. })) {
+                        last = Instant::now();
+                    }
+                }
+                _ = tokio::time::sleep(check) => {
+                    if !timeout.is_zero() && last.elapsed() > timeout {
+                        tracing::warn!("cron run {} made no progress for {:?}; interrupting", request.id, timeout);
+                        runtime.interrupt();
+                        match tokio::time::timeout(INTERRUPT_GRACE, &mut turn).await {
+                            Ok(done) => break done,
+                            // The turn ignored the interrupt: leave it behind rather than
+                            // pulling the session out from under it.
+                            Err(_) => anyhow::bail!("no activity for {}s", timeout.as_secs()),
+                        }
+                    }
+                }
+            }
+        };
+        let outcome = outcome??;
+        Ok(RunResult {
+            completed: !outcome.interrupted && outcome.error.is_none(),
+            text: outcome.final_text,
+            error: outcome.error.or_else(|| outcome.interrupted.then(|| "interrupted".to_string())),
+            session_id: Some(session_id),
+            usage: outcome.usage,
+        })
+    }
+
+    fn skill_message(&self, name: &str) -> Option<String> {
+        use clite_tools::tools::skills::{discover_skills, linked_files, read_skill_file};
+        let config = self.config();
+        let cwd = self.cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+        let skill =
+            discover_skills(&cwd, &self.paths, &config, false, false).into_iter().find(|s| s.name == name)?;
+        let body = read_skill_file(&skill, None).ok()?;
+        let mut parts = vec![
+            format!(
+                "[The user invoked the \"{}\" skill. Its instructions follow; apply them to this request.]",
+                skill.name
+            ),
+            String::new(),
+            body.trim().to_string(),
+        ];
+        let files: Vec<String> = linked_files(&skill).into_values().flatten().collect();
+        if !files.is_empty() {
+            parts.push(String::new());
+            parts.push(
+                "[This skill has supporting files; load one with skill_view(name, file_path) when you need it:]".into(),
+            );
+            parts.extend(files.into_iter().map(|f| format!("- {f}")));
+        }
+        parts.push(String::new());
+        parts.push(format!("[Skill directory: {}]", skill.directory.display()));
+        Some(parts.join("\n"))
+    }
+}
+
+/// The background scheduler of a long-running process. With `gateway`, outputs go to chats
+/// through the gateway running in this process.
+pub fn spawn_scheduler(paths: Paths, global: &GlobalArgs, gateway: bool, stop: CancellationToken) {
+    let runner = Arc::new(AgentRunner::new(paths.clone(), global));
+    let deliver: Option<Arc<dyn Deliverer>> =
+        gateway.then(|| Arc::new(GatewayDeliverer) as Arc<dyn Deliverer>);
+    Scheduler::new(paths, runner, deliver).spawn(stop);
+}
+
+fn print_error(e: impl std::fmt::Display) -> i32 {
+    println!("{e}");
+    1
+}
+
+/// `clite-rust cron ...`.
+pub async fn command(
+    paths: Paths,
+    config: Config,
+    global: &GlobalArgs,
+    action: CronCommand,
+) -> anyhow::Result<i32> {
+    let store = JobStore::for_home(&paths, &config);
+    let now = clite_cron::now();
+    Ok(match action {
+        CronCommand::List => match store.list() {
+            Err(e) => print_error(e),
+            Ok(jobs) if jobs.is_empty() => {
+                println!("No scheduled jobs.");
+                0
+            }
+            Ok(jobs) => {
+                for job in jobs {
+                    let state = if job.enabled { "active" } else { "paused" };
+                    let label = if job.name.is_empty() {
+                        job.prompt.chars().take(50).collect()
+                    } else {
+                        job.name.clone()
+                    };
+                    println!(
+                        "{}  {state:<7} {:<22} next {:<17} last {:<7} {label}",
+                        job.id,
+                        job.schedule_display,
+                        local_when(job.next_run_at),
+                        job.last_status.as_deref().unwrap_or("-"),
+                    );
+                }
+                0
+            }
+        },
+        CronCommand::Add { schedule, prompt, name, deliver, repeat, skill, script } => {
+            let new = NewJob {
+                prompt,
+                schedule,
+                name: name.unwrap_or_default(),
+                deliver,
+                repeat: repeat.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null),
+                skills: skill,
+                script,
+                ..NewJob::default()
+            };
+            match store.create(new, now) {
+                Ok(job) => {
+                    println!(
+                        "Scheduled {} ({}); next run {}",
+                        job.id,
+                        job.schedule_display,
+                        local_when(job.next_run_at)
+                    );
+                    0
+                }
+                Err(e) => print_error(format!("Not scheduled: {e}")),
+            }
+        }
+        CronCommand::History { job_id } => {
+            let entries = CronHistory::new(&store.directory).list(job_id.as_deref());
+            for entry in &entries {
+                println!(
+                    "{}  {:<7} {:.3}s {}",
+                    entry["job_id"].as_str().unwrap_or("?"),
+                    entry["status"].as_str().unwrap_or("?"),
+                    entry["duration_seconds"].as_f64().unwrap_or(0.0),
+                    entry["output_path"].as_str().unwrap_or("-"),
+                );
+            }
+            if entries.is_empty() {
+                println!("No cron execution history.");
+            }
+            0
+        }
+        CronCommand::Pause { job_id } => apply(store.pause(&job_id).map(|_| ()), &job_id, "paused"),
+        CronCommand::Resume { job_id } => apply(store.resume(&job_id, now).map(|_| ()), &job_id, "resumed"),
+        CronCommand::Run { job_id } => {
+            apply(store.trigger(&job_id, now).map(|_| ()), &job_id, "due on the next tick")
+        }
+        CronCommand::Remove { job_id } => {
+            let removed = store.remove(&job_id).and_then(|found| {
+                if found { Ok(()) } else { Err(clite_cron::JobError(format!("no job with id {job_id:?}"))) }
+            });
+            apply(removed, &job_id, "removed")
+        }
+        CronCommand::Tick => {
+            let runner = AgentRunner::new(paths.clone(), global);
+            let outcomes =
+                clite_cron::tick(&store, &runner, None, &TickOptions::from_config(&config), now).await;
+            for o in &outcomes {
+                let error = o["error"]
+                    .as_str()
+                    .filter(|e| !e.is_empty())
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default();
+                println!(
+                    "{}: {}{error}",
+                    o["job_id"].as_str().unwrap_or("?"),
+                    o["status"].as_str().unwrap_or("?")
+                );
+            }
+            if outcomes.is_empty() {
+                println!("Nothing was due.");
+            }
+            i32::from(!outcomes.iter().all(|o| o["status"] == "ok"))
+        }
+        CronCommand::Daemon { interval } => {
+            let mut scheduler =
+                Scheduler::new(paths.clone(), Arc::new(AgentRunner::new(paths, global)), None);
+            scheduler.interval = Duration::from_secs_f64(interval.max(1.0));
+            println!("Cron scheduler running (checking every {interval:.0}s). Ctrl+C to stop.");
+            let stop = CancellationToken::new();
+            crate::gateway::stop_on_signal(stop.clone());
+            scheduler.run(stop).await;
+            0
+        }
+    })
+}
+
+fn apply(result: Result<(), clite_cron::JobError>, job_id: &str, done: &str) -> i32 {
+    match result {
+        Ok(()) => {
+            println!("{job_id}: {done}");
+            0
+        }
+        Err(e) => print_error(e),
+    }
+}
+
+/// `clite-rust goals ...`.
+pub fn goals(paths: &Paths, config: &Config, action: GoalsCommand) -> i32 {
+    let store = GoalStore::for_home(paths, config);
+    let now = clite_cron::now();
+    let hours = clite_cron::goals::hours_text;
+    match action {
+        GoalsCommand::List => {
+            let goals = store.list(None);
+            if goals.is_empty() {
+                println!("No goals. Add one: clite-rust goals add \"Keep every VPS healthy\" --every 1d");
+                return 0;
+            }
+            for g in goals {
+                println!(
+                    "{}  {:<7} every {}h  next {}  {}  - {}",
+                    g.id,
+                    g.status,
+                    hours(g.every_hours),
+                    local_when(g.next_review_at),
+                    g.title.chars().take(50).collect::<String>(),
+                    g.latest_progress().chars().take(70).collect::<String>(),
+                );
+            }
+            0
+        }
+        GoalsCommand::Add { title, description, every } => {
+            match clite_cron::goals::parse_every(&every)
+                .and_then(|h| store.add(&title, description.as_deref().unwrap_or(""), h, "cli", now))
+            {
+                Ok(goal) => {
+                    println!(
+                        "{}: added; first review on the next scheduler tick (autonomy.enabled must be on)",
+                        goal.id
+                    );
+                    0
+                }
+                Err(e) => print_error(e),
+            }
+        }
+        GoalsCommand::Show { goal_id } => {
+            let Some(g) = store.get(&goal_id) else { return print_error(format!("no goal {goal_id:?}")) };
+            println!("{}  {}  ({}, every {}h)", g.id, g.title, g.status, hours(g.every_hours));
+            if !g.description.is_empty() {
+                println!("{}", g.description);
+            }
+            println!(
+                "reviews: {}, last {}, next {}",
+                g.reviews,
+                local_when(g.last_review_at),
+                local_when(g.next_review_at)
+            );
+            for entry in &g.progress {
+                println!("  {}  {}", local_when(Some(entry.at)), entry.note);
+            }
+            if let Some(note) = g.done_note.as_deref().filter(|n| !n.is_empty()) {
+                println!("done: {note}");
+            }
+            0
+        }
+        GoalsCommand::Pause { goal_id } => report(store.pause(&goal_id, "cli", now)),
+        GoalsCommand::Resume { goal_id } => report(store.resume(&goal_id, "cli", now)),
+        GoalsCommand::Done { goal_id } => report(store.finish(&goal_id, "", "cli", now)),
+        GoalsCommand::Remove { goal_id } => match store.remove(&goal_id, "cli", now) {
+            Ok(g) => {
+                println!("{}: removed", g.id);
+                0
+            }
+            Err(e) => print_error(e),
+        },
+    }
+}
+
+fn report(result: Result<clite_cron::Goal, clite_cron::GoalError>) -> i32 {
+    match result {
+        Ok(g) => {
+            println!("{}: {}", g.id, g.status);
+            0
+        }
+        Err(e) => print_error(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_global() -> GlobalArgs {
+        GlobalArgs { provider: Some("mock".into()), ..GlobalArgs::default() }
+    }
+
+    #[tokio::test]
+    async fn the_agent_runner_answers_with_the_mock_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path());
+        let mut runner = AgentRunner::new(paths.clone(), &mock_global());
+        runner.cwd = Some(dir.path().to_path_buf());
+        let result = runner
+            .run(RunRequest {
+                id: "abcd1234".into(),
+                label: "nightly check".into(),
+                prompt: "hello from cron".into(),
+                inactivity_timeout: Duration::from_secs(60),
+                ..RunRequest::default()
+            })
+            .await
+            .unwrap();
+        assert!(result.completed, "{result:?}");
+        assert!(result.text.contains("hello from cron"), "{}", result.text);
+        let session = result.session_id.unwrap();
+        let db = clite_state::SessionDb::open(&paths.state_db()).unwrap();
+        let info = db.get_session(&session).unwrap().unwrap();
+        assert_eq!((info.source.as_str(), info.title.as_str()), ("cron", "nightly check"));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_run_is_interrupted_by_the_watchdog() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runner = AgentRunner::new(Paths::at(dir.path()), &mock_global());
+        runner.cwd = Some(dir.path().to_path_buf());
+        let started = Instant::now();
+        let result = runner
+            .run(RunRequest {
+                id: "slow".into(),
+                label: "slow".into(),
+                prompt: "!sleep 30".into(),
+                inactivity_timeout: Duration::from_millis(300),
+                ..RunRequest::default()
+            })
+            .await
+            .unwrap();
+        assert!(!result.completed);
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[tokio::test]
+    async fn a_tick_runs_a_job_end_to_end_with_the_mock_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path());
+        let store = JobStore::new(clite_cron::cron_dir(&paths), "UTC");
+        let now = clite_cron::now();
+        let job = store
+            .create(
+                NewJob { prompt: "status report please".into(), schedule: "30m".into(), ..NewJob::default() },
+                now,
+            )
+            .unwrap();
+        store.trigger(&job.id, now).unwrap();
+        let mut runner = AgentRunner::new(paths.clone(), &mock_global());
+        runner.cwd = Some(dir.path().to_path_buf());
+        let outcomes = clite_cron::tick(&store, &runner, None, &TickOptions::default(), now).await;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0]["status"], "ok", "{}", outcomes[0]);
+        let stored = store.get(&job.id).unwrap().unwrap();
+        let text = std::fs::read_to_string(stored.last_output.unwrap()).unwrap();
+        assert!(text.contains("status report please"));
+    }
+
+    #[test]
+    fn skill_messages_load_installed_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path());
+        let skill = paths.skills_dir().join("disks");
+        std::fs::create_dir_all(skill.join("references")).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: disks\ndescription: Check disks\n---\nRun df -h.\n",
+        )
+        .unwrap();
+        std::fs::write(skill.join("references").join("notes.md"), "x").unwrap();
+        let mut runner = AgentRunner::new(paths, &mock_global());
+        runner.cwd = Some(dir.path().to_path_buf());
+        let message = runner.skill_message("disks").unwrap();
+        assert!(message.starts_with("[The user invoked the \"disks\" skill."));
+        assert!(message.contains("Run df -h."));
+        assert!(message.contains("- references/notes.md"));
+        assert!(runner.skill_message("nope").is_none());
+    }
+}

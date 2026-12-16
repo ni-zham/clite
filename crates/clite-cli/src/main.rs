@@ -2,6 +2,7 @@
 
 mod cli;
 mod commands;
+mod cron;
 mod ext;
 mod gateway;
 mod repl;
@@ -105,6 +106,12 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(Command::Gateway { action }) => {
             gateway::command(paths, config, &global, action.unwrap_or(cli::GatewayAction::Run { drain: 60 }))
                 .await
+        }
+        Some(Command::Cron { action }) => {
+            cron::command(paths, config, &global, action.unwrap_or(cli::CronCommand::List)).await
+        }
+        Some(Command::Goals { action }) => {
+            Ok(cron::goals(&paths, &config, action.unwrap_or(cli::GoalsCommand::List)))
         }
         Some(Command::Dashboard { options, no_open }) => {
             serve(paths, config, &global, options, !no_open).await

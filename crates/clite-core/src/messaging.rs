@@ -23,6 +23,26 @@ pub trait MessageGateway: Send + Sync {
         caption: &str,
         origin: Option<&Value>,
     ) -> Result<String, String>;
+    /// Deliver a scheduled job's output to `target` (`origin`, `platform:chat id` or a
+    /// platform's home channel), labelled with the job's name. The target was checked when the
+    /// job was made, so the gateway's send rules for the agent do not apply here.
+    async fn deliver_job(
+        &self,
+        target: &str,
+        origin: Option<&Value>,
+        label: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let target = if target == "origin" {
+            let o = origin.cloned().unwrap_or(Value::Null);
+            let platform = o.get("platform").and_then(Value::as_str).unwrap_or("");
+            let chat = o.get("chat_id").map(|c| c.as_str().map(str::to_string).unwrap_or(c.to_string()));
+            format!("{platform}:{}", chat.unwrap_or_default())
+        } else {
+            target.to_string()
+        };
+        self.send_to(&target, &format!("[{label}]\n{text}"), origin).await.map(|_| ())
+    }
     /// A platform's pushed update reaching the server (`/api/webhooks/<platform>`):
     /// `(HTTP status, accepted)`. 404 when no connected adapter takes it.
     async fn webhook(&self, _platform: &str, _body: &[u8], _secret: Option<&str>) -> (u16, bool) {
