@@ -1254,6 +1254,16 @@ impl MessageGateway for Runner {
         Ok(format!("{platform}:{chat}"))
     }
 
+    async fn deliver_job(
+        &self,
+        target: &str,
+        origin: Option<&Value>,
+        label: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        Runner::deliver(self, target, origin, label, text).await
+    }
+
     async fn webhook(&self, platform: &str, body: &[u8], secret: Option<&str>) -> (u16, bool) {
         if !self.accepting.load(Ordering::SeqCst) {
             return (503, false);

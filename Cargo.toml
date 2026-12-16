@@ -18,6 +18,7 @@ clite-tui = { path = "crates/clite-tui" }
 clite-rpc = { path = "crates/clite-rpc" }
 clite-server = { path = "crates/clite-server" }
 clite-gateway = { path = "crates/clite-gateway" }
+clite-cron = { path = "crates/clite-cron" }
 
 anyhow = "1"
 thiserror = "2"
