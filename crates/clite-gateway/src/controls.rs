@@ -1,7 +1,10 @@
-//! Inline buttons the runner sends (port of `controls.py`): the approval prompt and the copy
-//! buttons under an answer. What a press may do is decided in the runner.
+//! Inline buttons the runner sends (port of `controls.py`): the approval prompt, the copy
+//! buttons under an answer, and the `/model` and `/reasoning` pickers. This module only draws
+//! them; what a press may do is decided in the runner and in [`crate::pickers`].
 
-use crate::event::{Button, Keyboard};
+use clite_agent::slash::REASONING_EFFORTS;
+
+use crate::event::{Button, Keyboard, SessionSource};
 
 pub const APPROVAL_PREFIX: &str = "ap";
 pub const MODEL_PICKER_PREFIX: &str = "mp";
@@ -92,4 +95,172 @@ pub fn copy_keyboard(answer: &str) -> Keyboard {
         }
     }
     rows
+}
+
+// ── the /model and /reasoning pickers ────────────────────────────────────────────────────
+
+/// Choices on one page of the model picker.
+pub const PICKER_PAGE_SIZE: usize = 8;
+/// The `/reasoning` choice that means "the model's own default".
+pub const REASONING_DEFAULT: &str = "default";
+const REASONING_ROW: usize = 4;
+
+/// The `/reasoning` picker's choices: the model's default first, then least thinking to most.
+pub fn reasoning_choices() -> Vec<&'static str> {
+    std::iter::once(REASONING_DEFAULT).chain(REASONING_EFFORTS).collect()
+}
+
+/// A `/model` picker owned by one authorized gateway session.
+#[derive(Debug, Clone, Default)]
+pub struct ModelPicker {
+    pub key: String,
+    pub session_key: String,
+    pub source: SessionSource,
+    /// The message the picker was sent as; a press on any other message is refused.
+    pub message_id: String,
+    pub providers: Vec<String>,
+    pub provider: Option<String>,
+    /// A grouped provider (a router) adds one step: its models are picked per group first.
+    pub groups: Vec<String>,
+    pub group: Option<String>,
+    pub models: Vec<String>,
+    pub page: usize,
+}
+
+/// `text` marked with "✓ " when `current`, shortened with an ellipsis to fit `max_bytes` of
+/// UTF-8 without splitting a character. `None` means the platform sets no limit.
+pub fn button_label(text: &str, current: bool, max_bytes: Option<usize>) -> String {
+    let prefix = if current { "✓ " } else { "" };
+    let mut label = text.to_string();
+    if let Some(max) = max_bytes {
+        let budget = max.saturating_sub(prefix.len());
+        if label.len() > budget {
+            let mut cut = budget.saturating_sub("…".len());
+            while cut > 0 && !label.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            label.truncate(cut);
+            label.push('…');
+        }
+    }
+    format!("{prefix}{label}")
+}
+
+/// The vendor group of a router model id: `th/glm-4.7` -> `th`. An id without a
+/// slash has no vendor prefix; the empty string keeps it addressable.
+pub fn model_group(model_id: &str) -> &str {
+    model_id.split_once('/').map(|(head, _)| head).unwrap_or("")
+}
+
+/// The distinct `x/` vendor groups of `models`, alphabetically. Empty for a flat list.
+pub fn groups_from_models(models: &[String]) -> Vec<String> {
+    let groups: std::collections::BTreeSet<&str> =
+        models.iter().filter(|m| m.contains('/')).map(|m| model_group(m)).collect();
+    groups.into_iter().map(str::to_string).collect()
+}
+
+/// The model ids the picker currently lists: one group's slice, or all of them.
+pub fn visible_models(picker: &ModelPicker) -> Vec<String> {
+    match (&picker.group, picker.groups.is_empty()) {
+        (Some(group), false) => picker.models.iter().filter(|m| model_group(m) == group).cloned().collect(),
+        _ => picker.models.clone(),
+    }
+}
+
+/// The picker's message text and buttons for its current page. Clamps `picker.page`.
+///
+/// A grouped provider (a router in front of many vendors) adds one step: the providers step
+/// is followed by a group step before the models of one group are listed.
+pub fn model_picker_view(
+    picker: &mut ModelPicker,
+    current_provider: &str,
+    current_model: &str,
+    label_bytes: Option<usize>,
+) -> (String, Keyboard) {
+    let selecting_provider = picker.provider.is_none();
+    let selecting_group = !selecting_provider && picker.group.is_none() && !picker.groups.is_empty();
+    let choices = if selecting_provider {
+        picker.providers.clone()
+    } else if selecting_group {
+        picker.groups.clone()
+    } else {
+        visible_models(picker)
+    };
+    let total_pages = choices.len().div_ceil(PICKER_PAGE_SIZE).max(1);
+    picker.page = picker.page.min(total_pages - 1);
+    let start = picker.page * PICKER_PAGE_SIZE;
+    let data = format!("{MODEL_PICKER_PREFIX}:{}", picker.key);
+
+    let mut buttons = Vec::new();
+    for (index, choice) in choices.iter().enumerate().skip(start).take(PICKER_PAGE_SIZE) {
+        let (current, action) = if selecting_provider {
+            (choice == current_provider, "provider")
+        } else if selecting_group {
+            (false, "group")
+        } else {
+            (picker.provider.as_deref() == Some(current_provider) && choice == current_model, "select")
+        };
+        let mut label_text = choice.as_str();
+        if let (false, false, Some(group)) =
+            (selecting_provider, selecting_group, picker.group.as_deref().filter(|g| !g.is_empty()))
+        {
+            // Inside a group the prefix would repeat on every button; drop it from the label.
+            label_text = label_text.strip_prefix(&format!("{group}/")).unwrap_or(label_text);
+        }
+        let label = button_label(label_text, current, label_bytes);
+        buttons.push(Button::callback(label, format!("{data}:{action}:{index}")));
+    }
+    let mut rows: Keyboard = buttons.chunks(2).map(|row| row.to_vec()).collect();
+
+    if total_pages > 1 {
+        let mut navigation = Vec::new();
+        if picker.page > 0 {
+            navigation.push(Button::callback("◀ Prev", format!("{data}:page:{}", picker.page - 1)));
+        }
+        navigation
+            .push(Button::callback(format!("{}/{total_pages}", picker.page + 1), format!("{data}:noop")));
+        if picker.page + 1 < total_pages {
+            navigation.push(Button::callback("Next ▶", format!("{data}:page:{}", picker.page + 1)));
+        }
+        rows.push(navigation);
+    }
+    if !selecting_provider {
+        rows.push(vec![Button::callback("◀ Back", format!("{data}:back:0"))]);
+    }
+    rows.push(vec![Button::callback("Cancel", format!("{data}:cancel"))]);
+
+    let position = format!("({}/{total_pages})", picker.page + 1);
+    let provider = picker.provider.clone().unwrap_or_default();
+    let text = if selecting_provider {
+        format!("Model: {current_model}\nChoose a provider {position}.")
+    } else if selecting_group {
+        format!("Provider: {provider}\nChoose a group {position}.")
+    } else {
+        let place = match picker.group.as_deref().filter(|g| !g.is_empty()) {
+            Some(group) => format!("{provider} / {group}"),
+            None => provider,
+        };
+        format!("Provider: {place}\nChoose a model {position}.")
+    };
+    (text, rows)
+}
+
+/// The `/reasoning` picker: the level now (`""` is the model's default) and a button per
+/// choice, the current one marked, four to a row, then Cancel.
+pub fn reasoning_picker_view(key: &str, current: &str, label_bytes: Option<usize>) -> (String, Keyboard) {
+    let data = format!("{REASONING_PICKER_PREFIX}:{key}");
+    let chosen = if current.is_empty() { REASONING_DEFAULT } else { current };
+    let buttons: Vec<Button> = reasoning_choices()
+        .into_iter()
+        .map(|choice| {
+            Button::callback(
+                button_label(choice, choice == chosen, label_bytes),
+                format!("{data}:set:{choice}"),
+            )
+        })
+        .collect();
+    let mut rows: Keyboard = buttons.chunks(REASONING_ROW).map(|row| row.to_vec()).collect();
+    rows.push(vec![Button::callback("Cancel", format!("{data}:cancel"))]);
+    let shown = if current.is_empty() { "model default" } else { current };
+    (format!("Reasoning effort: {shown}. Pick one:"), rows)
 }

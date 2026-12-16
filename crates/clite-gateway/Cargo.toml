@@ -9,6 +9,7 @@ license.workspace = true
 clite-core.workspace = true
 clite-state.workspace = true
 clite-agent.workspace = true
+clite-providers.workspace = true
 clite-rpc.workspace = true
 clite-tools.workspace = true
 anyhow.workspace = true
