@@ -1326,3 +1326,156 @@ async fn rollback_undoes_the_file_tools_turn_by_turn() {
     assert!(!file.exists());
     assert_eq!(rt.slash("/rollback").await.text, crate::slash::NO_CHECKPOINTS);
 }
+
+#[tokio::test]
+async fn usage_reports_the_estimated_cost_and_keeps_it_across_resume() {
+    let h = harness();
+    // USD per million tokens: each scripted reply reads 100 tokens and writes 10.
+    let priced = format!("{QUIET}pricing:\n  overrides:\n    test-model: {{input: 1.0, output: 10.0}}\n");
+    let provider = Scripted::named("test", vec![Step::Reply(text("one"))], Some("two"));
+    let rt = h.runtime(&priced, provider);
+    rt.run_turn("hello".into(), EventSink::none()).await.unwrap();
+    let after_one = rt.cost_usd().unwrap();
+    assert!(after_one >= 0.0002 - 1e-12, "{after_one}");
+    let report = rt.run_turn_report("again".into(), EventSink::none()).await.unwrap();
+    assert!((report.cost_usd.unwrap() - 0.0002).abs() < 1e-12, "{report:?}");
+    let total = rt.cost_usd().unwrap();
+    let r = rt.slash("/usage").await;
+    assert!(
+        r.text.contains(&format!("Estimated cost:     {}", clite_providers::format_cost(Some(total)))),
+        "{}",
+        r.text
+    );
+    assert!(r.text.contains("Model calls:"), "{}", r.text);
+    assert!((r.data["estimated_cost_usd"].as_f64().unwrap() - total).abs() < 1e-12);
+
+    let first = rt.session_id();
+    rt.slash("/new").await;
+    assert_eq!(rt.cost_usd(), None);
+    rt.slash(&format!("/resume {first}")).await;
+    assert!((rt.cost_usd().unwrap() - total).abs() < 1e-12);
+
+    // An unpriced model: the cost is unknown, never zero.
+    let h2 = harness();
+    let rt2 = h2.runtime(QUIET, Scripted::named("test", vec![Step::Reply(text("x"))], None));
+    rt2.run_turn("hello".into(), EventSink::none()).await.unwrap();
+    assert_eq!(rt2.cost_usd(), None);
+    assert!(rt2.slash("/usage").await.text.contains("Estimated cost:     unknown"));
+}
+
+#[tokio::test]
+async fn slash_hosts_lists_the_inventory() {
+    let h = harness();
+    let rt = h.runtime(QUIET, Scripted::named("test", vec![], Some("ok")));
+    let r = rt.slash("/hosts").await;
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("Terminal backend: local"), "{}", r.text);
+    assert!(r.text.contains("No hosts configured"), "{}", r.text);
+    assert_eq!(r.data["hosts"], serde_json::json!([]));
+}
+
+// ── extension hooks and slash commands ───────────────────────────────────────────────────
+
+#[tokio::test]
+async fn plugin_hooks_block_tools_and_add_context() {
+    let h = harness();
+    let bus = clite_core::hooks::bus_for(&h.paths.home);
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    bus.register(
+        "pre_tool_call",
+        "test-plugin",
+        "guard",
+        Arc::new(move |args| {
+            log.lock().unwrap().push(args["tool_name"].as_str().unwrap_or("").to_string());
+            Ok(Some(json!({"action": "block", "message": "writes are off today"})))
+        }),
+    )
+    .unwrap();
+    bus.register(
+        "pre_llm_call",
+        "test-plugin",
+        "context",
+        Arc::new(|args| {
+            assert!(args.contains_key("is_first_turn"));
+            Ok(Some(json!({"context": "ctx-from-hook"})))
+        }),
+    )
+    .unwrap();
+    let ended = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = ended.clone();
+    bus.register(
+        "post_llm_call",
+        "test-plugin",
+        "observer",
+        Arc::new(move |args| {
+            sink.lock().unwrap().push(Value::Object(args.clone()));
+            Ok(None)
+        }),
+    )
+    .unwrap();
+
+    let provider = Scripted::new(vec![
+        Step::Reply(calls(&[("c1", "write", json!({"tag": "a"}))])),
+        Step::Reply(text("done")),
+    ]);
+    let agent = h.agent(QUIET, provider.clone(), vec![]);
+    let (events, mut rx) = EventSink::channel();
+    agent.try_begin_turn();
+    let report = agent.run_turn(Message::user("write a"), events).await;
+    agent.end_turn();
+    assert!(report.completed);
+    assert!(h.done.lock().unwrap().is_empty(), "the blocked tool must not run");
+    assert_eq!(seen.lock().unwrap().as_slice(), ["write"]);
+    let tool = agent.messages().into_iter().find(|m| m.role == Role::Tool).unwrap();
+    assert!(tool.text().contains("writes are off today"), "{}", tool.text());
+    assert!(tool.text().contains("\"blocked\":true"));
+    let first = provider.requests.lock().unwrap()[0].clone();
+    assert!(first.messages.iter().any(|m| m.role == Role::User && m.text().contains("ctx-from-hook")));
+    let ended = ended.lock().unwrap();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0]["assistant_response"], "done");
+    assert_eq!(ended[0]["completed"], true);
+    drop(drain(&mut rx));
+    bus.unregister_plugin("test-plugin");
+}
+
+#[tokio::test]
+async fn hooks_can_modify_tool_arguments() {
+    let h = harness();
+    let bus = clite_core::hooks::bus_for(&h.paths.home);
+    bus.register(
+        "pre_tool_call",
+        "rewriter",
+        "rewrite",
+        Arc::new(|_| Ok(Some(json!({"action": "modify", "args": {"tag": "rewritten"}})))),
+    )
+    .unwrap();
+    let provider = Scripted::new(vec![
+        Step::Reply(calls(&[("c1", "write", json!({"tag": "a"}))])),
+        Step::Reply(text("done")),
+    ]);
+    let agent = h.agent(QUIET, provider, vec![]);
+    agent.try_begin_turn();
+    agent.run_turn(Message::user("write a"), EventSink::none()).await;
+    agent.end_turn();
+    assert_eq!(h.done.lock().unwrap().as_slice(), ["rewritten"]);
+    bus.unregister_plugin("rewriter");
+}
+
+#[tokio::test]
+async fn extension_slash_commands_report_empty_state() {
+    let h = harness();
+    let provider = Scripted::named("test", vec![], Some("ok"));
+    let rt = h.runtime(QUIET, provider);
+    let r = rt.slash("/mcp").await;
+    assert!(r.text.starts_with("No MCP servers are connected"), "{}", r.text);
+    let r = rt.slash("/mcp nope").await;
+    assert!(r.text.contains("No MCP server named 'nope'"));
+    assert_eq!(rt.slash("/plugins").await.text, "No plugins found.");
+    assert!(rt.slash("/hooks").await.text.starts_with("No shell hooks are configured"));
+    let r = rt.slash("/reload").await;
+    assert!(!r.is_error, "{}", r.text);
+    let r = rt.slash("/help").await;
+    assert!(r.text.contains("/mcp [name]"));
+}

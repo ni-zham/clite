@@ -509,6 +509,10 @@ impl Platform for DiscordAdapter {
     fn max_message_length(&self) -> usize {
         MAX_MESSAGE_LENGTH
     }
+    /// Discord caps a button label at 80 characters; counting bytes stays within it.
+    fn max_button_label_bytes(&self) -> Option<usize> {
+        Some(80)
+    }
     fn allowed_users(&self) -> HashSet<String> {
         self.allowed.clone()
     }

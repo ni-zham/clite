@@ -175,7 +175,7 @@ pub fn spawn(command: &str, cwd: &Path, task_id: &str, ctx: &ToolContext) -> Res
         return Err(format!("working directory does not exist: {}", cwd.display()));
     }
     use std::os::unix::process::CommandExt;
-    let mut child = Command::new(env::find_shell())
+    let child = Command::new(env::find_shell())
         .arg("-c")
         .arg(format!("exec 2>&1\n{command}"))
         .current_dir(cwd)
@@ -187,12 +187,65 @@ pub fn spawn(command: &str, cwd: &Path, task_id: &str, ctx: &ToolContext) -> Res
         .process_group(0)
         .spawn()
         .map_err(|e| e.to_string())?;
-    let stdout = child.stdout.take();
+    register(child, command, &cwd.to_string_lossy(), task_id)
+}
+
+/// Start a client (`docker exec`, `ssh`) that runs `command` elsewhere in the background
+/// for task `task_id`; returns its process id. `env` is the client's whole environment
+/// (`None`: this process's). Its stderr is merged into the output; killing it ends the wait.
+pub fn spawn_client(
+    argv: &[String],
+    client_env: Option<&[(String, String)]>,
+    command: &str,
+    cwd: &str,
+    task_id: &str,
+) -> Result<String, String> {
+    {
+        let reg = REGISTRY.lock().unwrap();
+        let running = reg.values().filter(|p| p.exit_code().is_none()).count();
+        if running >= MAX_PROCESSES {
+            return Err(format!("too many background processes ({MAX_PROCESSES}); kill one first"));
+        }
+    }
+    use std::os::unix::process::CommandExt;
+    let (program, args) = argv.split_first().ok_or("empty command")?;
+    // stdout and stderr share one pipe, as a shell's `2>&1` would.
+    let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
+    let writer2 = writer.try_clone().map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::piped()).stdout(writer).stderr(writer2).process_group(0);
+    if let Some(vars) = client_env {
+        cmd.env_clear().envs(vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
+    let child = cmd.spawn().map_err(|e| e.to_string());
+    // Close this side's copies of the write end so the reader sees the end of the stream.
+    drop(cmd);
+    let mut child = child?;
+    child.stdout = None;
+    register_with_output(child, Box::new(reader), command, cwd, task_id)
+}
+
+fn register(mut child: Child, command: &str, cwd: &str, task_id: &str) -> Result<String, String> {
+    let stdout = child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>);
+    match stdout {
+        Some(out) => register_with_output(child, out, command, cwd, task_id),
+        None => Err("no output pipe".into()),
+    }
+}
+
+fn register_with_output(
+    mut child: Child,
+    stdout: Box<dyn Read + Send>,
+    command: &str,
+    cwd: &str,
+    task_id: &str,
+) -> Result<String, String> {
+    let stdout = Some(stdout);
     let stdin = child.stdin.take();
     let managed = Arc::new(ManagedProcess {
         id: format!("proc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
         command: command.to_string(),
-        cwd: cwd.to_string_lossy().into_owned(),
+        cwd: cwd.to_string(),
         task_id: task_id.to_string(),
         pid: child.id(),
         started_at: SystemTime::now(),

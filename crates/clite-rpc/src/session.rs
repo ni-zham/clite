@@ -592,6 +592,9 @@ impl RpcSession {
             q.waiting.clear();
         }
         self.runtime.interrupt();
+        // Release the session's container or remote connections (docker rm, ssh -O exit).
+        let session_id = self.runtime.session_id();
+        std::thread::spawn(move || clite_tools::environments::cleanup_environment(&session_id));
     }
 }
 
@@ -608,6 +611,8 @@ pub fn usage_totals(usage: &clite_core::Usage) -> Value {
 }
 
 fn turn_complete(turn_id: &str, report: &TurnReport, seconds: f64) -> Value {
+    let mut usage = usage_totals(&report.usage);
+    usage["estimated_cost_usd"] = json!(report.cost_usd);
     json!({
         "turn_id": turn_id,
         "final_response": report.final_text,
@@ -617,8 +622,8 @@ fn turn_complete(turn_id: &str, report: &TurnReport, seconds: f64) -> Value {
         "exit_reason": report.exit_reason,
         "api_calls": report.api_calls,
         "duration": seconds,
-        "usage": usage_totals(&report.usage),
-        "cost_usd": Value::Null,
-        "estimated_cost_usd": Value::Null,
+        "usage": usage,
+        "cost_usd": report.cost_usd,
+        "estimated_cost_usd": report.cost_usd,
     })
 }

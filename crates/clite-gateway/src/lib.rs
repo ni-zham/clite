@@ -11,6 +11,7 @@ pub mod http;
 pub mod live;
 pub mod local;
 pub mod media;
+mod pickers;
 pub mod platform;
 pub mod runner;
 pub mod service;

@@ -1,7 +1,6 @@
 //! Provider profiles: everything about one inference provider, declared in one place.
 //!
 //! Mirrors `clite/providers/base.py`, `registry.py` and the bundled `model-providers` plugins.
-//! Bedrock and Vertex (cloud SDK auth) and OpenAI's Responses protocol are not ported.
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -9,8 +8,12 @@ use serde_json::{Map, Value, json};
 
 use clite_core::{Config, Paths};
 
+use crate::oauth::{OAuthConfig, OAuthStyle};
+use crate::pricing::ModelPricing;
+
 pub const API_MODE_CHAT_COMPLETIONS: &str = "chat_completions";
 pub const API_MODE_ANTHROPIC: &str = "anthropic_messages";
+pub const API_MODE_RESPONSES: &str = "responses";
 pub const API_MODE_MOCK: &str = "mock";
 
 /// Provider behaviour that differs from a plain OpenAI-compatible endpoint.
@@ -22,6 +25,18 @@ pub enum Quirks {
     Anthropic,
     Moonshot,
     Azure,
+}
+
+/// How a request is authenticated when it is not a plain key header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signing {
+    /// The key (or OAuth token) goes in `auth_header`.
+    None,
+    /// AWS SigV4 per request (Bedrock); the route's key is the credential JSON.
+    AwsSigV4,
+    /// A Google service account's JWT traded for an access token (Vertex); the route's key is
+    /// the service-account JSON.
+    GoogleServiceAccount,
 }
 
 #[derive(Debug, Clone)]
@@ -51,10 +66,26 @@ pub struct Profile {
     pub default_model: String,
     /// Exact id or id prefix -> tokens (longest prefix wins).
     pub context_lengths: Vec<(String, u64)>,
+    /// Exact id or id prefix -> rates (longest prefix wins).
+    pub model_pricing: Vec<(String, ModelPricing)>,
     pub default_headers: Vec<(String, String)>,
     pub default_max_tokens: Option<u64>,
     pub max_tokens_param: String,
     pub quirks: Quirks,
+    /// OAuth login (`clite-rust auth login NAME`), when the provider offers one.
+    pub oauth: Option<OAuthConfig>,
+    /// Request signing that replaces the key header (Bedrock, Vertex).
+    pub signing: Signing,
+    /// Embedding models served on the OpenAI-style `/embeddings` route (empty: none known; a
+    /// user can still name one in `embeddings.model`).
+    pub embedding_models: Vec<String>,
+    pub default_embedding_model: String,
+    /// The body field that asks for a vector size; empty when the API cannot resize.
+    pub embedding_dimensions_param: String,
+    /// Inputs per request (some APIs cap it low).
+    pub embedding_batch_size: usize,
+    /// Model id prefix -> text put before a search query (instruction-tuned embedders).
+    pub embedding_query_prefixes: Vec<(String, String)>,
     /// Defined under `providers:` in config.yaml.
     pub from_config: bool,
 }
@@ -81,10 +112,18 @@ impl Profile {
             fallback_models: Vec::new(),
             default_model: String::new(),
             context_lengths: Vec::new(),
+            model_pricing: Vec::new(),
             default_headers: Vec::new(),
             default_max_tokens: None,
             max_tokens_param: "max_tokens".to_string(),
             quirks: Quirks::Plain,
+            oauth: None,
+            signing: Signing::None,
+            embedding_models: Vec::new(),
+            default_embedding_model: String::new(),
+            embedding_dimensions_param: "dimensions".to_string(),
+            embedding_batch_size: 64,
+            embedding_query_prefixes: Vec::new(),
             from_config: false,
         }
     }
@@ -129,7 +168,7 @@ impl Profile {
     /// Auth plus provider headers for one request.
     pub fn headers(&self, api_key: &str) -> Vec<(String, String)> {
         let mut headers = self.default_headers.clone();
-        if !api_key.is_empty() && !self.auth_none {
+        if !api_key.is_empty() && !self.auth_none && self.signing == Signing::None {
             let value = format!("{} {}", self.auth_scheme, api_key).trim().to_string();
             headers.push((self.auth_header.clone(), value));
         }
@@ -154,7 +193,28 @@ impl Profile {
 
     /// True when the provider can be used without asking the user for anything.
     pub fn is_configured(&self, paths: &Paths) -> bool {
-        self.auth_none || self.find_key(paths, &self.env_vars).is_some()
+        if self.signing == Signing::AwsSigV4 {
+            return paths.secret("AWS_ACCESS_KEY_ID").is_some()
+                && paths.secret("AWS_SECRET_ACCESS_KEY").is_some();
+        }
+        self.auth_none
+            || self.find_key(paths, &self.env_vars).is_some()
+            || (self.supports_oauth() && crate::oauth::stored_token(&paths.home, &self.name).is_some())
+    }
+
+    /// The query instruction for `model` (longest matching prefix, case-insensitive).
+    pub fn embedding_query_prefix(&self, model: &str) -> &str {
+        let lowered = model.to_lowercase();
+        self.embedding_query_prefixes
+            .iter()
+            .filter(|(k, _)| lowered.starts_with(&k.to_lowercase()))
+            .max_by_key(|(k, _)| k.len())
+            .map_or("", |(_, v)| v.as_str())
+    }
+
+    /// True when this provider can authenticate with an OAuth login.
+    pub fn supports_oauth(&self) -> bool {
+        self.oauth.as_ref().is_some_and(OAuthConfig::usable)
     }
 
     /// Context window for `model` from the profile (exact id, else longest prefix).
@@ -167,6 +227,27 @@ impl Profile {
             .filter(|(k, _)| model.starts_with(k.as_str()))
             .max_by_key(|(k, _)| k.len())
             .map(|(_, v)| *v)
+    }
+
+    /// Declared rates for `model` (exact id, else longest prefix).
+    pub fn model_pricing(&self, model: &str) -> Option<ModelPricing> {
+        if let Some((_, p)) = self.model_pricing.iter().find(|(k, _)| k == model) {
+            return Some(p.clone());
+        }
+        self.model_pricing
+            .iter()
+            .filter(|(k, _)| model.starts_with(k.as_str()))
+            .max_by_key(|(k, _)| k.len())
+            .map(|(_, p)| p.clone())
+    }
+
+    /// The wire protocol for `model`, unless the route overrides it. OpenAI's Codex models
+    /// speak only the Responses API; unknown ids keep the profile's protocol.
+    pub fn resolve_api_mode(&self, model: &str) -> String {
+        if self.quirks == Quirks::OpenAI && (model == "gpt-5-codex" || model.starts_with("gpt-5-codex-")) {
+            return API_MODE_RESPONSES.to_string();
+        }
+        self.api_mode.clone()
     }
 
     /// The default output limit for `model`.
@@ -356,6 +437,7 @@ fn builtin() -> Vec<Profile> {
     anthropic.auth_scheme = String::new();
     anthropic.default_max_tokens = Some(32_000);
     anthropic.quirks = Quirks::Anthropic;
+    anthropic.model_pricing = crate::pricing::anthropic_table();
     v.push(anthropic);
 
     let mut azure =
@@ -368,6 +450,16 @@ fn builtin() -> Vec<Profile> {
     azure.supports_model_listing = false;
     azure.quirks = Quirks::Azure;
     v.push(azure);
+
+    let mut bedrock = Profile::new("bedrock", "AWS Bedrock", "AWS Bedrock Chat Completions (SigV4)").env(&[
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    ]);
+    bedrock.signing = Signing::AwsSigV4;
+    bedrock.auto_select = false;
+    bedrock.supports_model_listing = false;
+    v.push(bedrock);
 
     let mut custom = Profile::new(
         "custom",
@@ -474,6 +566,14 @@ fn builtin() -> Vec<Profile> {
     openrouter.default_headers =
         vec![("HTTP-Referer".into(), "https://github.com/".into()), ("X-Title".into(), "C-lite".into())];
     openrouter.quirks = Quirks::OpenRouter;
+    openrouter.oauth = Some(OAuthConfig {
+        flow: "pkce".into(),
+        authorize_url: "https://openrouter.ai/auth".into(),
+        token_url: "https://openrouter.ai/api/v1/auth/keys".into(),
+        redirect_path: "/callback".into(),
+        style: OAuthStyle::OpenRouter,
+        ..OAuthConfig::default()
+    });
     v.push(openrouter);
     v.push(
         Profile::new("together", "Together", "Together API")
@@ -487,6 +587,12 @@ fn builtin() -> Vec<Profile> {
             .url("http://localhost:8000/v1", "VLLM_BASE_URL")
             .local(),
     );
+    let mut vertex = Profile::new("vertex", "Google Vertex", "Google Vertex service-account JSON")
+        .env(&["GOOGLE_SERVICE_ACCOUNT_JSON"]);
+    vertex.signing = Signing::GoogleServiceAccount;
+    vertex.auto_select = false;
+    vertex.supports_model_listing = false;
+    v.push(vertex);
     v.push(
         Profile::new("xai", "xAI", "xAI API")
             .env(&["XAI_API_KEY"])
@@ -504,7 +610,38 @@ fn builtin() -> Vec<Profile> {
     v
 }
 
-static BUILTIN: Lazy<Vec<Profile>> = Lazy::new(builtin);
+const QWEN3_QUERY: &str = "Instruct: Given a user message, retrieve stored notes and past conversation passages relevant to it\nQuery:";
+
+/// What each built-in provider serves on its `/embeddings` route.
+fn with_embeddings(mut profiles: Vec<Profile>) -> Vec<Profile> {
+    let qwen3 = |keys: &[&str]| keys.iter().map(|k| (k.to_string(), QWEN3_QUERY.to_string())).collect();
+    for p in &mut profiles {
+        let (models, batch): (&[&str], usize) = match p.name.as_str() {
+            "openai" => (&["text-embedding-3-small", "text-embedding-3-large"], 64),
+            "mistral" => (&["mistral-embed", "codestral-embed"], 32),
+            "dashscope" => (&["text-embedding-v4", "text-embedding-v3"], 10),
+            "ollama" => (&["qwen3-embedding:0.6b", "nomic-embed-text"], 64),
+            _ => (&[], 64),
+        };
+        p.embedding_models = models.iter().map(|m| m.to_string()).collect();
+        p.default_embedding_model = models.first().map(|m| m.to_string()).unwrap_or_default();
+        p.embedding_batch_size = batch;
+        match p.name.as_str() {
+            "mistral" => p.embedding_dimensions_param = "output_dimension".into(),
+            "ollama" => {
+                p.embedding_dimensions_param = String::new();
+                p.embedding_query_prefixes = qwen3(&["qwen3-embedding"]);
+            }
+            "custom" | "lmstudio" | "vllm" => {
+                p.embedding_query_prefixes = qwen3(&["qwen/qwen3-embedding", "qwen3-embedding"]);
+            }
+            _ => {}
+        }
+    }
+    profiles
+}
+
+static BUILTIN: Lazy<Vec<Profile>> = Lazy::new(|| with_embeddings(builtin()));
 
 fn as_str(v: Option<&Value>) -> String {
     match v {
@@ -569,10 +706,40 @@ fn config_layer(config: &Config) -> Vec<Profile> {
             spec.get("supports_model_listing").and_then(Value::as_bool).unwrap_or(true);
         p.auto_select = false;
         p.grouped_models = spec.get("grouped_models").and_then(Value::as_bool).unwrap_or(false);
+        if let Some(Value::Object(o)) = spec.get("oauth") {
+            p.oauth = Some(oauth_from_config(o));
+            p.auth_none = false; // the OAuth login is the credential
+        }
         p.from_config = true;
         out.push(p);
     }
     out
+}
+
+/// An `oauth:` block of a config provider (clite-rust has no provider plugins, so this is
+/// where a provider with its own OAuth app is declared). Secrets stay out of config.yaml: a
+/// confidential client names the variable that holds its secret (`client_secret_env`).
+fn oauth_from_config(o: &Map<String, Value>) -> OAuthConfig {
+    let s = |k: &str| as_str(o.get(k));
+    let scopes = match o.get("scopes") {
+        Some(Value::Array(list)) => list.iter().map(|v| as_str(Some(v))).filter(|v| !v.is_empty()).collect(),
+        Some(Value::String(text)) => text.split_whitespace().map(str::to_string).collect(),
+        _ => Vec::new(),
+    };
+    OAuthConfig {
+        flow: s("flow"),
+        client_id: s("client_id"),
+        client_secret: String::new(),
+        client_secret_env: s("client_secret_env"),
+        authorize_url: s("authorize_url"),
+        token_url: s("token_url"),
+        device_code_url: s("device_code_url"),
+        scopes,
+        redirect_path: s("redirect_path"),
+        callback_port: o.get("callback_port").and_then(Value::as_u64).unwrap_or(0).min(65535) as u16,
+        audience: s("audience"),
+        style: OAuthStyle::Standard,
+    }
 }
 
 /// Every known provider: bundled first, then config providers (a config name replaces a

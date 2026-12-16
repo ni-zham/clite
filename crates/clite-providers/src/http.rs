@@ -34,6 +34,12 @@ impl HttpRequest {
     }
 }
 
+/// Replace (or add) one header.
+pub fn set_header(request: &mut HttpRequest, name: &str, value: &str) {
+    request.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+    request.headers.push((name.to_string(), value.to_string()));
+}
+
 /// Turns one wire protocol's events into a normalised response.
 pub trait Accumulator: Send {
     /// Consume one SSE event. `Ok(false)` when the stream is finished.
@@ -227,6 +233,20 @@ pub async fn get_json(
 ) -> Result<Value, ProviderError> {
     let limit = timeout_of(timeout_secs);
     let response = send(client, reqwest::Method::GET, request, limit, cancel).await?;
+    let text = guarded(response.text(), limit, cancel).await?.map_err(|e| connection_error(&e))?;
+    parse_json(&text)
+        .ok_or_else(|| ProviderError::BadResponse(format!("response is not JSON: {}", truncate(&text, 200))))
+}
+
+/// POST a JSON body and read one JSON document back (embeddings).
+pub async fn post_json(
+    client: &reqwest::Client,
+    request: &HttpRequest,
+    timeout_secs: f64,
+    cancel: &CancellationToken,
+) -> Result<Value, ProviderError> {
+    let limit = timeout_of(timeout_secs);
+    let response = send(client, reqwest::Method::POST, request, limit, cancel).await?;
     let text = guarded(response.text(), limit, cancel).await?.map_err(|e| connection_error(&e))?;
     parse_json(&text)
         .ok_or_else(|| ProviderError::BadResponse(format!("response is not JSON: {}", truncate(&text, 200))))

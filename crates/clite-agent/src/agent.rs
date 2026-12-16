@@ -93,6 +93,8 @@ pub struct TurnReport {
     pub usage: Usage,
     pub iterations: u32,
     pub api_calls: u32,
+    /// Estimated cost of the turn's priced model calls; None when none was priced.
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Default)]
@@ -106,6 +108,10 @@ struct AgentState {
     title_requested: bool,
     session_ready: bool,
     usage: Usage,
+    /// Estimated cost over the life of the session; None while nothing was priced.
+    cost_usd: Option<f64>,
+    /// Model calls over the life of the session.
+    api_calls: u64,
     last_prompt_tokens: u64,
     anchor_count: usize,
     compression_count: u32,
@@ -146,6 +152,7 @@ struct TurnState {
     iteration: u32,
     api_calls: u32,
     usage: Usage,
+    cost_usd: Option<f64>,
     response: Option<NormalizedResponse>,
     final_response: Option<String>,
     partial_text: String,
@@ -304,6 +311,10 @@ impl Agent {
         s.title_requested = !info.title.is_empty();
         s.session_ready = true;
         s.usage = info.usage;
+        if let Ok((calls, cost)) = store.session_cost(&self.session_id) {
+            s.api_calls = calls;
+            s.cost_usd = cost;
+        }
         drop(s);
         self.memory.initialize(&self.session_id);
     }
@@ -337,7 +348,7 @@ impl Agent {
             .map(|t| ToolSchema {
                 name: t.name().into(),
                 description: t.description().into(),
-                parameters: t.parameters(),
+                parameters: t.parameters_for(&self.setup.config),
             })
             .collect()
     }
@@ -352,6 +363,14 @@ impl Agent {
     }
     pub fn usage(&self) -> Usage {
         self.state.lock().unwrap().usage
+    }
+    /// Estimated cost of the session so far (None: nothing could be priced).
+    pub fn cost_usd(&self) -> Option<f64> {
+        self.state.lock().unwrap().cost_usd
+    }
+    /// Model calls over the life of the session.
+    pub fn api_call_total(&self) -> u64 {
+        self.state.lock().unwrap().api_calls
     }
     pub fn compression_count(&self) -> u32 {
         self.state.lock().unwrap().compression_count
@@ -463,6 +482,15 @@ impl Agent {
                 }
             }
             self.memory.initialize(&self.session_id);
+            crate::ext::fire_detached(
+                &self.setup.paths.home,
+                "on_session_start",
+                vec![
+                    ("session_id", json!(self.session_id)),
+                    ("platform", json!(self.setup.platform)),
+                    ("model", json!(self.route().model)),
+                ],
+            );
         }
     }
 
@@ -633,6 +661,18 @@ impl Agent {
         if self.depth == 0 && self.mode() == PermissionMode::Plan {
             extra.push(crate::memory::wrap_mode_context(PLAN_MODE_NOTE));
         }
+        let first_turn = !self.state.lock().unwrap().messages.iter().any(|m| m.role == Role::User);
+        extra.extend(
+            crate::ext::pre_llm_call(
+                &self.setup.paths.home,
+                &self.session_id,
+                &user_text,
+                &self.setup.platform,
+                &self.route().model,
+                first_turn,
+            )
+            .await,
+        );
         if !extra.is_empty() {
             let addition = extra.join("\n\n");
             user.content = Some(messages::append_text(user.text(), &addition));
@@ -654,6 +694,7 @@ impl Agent {
             iteration: 0,
             api_calls: 0,
             usage: Usage::default(),
+            cost_usd: None,
             response: None,
             final_response: None,
             partial_text: String::new(),
@@ -817,16 +858,31 @@ impl Agent {
     fn record_usage(&self, st: &mut TurnState, usage: Option<&Usage>, model: &str) {
         let Some(usage) = usage else { return };
         st.usage.add(usage);
+        // Priced at the route's model: a response may name a dated variant of it.
+        let cost = clite_providers::estimate_cost(
+            &self.setup.paths,
+            &self.setup.config,
+            &st.route.provider,
+            &st.route.model,
+            usage,
+        );
+        if let Some(c) = cost {
+            st.cost_usd = Some(st.cost_usd.unwrap_or(0.0) + c);
+        }
         {
             let mut s = self.state.lock().unwrap();
             s.usage.add(usage);
+            s.api_calls += 1;
+            if let Some(c) = cost {
+                s.cost_usd = Some(s.cost_usd.unwrap_or(0.0) + c);
+            }
             if usage.prompt_tokens() > 0 {
                 s.last_prompt_tokens = usage.prompt_tokens();
                 s.anchor_count = s.messages.len();
             }
         }
         if let Some(store) = &self.setup.store
-            && let Err(e) = store.add_usage(&self.session_id, usage)
+            && let Err(e) = store.add_usage_cost(&self.session_id, usage, cost)
         {
             tracing::warn!("could not store usage: {e}");
         }
@@ -1120,13 +1176,30 @@ impl Agent {
             }
             Some(tool) => {
                 let ctx = self.tool_context(&call.id, cancel);
-                tokio::select! {
-                    r = tool.call(args.clone(), &ctx) => r,
-                    _ = cancel.cancelled() => tool_error(TOOL_INTERRUPTED),
+                let hook = crate::ext::ToolHookCall {
+                    home: &self.setup.paths.home,
+                    tool_name: &call.name,
+                    session_id: &self.session_id,
+                    platform: &self.setup.platform,
+                    tool_call_id: &call.id,
+                    cwd: &self.setup.cwd,
+                };
+                match hook.before(args.clone()).await {
+                    Err(blocked) => blocked,
+                    Ok(hook_args) => {
+                        let started = Instant::now();
+                        let result = tokio::select! {
+                            r = tool.call(hook_args.clone(), &ctx) => r,
+                            _ = cancel.cancelled() => tool_error(TOOL_INTERRUPTED),
+                        };
+                        let result = hook.transform(&hook_args, result).await;
+                        let result = crate::deps::truncate_output(&result, &self.setup.config);
+                        hook.after(&hook_args, &result, started.elapsed().as_secs_f64()).await;
+                        result
+                    }
                 }
             }
         };
-        let result = crate::deps::truncate_output(&result, &self.setup.config);
         events.emit(AgentEvent::ToolComplete {
             call_id: call.id.clone(),
             name: call.name.clone(),
@@ -1206,6 +1279,21 @@ impl Agent {
             }
             None => st.partial_text.clone(),
         };
+        crate::ext::fire(
+            &self.setup.paths.home,
+            "post_llm_call",
+            vec![
+                ("session_id", json!(self.session_id)),
+                ("user_message", json!(user_text)),
+                ("assistant_response", json!(final_text)),
+                ("platform", json!(self.setup.platform)),
+                ("model", json!(st.route.model)),
+                ("completed", json!(st.completed)),
+                ("interrupted", json!(st.interrupted)),
+                ("api_calls", json!(st.api_calls)),
+            ],
+        )
+        .await;
         if st.completed {
             self.maybe_generate_title(user_text).await;
         }
@@ -1222,6 +1310,7 @@ impl Agent {
             usage: st.usage,
             iterations: st.iteration,
             api_calls: st.api_calls,
+            cost_usd: st.cost_usd,
         }
     }
 

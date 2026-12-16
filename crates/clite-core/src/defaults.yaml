@@ -19,10 +19,35 @@ agent:
   run_budget_seconds: null
   max_tool_workers: 8
 terminal:
-  backend: local       # clite-rust supports local only
+  backend: local       # local | docker | ssh (see the docker:/ssh: blocks below)
   cwd: ""
   timeout: 180
   env_passthrough: []
+  # Used when backend is docker: one container per task, removed when the session closes.
+  # The working directory is bind-mounted at the same path. No host credential reaches the
+  # container: env_passthrough does not apply, only mounts spelled here carry anything in.
+  docker:
+    image: ""          # required; e.g. "python:3.12-slim"
+    mounts: []         # extra "-v host:container[:mode]" entries beyond the workspace
+    network: none      # Docker network; "none" means the container has no network
+    user: ""           # user inside the container; empty = the image's own
+    memory: ""         # e.g. "2g"; empty = no limit
+    keep_container: false
+    strict: false      # the locked sandbox: refused mounts, dropped capabilities, confined files
+    binary: ""         # the docker client; empty = `docker` on PATH (clite-rust only)
+  # Used when backend is ssh: one connection per task over the system ssh (ControlMaster);
+  # no credential from .env is forwarded.
+  ssh:
+    host: ""           # user@host, or a Host alias from ~/.ssh/config; required
+    port: ""           # empty = 22 or the alias's own port
+    key: ""            # private key path; empty = your ssh agent and ~/.ssh/config
+    known_hosts: ""    # empty = the user's default known_hosts
+    cwd: ""            # remote working directory; empty = the login directory
+    binary: ""         # the ssh client; empty = `ssh` on PATH (clite-rust only)
+# Machines the terminal tool may reach by name over SSH, e.g.
+# {vm-db: {address: vm-db, user: deploy, role: "...", notes: "...", key: ~/.ssh/id_ed25519,
+# port: 22, cwd: /srv}}. Keys stay files on this machine.
+hosts: {}
 tool_output:
   max_chars: 50000
   max_lines: 2000

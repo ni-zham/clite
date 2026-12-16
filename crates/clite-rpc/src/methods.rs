@@ -1,7 +1,7 @@
 //! The method handlers (port of `rpc/methods/*.py`). Each takes the raw params, checks them
 //! against the method's contract and returns the result object.
 //!
-//! Hooks, MCP servers, plugins and cron jobs arrive in later phases of the port: their
+//! Hooks, MCP servers and plugins arrive in later phases of the port: their
 //! listing methods answer with empty lists, and the ones that would change something say that
 //! the feature is not in this build yet.
 
@@ -25,7 +25,7 @@ use crate::session::{BusyMode, RpcSession, Submitted};
 
 type Outcome = Result<Value, RpcError>;
 
-fn parse<T: DeserializeOwned>(method: &str, params: Value) -> Result<T, RpcError> {
+pub(crate) fn parse<T: DeserializeOwned>(method: &str, params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|e| invalid_params(method, &e))
 }
 
@@ -185,9 +185,11 @@ pub async fn dispatch(server: &Arc<RpcServer>, method: &str, params: Value) -> O
         })),
         "mcp.status" => Ok(json!({"servers": [], "configured": 0})),
         "attachment.save" => attachment_save(server, params),
-        "cron.list" => Ok(json!({"jobs": []})),
-        "cron.history" => Ok(json!({"runs": []})),
-        "cron.create" | "cron.action" | "cron.output" => Err(later("scheduled jobs")),
+        "cron.list" => crate::cron::list(server),
+        "cron.history" => crate::cron::history(server, params),
+        "cron.create" => crate::cron::create(server, params),
+        "cron.action" => crate::cron::action(server, params),
+        "cron.output" => crate::cron::output(server, params),
         "logs.tail" => logs_tail(server, params),
         other => Err(RpcError::new(crate::protocol::METHOD_NOT_FOUND, format!("unknown method: {other}"))),
     }
@@ -548,10 +550,13 @@ fn session_usage(server: &RpcServer, params: Value) -> Outcome {
     let session = session(server, "session.usage", params)?;
     let usage = session.runtime.usage();
     let info = session.info();
+    let cost = session.runtime.cost_usd();
+    let mut usage = crate::session::usage_totals(&usage);
+    usage["estimated_cost_usd"] = json!(cost);
     Ok(json!({
-        "usage": crate::session::usage_totals(&usage),
+        "usage": usage,
         "context": info["context"],
-        "estimated_cost_usd": Value::Null,
+        "estimated_cost_usd": cost,
     }))
 }
 
