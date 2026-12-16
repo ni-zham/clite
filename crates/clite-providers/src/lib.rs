@@ -23,13 +23,15 @@ pub mod errors;
 pub mod http;
 pub mod mock;
 pub mod registry;
+pub mod responses;
 pub mod sse;
 pub mod wire;
 
 pub use endpoint::Endpoint;
 pub use mock::MockProvider;
 pub use registry::{
-    API_MODE_ANTHROPIC, API_MODE_CHAT_COMPLETIONS, API_MODE_MOCK, Profile, get_profile, list_profiles,
+    API_MODE_ANTHROPIC, API_MODE_CHAT_COMPLETIONS, API_MODE_MOCK, API_MODE_RESPONSES, Profile, get_profile,
+    list_profiles,
 };
 
 /// Used when nothing knows the window. Conservative: too large makes compression fire late.
@@ -42,7 +44,7 @@ pub struct Route {
     pub provider: String,
     pub model: String,
     pub base_url: String,
-    /// "chat_completions" | "anthropic_messages" | "mock"
+    /// "chat_completions" | "anthropic_messages" | "responses" | "mock"
     pub api_mode: String,
 }
 
@@ -216,7 +218,7 @@ fn resolve_full(
         api_mode = API_MODE_ANTHROPIC.to_string(); // the convention for Anthropic-compatible proxies
     }
     if api_mode.is_empty() {
-        api_mode = profile.api_mode.clone();
+        api_mode = profile.resolve_api_mode(&model);
     }
     Ok(Resolved { route: Route { provider: profile.name.clone(), model, base_url, api_mode } })
 }
@@ -266,9 +268,11 @@ pub struct HttpProvider {
 
 impl HttpProvider {
     pub fn new(endpoint: Endpoint) -> Result<Self, ProviderError> {
-        if endpoint.api_mode != API_MODE_CHAT_COMPLETIONS && endpoint.api_mode != API_MODE_ANTHROPIC {
+        if ![API_MODE_CHAT_COMPLETIONS, API_MODE_ANTHROPIC, API_MODE_RESPONSES]
+            .contains(&endpoint.api_mode.as_str())
+        {
             return Err(ProviderError::Config(format!(
-                "api_mode '{}' is not supported by clite-rust (use chat_completions or anthropic_messages)",
+                "api_mode '{}' is not supported by clite-rust (use chat_completions, anthropic_messages or responses)",
                 endpoint.api_mode
             )));
         }
@@ -286,10 +290,10 @@ impl HttpProvider {
         request: &ChatRequest,
         stream: bool,
     ) -> Result<http::HttpRequest, ProviderError> {
-        if self.endpoint.api_mode == API_MODE_ANTHROPIC {
-            anthropic::build_request(&self.endpoint, request, stream)
-        } else {
-            chat_completions::build_request(&self.endpoint, request, stream)
+        match self.endpoint.api_mode.as_str() {
+            API_MODE_ANTHROPIC => anthropic::build_request(&self.endpoint, request, stream),
+            API_MODE_RESPONSES => responses::build_request(&self.endpoint, request, stream),
+            _ => chat_completions::build_request(&self.endpoint, request, stream),
         }
     }
 }
@@ -317,10 +321,10 @@ impl Provider for HttpProvider {
         };
         let mut taken: HashSet<String> = wire::history_ids(&request.messages);
         let http_request = self.build_request(request, true)?;
-        let mut acc: Box<dyn http::Accumulator> = if self.endpoint.api_mode == API_MODE_ANTHROPIC {
-            Box::new(anthropic::AnthropicAccumulator::new(&request.model))
-        } else {
-            Box::new(chat_completions::ChatAccumulator::new(&request.model, taken.clone()))
+        let mut acc: Box<dyn http::Accumulator> = match self.endpoint.api_mode.as_str() {
+            API_MODE_ANTHROPIC => Box::new(anthropic::AnthropicAccumulator::new(&request.model)),
+            API_MODE_RESPONSES => Box::new(responses::ResponsesAccumulator::new(&request.model)),
+            _ => Box::new(chat_completions::ChatAccumulator::new(&request.model, taken.clone())),
         };
         let mut response = http::stream(
             &self.client,

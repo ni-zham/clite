@@ -1,7 +1,6 @@
 //! Provider profiles: everything about one inference provider, declared in one place.
 //!
 //! Mirrors `clite/providers/base.py`, `registry.py` and the bundled `model-providers` plugins.
-//! Bedrock and Vertex (cloud SDK auth) and OpenAI's Responses protocol are not ported.
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -11,6 +10,7 @@ use clite_core::{Config, Paths};
 
 pub const API_MODE_CHAT_COMPLETIONS: &str = "chat_completions";
 pub const API_MODE_ANTHROPIC: &str = "anthropic_messages";
+pub const API_MODE_RESPONSES: &str = "responses";
 pub const API_MODE_MOCK: &str = "mock";
 
 /// Provider behaviour that differs from a plain OpenAI-compatible endpoint.
@@ -167,6 +167,15 @@ impl Profile {
             .filter(|(k, _)| model.starts_with(k.as_str()))
             .max_by_key(|(k, _)| k.len())
             .map(|(_, v)| *v)
+    }
+
+    /// The wire protocol for `model`, unless the route overrides it. OpenAI's Codex models
+    /// speak only the Responses API; unknown ids keep the profile's protocol.
+    pub fn resolve_api_mode(&self, model: &str) -> String {
+        if self.quirks == Quirks::OpenAI && (model == "gpt-5-codex" || model.starts_with("gpt-5-codex-")) {
+            return API_MODE_RESPONSES.to_string();
+        }
+        self.api_mode.clone()
     }
 
     /// The default output limit for `model`.

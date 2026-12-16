@@ -613,7 +613,7 @@ async fn a_missing_key_fails_at_build_time() {
     let err = build_provider(&paths, &config, &route).err().unwrap().to_string();
     assert!(err.contains("NOT_SET_ANYWHERE_KEY"), "{err}");
     let mut bad = route.clone();
-    bad.api_mode = "responses".into();
+    bad.api_mode = "bedrock_converse".into();
     let (_d, paths, config) = home("", "providers:\n  local:\n    base_url: http://127.0.0.1:9/v1\n");
     assert!(build_provider(&paths, &config, &bad).is_err());
 }
@@ -627,4 +627,83 @@ async fn live_openrouter_catalog() {
     let models = refresh_models(&paths, &config, "openrouter").await.unwrap();
     assert!(models.len() > 10);
     assert_eq!(list_models(&paths, &config, "openrouter"), models);
+}
+
+// ── Responses API ───────────────────────────────────────────────────────────────────────
+
+#[test]
+fn codex_models_speak_the_responses_api() {
+    let (_d, paths, config) = home("OPENAI_API_KEY=fake-test-key-not-real\n", "");
+    let route = resolve_route(&paths, &config, Some("openai"), Some("gpt-5-codex")).unwrap();
+    assert_eq!(route.api_mode, API_MODE_RESPONSES);
+    let route = resolve_route(&paths, &config, Some("openai"), Some("gpt-5-codex-mini")).unwrap();
+    assert_eq!(route.api_mode, API_MODE_RESPONSES);
+    let route = resolve_route(&paths, &config, Some("openai"), Some("gpt-5.5")).unwrap();
+    assert_eq!(route.api_mode, API_MODE_CHAT_COMPLETIONS);
+    // config can choose the protocol for any model
+    let (_d, paths, config) = home(
+        "OPENAI_API_KEY=fake-test-key-not-real\n",
+        "model:\n  provider: openai\n  default: gpt-5.5\n  api_mode: responses\n",
+    );
+    assert_eq!(resolve_route(&paths, &config, None, None).unwrap().api_mode, API_MODE_RESPONSES);
+}
+
+#[tokio::test]
+async fn responses_streams_end_to_end_and_replays_its_output() {
+    let events = vec![
+        json!({"type": "response.created", "response": {"id": "resp_1", "model": "m-1-2026", "status": "in_progress"}}),
+        json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "summary": []}}),
+        json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "think"}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1",
+               "summary": [{"type": "summary_text", "text": "think"}], "encrypted_content": "sealed"}}),
+        json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "id": "fc_1",
+               "call_id": "call_r1", "name": "terminal", "arguments": ""}}),
+        json!({"type": "response.function_call_arguments.delta", "output_index": 1, "delta": "{\"command\": \"ls\"}"}),
+        json!({"type": "response.function_call_arguments.done", "output_index": 1, "arguments": "{\"command\": \"ls\"}"}),
+        json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed",
+               "usage": {"input_tokens": 40, "output_tokens": 9}}}),
+    ];
+    let (base, seen) = serve(sse_script(&events, false)).await;
+    let (_d, provider, route) = local_provider(&base, "responses", true);
+    assert_eq!(route.api_mode, "responses");
+    let (r, chunks) = complete(provider.as_ref(), &chat_request(history())).await;
+    let r = r.unwrap();
+    assert_eq!(r.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(r.tool_calls[0].id, "call_r1");
+    assert_eq!(r.reasoning.as_deref(), Some("think"));
+    assert_eq!(r.model, "m-1-2026");
+    assert!(chunks.contains(&StreamChunk::Reasoning("think".into())));
+    let captured = seen.lock().unwrap()[0].clone();
+    assert_eq!(captured.path(), "/v1/responses");
+    assert_eq!(captured.header("authorization").as_deref(), Some("Bearer sk-local"));
+    assert_eq!(captured.body["store"], false);
+    let input = captured.body["input"].as_array().unwrap();
+    assert_eq!(
+        input[2],
+        json!({"type": "function_call", "call_id": "call_0", "name": "terminal", "arguments": "{}"})
+    );
+    assert_eq!(input[3], json!({"type": "function_call_output", "call_id": "call_0", "output": "a.txt"}));
+
+    // The next request replays the output items exactly, before the tool result.
+    let mut messages = history();
+    messages.push(r.to_assistant_message());
+    messages.push(Message::tool_result("call_r1", "terminal", "b.txt"));
+    let (base2, seen2) = serve(sse_script(
+        &[json!({"type": "response.completed", "response": {"status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "Two files."}]}]}})],
+        false,
+    ))
+    .await;
+    let (_d2, provider2, _route) = local_provider(&base2, "responses", true);
+    let (r2, _) = complete(provider2.as_ref(), &chat_request(messages)).await;
+    assert_eq!(r2.unwrap().content.as_deref(), Some("Two files."));
+    let body = seen2.lock().unwrap()[0].body.clone();
+    let input = body["input"].as_array().unwrap();
+    let n = input.len();
+    assert_eq!(input[n - 3]["encrypted_content"], "sealed");
+    assert_eq!(input[n - 2]["call_id"], "call_r1");
+    assert_eq!(
+        input[n - 1],
+        json!({"type": "function_call_output", "call_id": "call_r1", "output": "b.txt"})
+    );
 }

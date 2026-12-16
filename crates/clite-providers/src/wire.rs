@@ -260,7 +260,7 @@ pub fn history_ids(messages: &[Message]) -> HashSet<String> {
 
 /// Give every call an id that is unique in this response and in the whole conversation.
 /// Providers that omit ids, or number them per response (`call_0`, `0`), would otherwise make
-/// a later turn's results answer an earlier turn's calls. Ids in Anthropic replay blocks are
+/// a later turn's results answer an earlier turn's calls. Ids in Anthropic and Responses replays are
 /// renamed with them so the replayed `tool_use` still matches its result.
 pub fn ensure_unique_ids(response: &mut NormalizedResponse, taken: &mut HashSet<String>) {
     let mut renames: Vec<(String, String)> = Vec::new();
@@ -276,6 +276,17 @@ pub fn ensure_unique_ids(response: &mut NormalizedResponse, taken: &mut HashSet<
     }
     if renames.is_empty() {
         return;
+    }
+    if let Some(Value::Array(items)) =
+        response.provider_data.as_mut().and_then(|d| d.get_mut(crate::responses::REPLAY_KEY))
+    {
+        for (old, new) in &renames {
+            if let Some(item) =
+                items.iter_mut().find(|i| i["type"] == "function_call" && i["call_id"] == old.as_str())
+            {
+                item["call_id"] = json!(new);
+            }
+        }
     }
     if let Some(Value::Array(blocks)) =
         response.provider_data.as_mut().and_then(|d| d.get_mut(crate::anthropic::REPLAY_KEY))
