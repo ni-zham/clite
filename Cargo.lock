@@ -492,7 +492,21 @@ dependencies = [
 name = "clite-mcp-server"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "axum",
+ "clite-agent",
  "clite-core",
+ "clite-ext",
+ "clite-tools",
+ "regex",
+ "reqwest",
+ "serde_json",
+ "serde_yaml",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

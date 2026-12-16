@@ -7,3 +7,19 @@ license.workspace = true
 
 [dependencies]
 clite-core.workspace = true
+clite-tools.workspace = true
+clite-agent.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+axum.workspace = true
+subtle.workspace = true
+uuid.workspace = true
+regex.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+clite-ext.workspace = true
+tempfile.workspace = true
+reqwest.workspace = true
