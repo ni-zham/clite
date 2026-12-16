@@ -67,7 +67,15 @@ fn setup() -> (tempfile::TempDir, JobStore) {
 
 fn job(store: &JobStore, prompt: &str, schedule: &str, deliver: &str) -> Job {
     store
-        .create(NewJob { prompt: prompt.into(), schedule: schedule.into(), deliver: deliver.into(), ..NewJob::default() }, NOW)
+        .create(
+            NewJob {
+                prompt: prompt.into(),
+                schedule: schedule.into(),
+                deliver: deliver.into(),
+                ..NewJob::default()
+            },
+            NOW,
+        )
         .unwrap()
 }
 
@@ -89,7 +97,10 @@ async fn a_due_job_runs_once_records_and_delivers() {
     let o = &outcomes[0];
     assert_eq!((o["status"].as_str(), o["delivered"].as_bool()), (Some("ok"), Some(true)));
     assert_eq!(o["session_id"], format!("session-{}", j.id));
-    assert_eq!(*fake.sent.lock().unwrap(), vec![("telegram:42".to_string(), "All disks are fine.".to_string())]);
+    assert_eq!(
+        *fake.sent.lock().unwrap(),
+        vec![("telegram:42".to_string(), "All disks are fine.".to_string())]
+    );
     let stored = store.get(&j.id).unwrap().unwrap();
     assert_eq!((stored.run_count, stored.next_run_at), (1, Some(due + 3600.0)));
     assert_eq!(stored.last_status.as_deref(), Some("ok"));
@@ -234,7 +245,15 @@ async fn skills_and_script_output_lead_the_prompt() {
     assert_eq!(prompt, "[skill disks loaded]\n\nData collected before this run:\ndisk-usage-42\n\nsummarise");
     // A missing script is recorded, and the run still happens.
     let other = store
-        .create(NewJob { prompt: "p".into(), schedule: "30m".into(), script: Some("nope.sh".into()), ..NewJob::default() }, NOW)
+        .create(
+            NewJob {
+                prompt: "p".into(),
+                schedule: "30m".into(),
+                script: Some("nope.sh".into()),
+                ..NewJob::default()
+            },
+            NOW,
+        )
         .unwrap();
     tick(&store, &runner, None, &options(), NOW + 1800.0).await;
     let entry = CronHistory::new(&store.directory).list(Some(&other.id)).pop().unwrap();
@@ -246,7 +265,8 @@ async fn due_goals_are_reviewed_when_autonomy_is_on() {
     let (_d, store) = setup();
     let guard = Guard::new(store.directory.join("autonomy"), Limits::default());
     let goals = GoalStore::new(guard.clone());
-    let goal = goals.add("Keep backups fresh", "every host has a backup from today", 6.0, "cli", NOW).unwrap();
+    let goal =
+        goals.add("Keep backups fresh", "every host has a backup from today", 6.0, "cli", NOW).unwrap();
     let runner = FakeRunner::answering("Looked at all hosts.\nPROGRESS: 2 of 3 hosts backed up today");
     let fake = Arc::new(FakeDeliverer::default());
     let deliver: Arc<dyn Deliverer> = fake.clone();
@@ -254,7 +274,10 @@ async fn due_goals_are_reviewed_when_autonomy_is_on() {
     let on = TickOptions { goals: true, escalate_to: "telegram:9".into(), ..options() };
     let outcomes = tick(&store, &runner, Some(&deliver), &on, NOW).await;
     assert_eq!(outcomes.len(), 1);
-    assert_eq!((outcomes[0]["goal_id"].as_str(), outcomes[0]["status"].as_str()), (Some(goal.id.as_str()), Some("ok")));
+    assert_eq!(
+        (outcomes[0]["goal_id"].as_str(), outcomes[0]["status"].as_str()),
+        (Some(goal.id.as_str()), Some("ok"))
+    );
     assert!(runner.prompts()[0].starts_with(&format!("Review the long-term goal {}", goal.id)));
     let after = goals.get(&goal.id).unwrap();
     assert_eq!(after.latest_progress(), "2 of 3 hosts backed up today");
@@ -273,7 +296,12 @@ async fn the_scheduler_loop_ticks_and_stops() {
     let paths = Paths::at(dir.path());
     let store = JobStore::for_home(&paths, &Config::default());
     let past = crate::now() - 10.0;
-    store.create(NewJob { prompt: "loop".into(), schedule: "every 1h".into(), ..NewJob::default() }, past - 3600.0).unwrap();
+    store
+        .create(
+            NewJob { prompt: "loop".into(), schedule: "every 1h".into(), ..NewJob::default() },
+            past - 3600.0,
+        )
+        .unwrap();
     let runner = Arc::new(FakeRunner::answering("ran"));
     let mut scheduler = Scheduler::new(paths, runner.clone(), None);
     scheduler.interval = Duration::from_millis(20);

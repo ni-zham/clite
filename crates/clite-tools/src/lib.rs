@@ -45,6 +45,8 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(skills::SkillViewTool),
         Arc::new(messaging::SendMessageTool),
         Arc::new(messaging::SendFileTool),
+        Arc::new(clite_cron::tool::CronjobTool),
+        Arc::new(clite_cron::tool::AgentTaskTool),
     ]
 }
 

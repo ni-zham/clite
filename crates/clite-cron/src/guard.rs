@@ -234,16 +234,24 @@ impl Guard {
     }
 
     /// Account one finished run; returns the tripwire it set off, if any.
-    pub fn record_run(&self, task_id: &str, status: &str, tokens: u64, cost_usd: f64, now: f64) -> Option<String> {
-        let failed = !matches!(status, "done" | "ok" | "escalated" | "stale" | "planned" | "stopped" | "climbing");
+    pub fn record_run(
+        &self,
+        task_id: &str,
+        status: &str,
+        tokens: u64,
+        cost_usd: f64,
+        now: f64,
+    ) -> Option<String> {
+        let failed =
+            !matches!(status, "done" | "ok" | "escalated" | "stale" | "planned" | "stopped" | "climbing");
         let (recent, spent) = {
             let Ok(_lock) = self.lock() else { return None };
             let mut data = self.ledger();
             let key = day(now);
             let days = data["days"].as_object_mut().unwrap();
-            let entry = days
-                .entry(key)
-                .or_insert_with(|| json!({"tokens": 0, "cost_usd": 0.0, "runs": 0, "failures": 0, "denied": 0}));
+            let entry = days.entry(key).or_insert_with(
+                || json!({"tokens": 0, "cost_usd": 0.0, "runs": 0, "failures": 0, "denied": 0}),
+            );
             let add = |e: &mut Value, k: &str, n: u64| e[k] = json!(e[k].as_u64().unwrap_or(0) + n);
             add(entry, "tokens", tokens);
             add(entry, "runs", 1);
@@ -268,7 +276,8 @@ impl Guard {
             now,
             json!({"task": task_id, "status": status, "tokens": tokens, "cost_usd": cost_usd, "denied": 0}),
         );
-        let streak = recent.iter().rev().take_while(|r| r["failed"].as_bool().unwrap_or(false)).count() as u64;
+        let streak =
+            recent.iter().rev().take_while(|r| r["failed"].as_bool().unwrap_or(false)).count() as u64;
         let reason = if streak >= self.limits.tripwire_failures {
             Some(format!("{streak} task runs failed in a row"))
         } else if self.limits.max_cost_per_day > 0.0 && spent >= self.limits.max_cost_per_day {
@@ -339,7 +348,10 @@ impl Guard {
                 return (
                     false,
                     count,
-                    format!("line {number} does not follow line {} (a line was removed or reordered)", number - 1),
+                    format!(
+                        "line {number} does not follow line {} (a line was removed or reordered)",
+                        number - 1
+                    ),
                 );
             }
             let expected = digest(&previous, &Value::Object(line));

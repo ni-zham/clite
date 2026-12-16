@@ -159,8 +159,11 @@ mod tests {
     fn records_are_bounded_and_filtered() {
         let dir = tempfile::tempdir().unwrap();
         let history = CronHistory::new(dir.path());
-        for n in 0..(MAX_RUNS + 5) {
-            history.record(json!({"job_id": if n % 2 == 0 { "aaaa1111" } else { "bbbb2222" }, "n": n}));
+        let id = |n: usize| if n.is_multiple_of(2) { "aaaa1111" } else { "bbbb2222" };
+        let runs: Vec<Value> = (0..MAX_RUNS).map(|n| json!({"job_id": id(n), "n": n})).collect();
+        write_json(&history.path, &json!({"runs": runs, "deliveries": []})).unwrap();
+        for n in MAX_RUNS..(MAX_RUNS + 5) {
+            history.record(json!({"job_id": id(n), "n": n}));
         }
         let all = history.list(None);
         assert_eq!(all.len(), MAX_RUNS);
@@ -190,7 +193,10 @@ mod tests {
         assert_eq!(sent, 1);
         let left = history.pending_deliveries();
         assert_eq!(left.len(), 1);
-        assert_eq!((left[0]["attempts"].as_u64(), left[0]["last_error"].as_str()), (Some(2), Some("still down")));
+        assert_eq!(
+            (left[0]["attempts"].as_u64(), left[0]["last_error"].as_str()),
+            (Some(2), Some("still down"))
+        );
         history.retry_deliveries(|_, _| async { Err("no".to_string()) }, 3).await;
         assert!(history.pending_deliveries().is_empty(), "dropped at the third attempt");
     }

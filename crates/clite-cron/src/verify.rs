@@ -74,7 +74,13 @@ fn add(v: &mut Verdict, code: &str, message: String, severity: &'static str) {
 fn as_list(value: Option<&Value>) -> Vec<String> {
     match value {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::String(s)) => if s.is_empty() { Vec::new() } else { vec![s.clone()] },
+        Some(Value::String(s)) => {
+            if s.is_empty() {
+                Vec::new()
+            } else {
+                vec![s.clone()]
+            }
+        }
         Some(Value::Array(items)) => items
             .iter()
             .map(|i| i.as_str().map(str::to_string).unwrap_or_else(|| i.to_string()))
@@ -91,16 +97,31 @@ pub fn verify_output(text: &str, spec: &Value, allow_silent: bool) -> Verdict {
     let body = text.trim();
     if body.is_empty() || body.to_uppercase().starts_with("[SILENT]") {
         if !allow_silent {
-            add(&mut v, "empty", "The answer is empty: say what was done and what the result is.".into(), ERROR);
+            add(
+                &mut v,
+                "empty",
+                "The answer is empty: say what was done and what the result is.".into(),
+                ERROR,
+            );
         }
         return v;
     }
     let flag = |key: &str| spec.get(key).and_then(Value::as_bool).unwrap_or(false);
     if FENCE.find_iter(body).count() % 2 == 1 {
-        add(&mut v, "truncated", "A code block is opened but never closed; the answer looks cut off.".into(), ERROR);
+        add(
+            &mut v,
+            "truncated",
+            "A code block is opened but never closed; the answer looks cut off.".into(),
+            ERROR,
+        );
     }
     if let Some(m) = PLACEHOLDERS.find(body) {
-        add(&mut v, "placeholder", format!("Placeholder text was left in the answer ({:?}).", m.as_str()), ERROR);
+        add(
+            &mut v,
+            "placeholder",
+            format!("Placeholder text was left in the answer ({:?}).", m.as_str()),
+            ERROR,
+        );
     }
     if ERRORISH.is_match(body) {
         add(&mut v, "error_output", "The answer is an error dump rather than a result.".into(), WARNING);
@@ -131,15 +152,19 @@ pub fn verify_output(text: &str, spec: &Value, allow_silent: bool) -> Verdict {
     }
     if let Some(pattern) = spec.get("pattern").and_then(Value::as_str).filter(|p| !p.is_empty()) {
         match Regex::new(&format!("(?m){pattern}")) {
-            Ok(re) if !re.is_match(body) => {
-                add(&mut v, "pattern", format!("The answer does not match the required pattern {pattern:?}."), ERROR)
-            }
+            Ok(re) if !re.is_match(body) => add(
+                &mut v,
+                "pattern",
+                format!("The answer does not match the required pattern {pattern:?}."),
+                ERROR,
+            ),
             Ok(_) => {}
             Err(e) => add(&mut v, "bad_spec", format!("The verification pattern is invalid: {e}"), WARNING),
         }
     }
     if spec.get("format").and_then(Value::as_str).is_some_and(|f| f.eq_ignore_ascii_case("json")) {
-        let candidate = FENCED_JSON.captures(body).map(|c| c[1].to_string()).unwrap_or_else(|| body.to_string());
+        let candidate =
+            FENCED_JSON.captures(body).map(|c| c[1].to_string()).unwrap_or_else(|| body.to_string());
         if let Err(e) = serde_json::from_str::<Value>(&candidate) {
             add(&mut v, "format", format!("The answer must be valid JSON ({e})."), ERROR);
         }

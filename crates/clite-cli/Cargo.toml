@@ -19,6 +19,7 @@ clite-tui.workspace = true
 clite-rpc.workspace = true
 clite-server.workspace = true
 clite-gateway.workspace = true
+clite-cron.workspace = true
 dirs.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

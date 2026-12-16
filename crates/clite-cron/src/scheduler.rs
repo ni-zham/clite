@@ -134,7 +134,9 @@ impl TickOptions {
         TickOptions {
             enabled: config.get_bool("cron.enabled", true),
             catch_up_missed: config.get_bool("cron.catch_up_missed", true),
-            max_concurrent: config.get_u64("cron.max_concurrent_jobs").map_or(d.max_concurrent, |n| n.max(1) as usize),
+            max_concurrent: config
+                .get_u64("cron.max_concurrent_jobs")
+                .map_or(d.max_concurrent, |n| n.max(1) as usize),
             delivery_max_attempts: config
                 .get_u64("cron.delivery_max_attempts")
                 .filter(|n| *n > 0)
@@ -153,7 +155,8 @@ impl TickOptions {
 // ── one job ──────────────────────────────────────────────────────────────────────────────
 
 /// Only these reach a collector script: no API keys, no tokens.
-const SCRIPT_ENV: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "SHELL"];
+const SCRIPT_ENV: &[&str] =
+    &["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "SHELL"];
 
 /// Run a user-owned collector from `cron/scripts`: `(stdout, failure)`. A `.py` file runs
 /// under `python3`, anything else must be executable.
@@ -186,7 +189,12 @@ pub async fn run_script(job: &Job, cron_dir: &Path) -> (String, Option<String>) 
     let output = match tokio::time::timeout(SCRIPT_TIMEOUT, command.output()).await {
         Ok(Ok(output)) => output,
         Ok(Err(e)) => return (String::new(), Some(format!("script failed: {e}"))),
-        Err(_) => return (String::new(), Some(format!("script failed: timed out after {}s", SCRIPT_TIMEOUT.as_secs()))),
+        Err(_) => {
+            return (
+                String::new(),
+                Some(format!("script failed: timed out after {}s", SCRIPT_TIMEOUT.as_secs())),
+            );
+        }
     };
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() {
@@ -262,7 +270,7 @@ pub async fn run_job(
     match runner.run(request).await {
         Ok(result) => {
             let text = result.text.trim().to_string();
-            usage = result.usage.clone();
+            usage = result.usage;
             let output_path = store
                 .save_output(&job.id, if text.is_empty() { "(no output)" } else { &text }, now)
                 .map(|p| p.display().to_string())
@@ -488,7 +496,15 @@ pub async fn tick(
                         reviews.push(goal);
                     }
                 }
-                let ctx = ReviewContext { goals: &goals, guard: &guard, runner, deliver, history: &history, options, now };
+                let ctx = ReviewContext {
+                    goals: &goals,
+                    guard: &guard,
+                    runner,
+                    deliver,
+                    history: &history,
+                    options,
+                    now,
+                };
                 let mut runs: Vec<Pending<'_>> = Vec::new();
                 for goal in reviews {
                     let (limit, ctx) = (&limit, &ctx);
@@ -524,8 +540,14 @@ impl Scheduler {
     pub async fn tick_once(&self) -> Vec<Value> {
         let config = Config::load(&self.paths.config_file()).unwrap_or_default();
         let store = JobStore::for_home(&self.paths, &config);
-        tick(&store, self.runner.as_ref(), self.deliver.as_ref(), &TickOptions::from_config(&config), crate::now())
-            .await
+        tick(
+            &store,
+            self.runner.as_ref(),
+            self.deliver.as_ref(),
+            &TickOptions::from_config(&config),
+            crate::now(),
+        )
+        .await
     }
 
     /// Tick until `stop` is cancelled.
@@ -539,7 +561,11 @@ impl Scheduler {
                 outcomes = self.tick_once() => outcomes,
             };
             for o in &outcomes {
-                tracing::info!("cron {}: {}", o["job_id"].as_str().unwrap_or("?"), o["status"].as_str().unwrap_or("?"));
+                tracing::info!(
+                    "cron {}: {}",
+                    o["job_id"].as_str().unwrap_or("?"),
+                    o["status"].as_str().unwrap_or("?")
+                );
             }
             tokio::select! {
                 _ = stop.cancelled() => return,

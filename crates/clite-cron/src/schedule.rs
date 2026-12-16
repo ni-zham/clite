@@ -170,7 +170,12 @@ pub fn parse_duration(text: &str) -> Result<i64, ScheduleError> {
 
 // ── cron expressions ─────────────────────────────────────────────────────────────────────
 
-fn parse_field(field: &str, low: u32, high: u32, names: &[(&str, u32)]) -> Result<BTreeSet<u32>, ScheduleError> {
+fn parse_field(
+    field: &str,
+    low: u32,
+    high: u32,
+    names: &[(&str, u32)],
+) -> Result<BTreeSet<u32>, ScheduleError> {
     let mut values = BTreeSet::new();
     for raw in field.split(',') {
         let part = raw.trim().to_lowercase();
@@ -182,7 +187,9 @@ fn parse_field(field: &str, low: u32, high: u32, names: &[(&str, u32)]) -> Resul
             None => (part.clone(), None),
         };
         let step: u32 = match &step_text {
-            Some(s) => s.parse().map_err(|_| ScheduleError(format!("invalid step in cron field {part:?}")))?,
+            Some(s) => {
+                s.parse().map_err(|_| ScheduleError(format!("invalid step in cron field {part:?}")))?
+            }
             None => 1,
         };
         if step < 1 {
@@ -425,7 +432,10 @@ mod tests {
     fn intervals() {
         let now = ts("2026-01-01 10:00");
         let s = parse_schedule("Every  2h", now, utc()).unwrap();
-        assert_eq!((s.kind.as_str(), s.display.as_str(), s.interval_seconds), (KIND_INTERVAL, "every 2h", Some(7200)));
+        assert_eq!(
+            (s.kind.as_str(), s.display.as_str(), s.interval_seconds),
+            (KIND_INTERVAL, "every 2h", Some(7200))
+        );
         assert_eq!(next_run(&s, now, utc()).unwrap(), Some(now + 7200.0));
         assert!(parse_schedule("every 30s", now, utc()).unwrap_err().0.contains("shortest interval"));
     }
@@ -437,9 +447,16 @@ mod tests {
         assert_eq!(e.hours.len(), 9);
         assert_eq!(e.months.iter().copied().collect::<Vec<_>>(), vec![1, 12]);
         assert_eq!(e.weekdays.iter().copied().collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
-        assert_eq!(CronExpression::parse("0 0 * * 7").unwrap().weekdays.into_iter().collect::<Vec<_>>(), vec![0]);
-        assert_eq!(CronExpression::parse("10/20 * * * *").unwrap().minutes.into_iter().collect::<Vec<_>>(), vec![10, 30, 50]);
-        for bad in ["* * * *", "60 * * * *", "* * * * mon-xyz", "*/0 * * * *", "5-1 * * * *", "1,,2 * * * *"] {
+        assert_eq!(
+            CronExpression::parse("0 0 * * 7").unwrap().weekdays.into_iter().collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert_eq!(
+            CronExpression::parse("10/20 * * * *").unwrap().minutes.into_iter().collect::<Vec<_>>(),
+            vec![10, 30, 50]
+        );
+        for bad in ["* * * *", "60 * * * *", "* * * * mon-xyz", "*/0 * * * *", "5-1 * * * *", "1,,2 * * * *"]
+        {
             assert!(CronExpression::parse(bad).is_err(), "{bad}");
         }
     }
@@ -492,11 +509,17 @@ mod tests {
         let z = utc();
         let now = ts("2026-01-01 00:00");
         let s = parse_schedule("2026-01-31T09:00", now, z).unwrap();
-        assert_eq!((s.display.as_str(), s.run_at), ("once at 2026-01-31 09:00", Some(ts("2026-01-31 09:00"))));
+        assert_eq!(
+            (s.display.as_str(), s.run_at),
+            ("once at 2026-01-31 09:00", Some(ts("2026-01-31 09:00")))
+        );
         let s = parse_schedule("2026-01-31 09:00:30", now, z).unwrap();
         assert_eq!(s.run_at, Some(ts("2026-01-31 09:00") + 30.0));
         let s = parse_schedule("2026-01-31T09:00+07:00", now, z).unwrap();
-        assert_eq!((s.display.as_str(), s.run_at), ("once at 2026-01-31 09:00", Some(ts("2026-01-31 02:00"))));
+        assert_eq!(
+            (s.display.as_str(), s.run_at),
+            ("once at 2026-01-31 09:00", Some(ts("2026-01-31 02:00")))
+        );
         let s = parse_schedule("2026-01-31T09:00Z", now, Zone::parse("Asia/Jakarta").unwrap()).unwrap();
         assert_eq!(s.run_at, Some(ts("2026-01-31 09:00")));
         assert_eq!(parse_schedule("2026-02-01", now, z).unwrap().run_at, Some(ts("2026-02-01 00:00")));

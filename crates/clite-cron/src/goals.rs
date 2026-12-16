@@ -179,8 +179,9 @@ impl GoalStore {
         if let Some(i) = goals.iter().position(|g| id_of(g) == goal_id) {
             return Ok(i);
         }
-        let hits: Vec<usize> =
-            (0..goals.len()).filter(|&i| !goal_id.is_empty() && id_of(&goals[i]).starts_with(goal_id)).collect();
+        let hits: Vec<usize> = (0..goals.len())
+            .filter(|&i| !goal_id.is_empty() && id_of(&goals[i]).starts_with(goal_id))
+            .collect();
         match hits.as_slice() {
             [one] => Ok(*one),
             _ => Err(GoalError(format!("no goal {goal_id:?}"))),
@@ -194,12 +195,16 @@ impl GoalStore {
     }
 
     /// Read, change and write the list under the lock.
-    fn with_locked<R>(&self, f: impl FnOnce(&mut Vec<Value>) -> Result<R, GoalError>) -> Result<R, GoalError> {
+    fn with_locked<R>(
+        &self,
+        f: impl FnOnce(&mut Vec<Value>) -> Result<R, GoalError>,
+    ) -> Result<R, GoalError> {
         let _lock = clite_state::FileLock::acquire(&self.directory.join(".goals.lock"))
             .map_err(|e| GoalError(format!("cannot lock the goal list: {e}")))?;
         let mut goals = self.raw();
         let result = f(&mut goals)?;
-        write_json(&self.path, &Value::Array(goals)).map_err(|e| GoalError(format!("cannot save goals: {e}")))?;
+        write_json(&self.path, &Value::Array(goals))
+            .map_err(|e| GoalError(format!("cannot save goals: {e}")))?;
         Ok(result)
     }
 
@@ -211,7 +216,14 @@ impl GoalStore {
         self.guard.audit(event, now, data);
     }
 
-    pub fn add(&self, title: &str, description: &str, every_hours: f64, by: &str, now: f64) -> Result<Goal, GoalError> {
+    pub fn add(
+        &self,
+        title: &str,
+        description: &str,
+        every_hours: f64,
+        by: &str,
+        now: f64,
+    ) -> Result<Goal, GoalError> {
         let title = clip(&title.split_whitespace().collect::<Vec<_>>().join(" "), 200);
         if title.is_empty() {
             return Err(GoalError("a goal needs a title".into()));
@@ -242,7 +254,14 @@ impl GoalStore {
         Ok(goal)
     }
 
-    fn change(&self, goal_id: &str, event: &str, by: &str, now: f64, f: impl FnOnce(&mut Goal)) -> Result<Goal, GoalError> {
+    fn change(
+        &self,
+        goal_id: &str,
+        event: &str,
+        by: &str,
+        now: f64,
+        f: impl FnOnce(&mut Goal),
+    ) -> Result<Goal, GoalError> {
         let goal = self.with_locked(|goals| {
             let i = Self::find_index(goals, goal_id)?;
             let mut goal: Goal = serde_json::from_value(goals[i].clone())
@@ -278,7 +297,8 @@ impl GoalStore {
         let goal = self.with_locked(|goals| {
             let i = Self::find_index(goals, goal_id)?;
             let removed = goals.remove(i);
-            serde_json::from_value::<Goal>(removed).map_err(|e| GoalError(format!("goal cannot be read: {e}")))
+            serde_json::from_value::<Goal>(removed)
+                .map_err(|e| GoalError(format!("goal cannot be read: {e}")))
         })?;
         self.decision("goal_remove", &goal, by, now, None);
         Ok(goal)
@@ -294,7 +314,8 @@ impl GoalStore {
     pub fn scheduled(&self, goal_id: &str, now: f64) -> Result<(), GoalError> {
         self.with_locked(|goals| {
             let i = Self::find_index(goals, goal_id)?;
-            let every = goals[i].get("every_hours").and_then(Value::as_f64).filter(|h| *h > 0.0).unwrap_or(24.0);
+            let every =
+                goals[i].get("every_hours").and_then(Value::as_f64).filter(|h| *h > 0.0).unwrap_or(24.0);
             goals[i]["next_review_at"] = json!(now + every * 3600.0);
             Ok(())
         })
@@ -341,7 +362,11 @@ pub fn review_prompt(goal: &Goal) -> String {
     let mut lines = vec![
         format!("Review the long-term goal {}: {}", goal.id, goal.title),
         String::new(),
-        if goal.description.is_empty() { "(no further description)".into() } else { goal.description.clone() },
+        if goal.description.is_empty() {
+            "(no further description)".into()
+        } else {
+            goal.description.clone()
+        },
         String::new(),
     ];
     if goal.progress.is_empty() {
@@ -395,7 +420,10 @@ mod tests {
     fn lifecycle_with_audit() {
         let (_d, s) = store();
         let g = s.add("  Keep   every VPS healthy ", "all hosts answer ping", 0.5, "cli", 100.0).unwrap();
-        assert_eq!((g.title.as_str(), g.every_hours, g.next_review_at), ("Keep every VPS healthy", 1.0, Some(100.0)));
+        assert_eq!(
+            (g.title.as_str(), g.every_hours, g.next_review_at),
+            ("Keep every VPS healthy", 1.0, Some(100.0))
+        );
         assert!(s.add(" ", "", 24.0, "cli", 0.0).is_err());
         assert_eq!(s.due(100.0).len(), 1);
         assert_eq!(s.pause(&g.id[..4], "cli", 101.0).unwrap().status, PAUSED);
@@ -426,13 +454,17 @@ mod tests {
         let after = s.report_review(&g.id, "Checked.\nPROGRESS: half the checklist passes\n", 20.0).unwrap();
         assert_eq!((after.reviews, after.latest_progress()), (1, "half the checklist passes".to_string()));
         assert!(review_prompt(&after).contains("half the checklist passes"));
-        let done = s.report_review(&g.id, "PROGRESS: all green\nGOAL_DONE: every check passes", 30.0).unwrap();
+        let done =
+            s.report_review(&g.id, "PROGRESS: all green\nGOAL_DONE: every check passes", 30.0).unwrap();
         assert_eq!((done.status.as_str(), done.done_note.as_deref()), (DONE, Some("every check passes")));
         for n in 0..25 {
             s.reviewed(&g.id, &format!("note {n}"), "", 40.0);
         }
         assert_eq!(s.get(&g.id).unwrap().progress.len(), MAX_PROGRESS);
         let silent = s.add("Other", "", 1.0, "cli", 0.0).unwrap();
-        assert_eq!(s.report_review(&silent.id, "no line", 1.0).unwrap().latest_progress(), "reviewed 1x, no PROGRESS line reported");
+        assert_eq!(
+            s.report_review(&silent.id, "no line", 1.0).unwrap().latest_progress(),
+            "reviewed 1x, no PROGRESS line reported"
+        );
     }
 }

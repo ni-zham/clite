@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 clite-core.workspace = true
+clite-cron.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true

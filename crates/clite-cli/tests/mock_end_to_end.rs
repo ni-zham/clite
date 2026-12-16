@@ -128,3 +128,49 @@ fn config_model_providers_and_doctor() {
     let version = stdout(&home.run(&["--version"]));
     assert!(version.starts_with("clite-rust "), "{version}");
 }
+
+#[test]
+fn cron_and_goals_from_the_command_line() {
+    let home = Home::new();
+    let out = home.run(&["cron"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "No scheduled jobs.");
+
+    let out = home.run(&["cron", "add", "every 1h", "summarise the logs", "--name", "logs", "--repeat", "2"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let line = stdout(&out);
+    assert!(line.starts_with("Scheduled ") && line.contains("(every 1h)"), "{line}");
+    let id = line.split_whitespace().nth(1).unwrap().to_string();
+    let jobs = home.dir.path().join("home").join("cron").join("jobs.json");
+    let stored: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&jobs).unwrap()).unwrap();
+    assert_eq!(stored["jobs"][0]["id"], id.as_str());
+    assert_eq!(stored["jobs"][0]["repeat"], 2);
+
+    let out = home.run(&["cron", "add", "whenever", "x"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).starts_with("Not scheduled: cannot read schedule"), "{}", stdout(&out));
+
+    assert!(stdout(&home.run(&["cron", "pause", &id])).contains("paused"));
+    assert!(stdout(&home.run(&["cron", "list"])).contains("paused"));
+    assert!(stdout(&home.run(&["cron", "run", &id])).contains("due on the next tick"));
+
+    // The tick runs it with the mock provider and keeps the answer.
+    let out = home.run(&["--provider", "mock", "cron", "tick"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(stdout(&out).trim(), format!("{id}: ok"));
+    let history = stdout(&home.run(&["cron", "history", &id[..4]]));
+    assert!(history.contains(&id) && history.contains(" ok "), "{history}");
+    assert_eq!(stdout(&home.run(&["--provider", "mock", "cron", "tick"])).trim(), "Nothing was due.");
+    assert!(stdout(&home.run(&["cron", "remove", &id])).contains("removed"));
+    assert_eq!(home.run(&["cron", "remove", &id]).status.code(), Some(1));
+
+    let out =
+        home.run(&["goals", "add", "Keep backups fresh", "every host backed up today", "--every", "6h"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let goal = stdout(&out).split(':').next().unwrap().to_string();
+    let listed = stdout(&home.run(&["goals"]));
+    assert!(listed.contains("every 6h") && listed.contains("no review yet"), "{listed}");
+    assert!(stdout(&home.run(&["goals", "done", &goal])).contains("done"));
+    assert!(stdout(&home.run(&["goals", "show", &goal])).contains("Keep backups fresh"));
+    assert!(stdout(&home.run(&["goals", "remove", &goal])).contains("removed"));
+}

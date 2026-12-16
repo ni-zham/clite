@@ -501,7 +501,7 @@ async fn attachments_memory_and_the_later_features() {
     assert_eq!(c.ok("memory.get", json!({})).await["user"][0], "Suka kopi");
 
     assert!(c.ok("plugins.list", json!({})).await["plugins"].as_array().unwrap().is_empty());
-    assert_eq!(c.err("cron.create", json!({})).await["code"], REQUEST_FAILED);
+    assert_eq!(c.err("cron.create", json!({})).await["code"], INVALID_PARAMS);
     let tools = c.ok("tools.list", json!({})).await;
     assert!(tools["toolsets"].as_array().unwrap().len() > 3);
     let logs = c.ok("logs.tail", json!({"lines": 5})).await;
@@ -519,4 +519,63 @@ async fn a_goal_status_reaches_the_client_as_its_own_kind() {
     c.event("turn.complete").await;
     let statuses = c.events("status.update");
     assert!(statuses.iter().any(|s| s["payload"]["kind"] == "goal"), "{statuses:?}");
+}
+
+#[tokio::test]
+async fn scheduled_jobs_over_rpc() {
+    let h = harness();
+    let mut c = h.connect();
+    assert!(c.ok("cron.list", json!({})).await["jobs"].as_array().unwrap().is_empty());
+    assert!(c.ok("cron.history", json!({})).await["entries"].as_array().unwrap().is_empty());
+    let job = c
+        .ok(
+            "cron.create",
+            json!({"prompt": "check the disks", "schedule": "every 2h", "name": "disks", "repeat": 3}),
+        )
+        .await;
+    let id = job["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        (job["schedule_display"].as_str(), job["deliver"].as_str()),
+        (Some("every 2h"), Some("local"))
+    );
+    assert_eq!((job["enabled"].as_bool(), job["run_count"].as_i64()), (Some(true), Some(0)));
+    assert!(job["last_status"].is_null() && job["next_run_at"].as_f64().is_some());
+    let failed = c.err("cron.create", json!({"prompt": "x", "schedule": "whenever"})).await;
+    assert_eq!(failed["code"], REQUEST_FAILED);
+    assert!(failed["message"].as_str().unwrap().contains("cannot read schedule"));
+
+    let paused = c.ok("cron.action", json!({"job_id": &id[..4], "action": "pause"})).await;
+    assert_eq!(paused["jobs"][0]["enabled"], false);
+    assert_eq!(
+        c.err("cron.action", json!({"job_id": id, "action": "explode"})).await["code"],
+        INVALID_PARAMS
+    );
+    assert_eq!(
+        c.err("cron.action", json!({"job_id": "zzzz", "action": "run"})).await["code"],
+        REQUEST_FAILED
+    );
+
+    // A run's output and history, as the scheduler leaves them.
+    let paths = h.hub.factory.paths();
+    let store = clite_cron::JobStore::for_home(&paths, &h.hub.factory.config());
+    let out =
+        store.save_output(&id, "Disk sda: 40% used. api_key=sk-fake-test-token-not-real-000", 1.0).unwrap();
+    store.mark_finished(&id, "ok", None, Some(&out.display().to_string()));
+    clite_cron::CronHistory::new(&store.directory).record(json!({
+        "job_id": id, "started_at": 1.0, "duration_seconds": 0.5, "status": "ok",
+        "usage": {"input_tokens": 3}, "output_path": out.display().to_string(), "error": null,
+        "script_error": null, "verification": {"ok": true},
+    }));
+    let output = c.ok("cron.output", json!({"job_id": id})).await;
+    let content = output["content"].as_str().unwrap();
+    assert!(content.starts_with("Disk sda: 40% used.") && !content.contains("fake-test-token"), "{content}");
+    assert_eq!(output["truncated"], false);
+    let entries = c.ok("cron.history", json!({"job_id": &id[..3]})).await["entries"].clone();
+    assert_eq!(entries[0]["usage"]["input_tokens"], 3);
+    assert!(entries[0].get("verification").is_none());
+    assert_eq!(c.ok("cron.list", json!({})).await["jobs"][0]["last_status"], "ok");
+
+    let removed = c.ok("cron.action", json!({"job_id": id, "action": "remove"})).await;
+    assert!(removed["jobs"].as_array().unwrap().is_empty());
+    assert_eq!(c.err("cron.output", json!({"job_id": id})).await["code"], REQUEST_FAILED);
 }
