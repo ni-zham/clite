@@ -427,7 +427,33 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "tracing",
  "uuid",
+]
+
+[[package]]
+name = "clite-ext"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "clite-core",
+ "clite-tools",
+ "dirs",
+ "futures",
+ "once_cell",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "shell-words",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -459,6 +485,13 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "clite-mcp-server"
+version = "0.1.0"
+dependencies = [
+ "clite-core",
 ]
 
 [[package]]

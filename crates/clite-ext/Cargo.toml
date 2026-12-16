@@ -1,0 +1,29 @@
+[package]
+name = "clite-ext"
+description = "Extensions for clite-rust: MCP client, plugins, shell hooks and the skills hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clite-core.workspace = true
+clite-tools.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+reqwest.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+shell-words.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+axum.workspace = true

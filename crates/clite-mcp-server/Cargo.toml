@@ -1,0 +1,9 @@
+[package]
+name = "clite-mcp-server"
+description = "C-lite as an MCP server (stdio and authenticated Streamable HTTP)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clite-core.workspace = true
