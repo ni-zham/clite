@@ -662,6 +662,10 @@ impl Platform for TelegramAdapter {
     fn max_message_length(&self) -> usize {
         MAX_MESSAGE_LENGTH
     }
+    /// The Bot API caps inline button text at 64 bytes; counting bytes stays within it.
+    fn max_button_label_bytes(&self) -> Option<usize> {
+        Some(64)
+    }
     /// UTF-16 code units, the unit the Bot API counts its 4096 limit in.
     fn measure(&self, text: &str) -> usize {
         utf16_len(text)

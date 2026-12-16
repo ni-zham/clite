@@ -183,7 +183,10 @@ impl Runtime {
             config.get_f64("sessions.retention_days").unwrap_or(90.0),
             config.get_u64("checkpoints.max_bytes").unwrap_or(100_000_000),
         );
-        let tools = clite_tools::enabled_tools(&config, &clite_tools::builtin_tools());
+        let plugin_cwd = options.cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+        let mut all_tools = clite_tools::builtin_tools();
+        all_tools.extend(crate::ext::prepare(&paths, &mut config, &plugin_cwd).await);
+        let tools = clite_tools::enabled_tools(&config, &all_tools);
         let source: Arc<dyn ProviderSource> =
             Arc::new(DefaultProviderSource { paths: paths.clone(), config: Arc::new(config.clone()) });
         let mut options = options;
@@ -273,6 +276,17 @@ impl Runtime {
     /// Replace the conversation (keeping the model, the mode and the reasoning effort).
     pub(crate) fn replace_agent(&self, session_id: Option<String>) -> Arc<Agent> {
         let old = self.agent();
+        let reason = if session_id.is_none() { "new_session" } else { "resumed_other" };
+        crate::ext::fire_detached(
+            &self.options.paths.home,
+            "on_session_end",
+            vec![
+                ("session_id", serde_json::json!(old.session_id)),
+                ("platform", serde_json::json!(self.options.platform)),
+                ("reason", serde_json::json!(reason)),
+                ("message_count", serde_json::json!(old.message_count())),
+            ],
+        );
         let agent = self.make_agent(session_id, old.route(), old.provider());
         agent.set_reasoning_effort(&old.reasoning_effort());
         *self.agent.write().unwrap() = agent.clone();

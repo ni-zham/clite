@@ -24,7 +24,7 @@ fn runner(paths: &Paths, global: &GlobalArgs) -> Arc<clite_gateway::Runner> {
 }
 
 /// Cancel `stop` on Ctrl+C, or on SIGTERM where there is one (what a service manager sends).
-fn stop_on_signal(stop: CancellationToken) {
+pub(crate) fn stop_on_signal(stop: CancellationToken) {
     tokio::spawn(async move {
         #[cfg(unix)]
         {
@@ -55,7 +55,11 @@ pub async fn run_in_process(
     global: GlobalArgs,
     stop: CancellationToken,
 ) -> anyhow::Result<i32> {
-    service::run_service(runner(&paths, &global), stop, Duration::from_secs(30)).await
+    let scheduler = stop.child_token();
+    crate::cron::spawn_scheduler(paths.clone(), &global, true, scheduler.clone());
+    let result = service::run_service(runner(&paths, &global), stop, Duration::from_secs(30)).await;
+    scheduler.cancel();
+    result
 }
 
 fn run_manager(args: Vec<String>) -> anyhow::Result<i32> {
@@ -81,7 +85,12 @@ pub async fn command(
         GatewayAction::Run { drain } => {
             let stop = CancellationToken::new();
             stop_on_signal(stop.clone());
-            match service::run_service(runner(&paths, global), stop, Duration::from_secs(drain)).await {
+            // Scheduled jobs run beside the gateway, and deliver through it.
+            let scheduler = stop.child_token();
+            crate::cron::spawn_scheduler(paths.clone(), global, true, scheduler.clone());
+            let result = service::run_service(runner(&paths, global), stop, Duration::from_secs(drain)).await;
+            scheduler.cancel();
+            match result {
                 Ok(code) => Ok(code),
                 Err(e) => {
                     eprintln!("{e:#}");

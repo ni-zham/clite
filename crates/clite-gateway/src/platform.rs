@@ -60,6 +60,10 @@ pub trait Platform: Send + Sync {
     fn can_send_buttons(&self) -> bool {
         false
     }
+    /// The longest button label the platform takes, in UTF-8 bytes; `None` when it sets none.
+    fn max_button_label_bytes(&self) -> Option<usize> {
+        None
+    }
     /// Rewrite a message and its buttons (an empty keyboard removes them).
     async fn edit_with_buttons(
         &self,

@@ -5,6 +5,7 @@ pub mod agent;
 pub mod compress;
 pub mod delegation;
 pub mod deps;
+mod ext;
 pub mod goal;
 pub mod memory;
 pub mod messages;

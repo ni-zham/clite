@@ -217,3 +217,99 @@ fn auth_login_status_and_logout() {
     let out = home.run(&["auth", "logout", "lab"]);
     assert!(stdout(&out).contains("was not logged in"));
 }
+
+#[test]
+fn mcp_serve_over_stdio() {
+    let home = Home::new();
+    let lines = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"clite_chat","arguments":{"prompt":"hi from mcp"}}}"#,
+        "not json",
+    ];
+    let out = home.run_with_input(&["--provider", "mock", "mcp", "serve"], &(lines.join("\n") + "\n"));
+    assert!(out.status.success(), "{}", stderr(&out));
+    let replies: Vec<serde_json::Value> =
+        stdout(&out).lines().map(|l| serde_json::from_str(l).expect("only JSON on stdout")).collect();
+    let by_id = |id: i64| {
+        replies.iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("no reply {id}: {replies:?}"))
+    };
+    assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "c-lite");
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 3);
+    let chat = &by_id(3)["result"];
+    assert_eq!(chat["isError"], false, "{chat}");
+    assert_eq!(chat["structuredContent"]["response"], "You said: hi from mcp");
+    assert!(replies.iter().any(|r| r["error"]["code"] == -32700));
+}
+
+#[test]
+fn skills_list_search_and_view() {
+    let home = Home::new();
+    let out = home.run(&["skills"]);
+    assert_eq!(stdout(&out).trim(), "No skills installed.");
+    let skill = home.dir.path().join("home/skills/notes/tidy-notes");
+    std::fs::create_dir_all(skill.join("references")).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: tidy-notes\ndescription: Tidy meeting notes.\n---\n\nKeep it short.\n",
+    )
+    .unwrap();
+    std::fs::write(skill.join("references/style.md"), "Bullets.\n").unwrap();
+    let out = home.run(&["skills", "list"]);
+    assert!(stdout(&out).starts_with("tidy-notes"), "{}", stdout(&out));
+    let out = home.run(&["skills", "search", "meeting"]);
+    assert!(stdout(&out).contains("tidy-notes"));
+    assert_eq!(home.run(&["skills", "search", "zzzz"]).status.code(), Some(1));
+    let out = home.run(&["skills", "view", "tidy-notes"]);
+    assert!(stdout(&out).contains("Keep it short.") && stdout(&out).contains("style.md"), "{}", stdout(&out));
+    let out = home.run(&["skills", "view", "tidy-notes", "references/style.md"]);
+    assert!(stdout(&out).contains("Bullets."));
+    assert_eq!(home.run(&["skills", "view", "nope"]).status.code(), Some(1));
+}
+
+#[test]
+fn cron_and_goals_from_the_command_line() {
+    let home = Home::new();
+    let out = home.run(&["cron"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "No scheduled jobs.");
+
+    let out = home.run(&["cron", "add", "every 1h", "summarise the logs", "--name", "logs", "--repeat", "2"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let line = stdout(&out);
+    assert!(line.starts_with("Scheduled ") && line.contains("(every 1h)"), "{line}");
+    let id = line.split_whitespace().nth(1).unwrap().to_string();
+    let jobs = home.dir.path().join("home").join("cron").join("jobs.json");
+    let stored: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&jobs).unwrap()).unwrap();
+    assert_eq!(stored["jobs"][0]["id"], id.as_str());
+    assert_eq!(stored["jobs"][0]["repeat"], 2);
+
+    let out = home.run(&["cron", "add", "whenever", "x"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).starts_with("Not scheduled: cannot read schedule"), "{}", stdout(&out));
+
+    assert!(stdout(&home.run(&["cron", "pause", &id])).contains("paused"));
+    assert!(stdout(&home.run(&["cron", "list"])).contains("paused"));
+    assert!(stdout(&home.run(&["cron", "run", &id])).contains("due on the next tick"));
+
+    // The tick runs it with the mock provider and keeps the answer.
+    let out = home.run(&["--provider", "mock", "cron", "tick"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(stdout(&out).trim(), format!("{id}: ok"));
+    let history = stdout(&home.run(&["cron", "history", &id[..4]]));
+    assert!(history.contains(&id) && history.contains(" ok "), "{history}");
+    assert_eq!(stdout(&home.run(&["--provider", "mock", "cron", "tick"])).trim(), "Nothing was due.");
+    assert!(stdout(&home.run(&["cron", "remove", &id])).contains("removed"));
+    assert_eq!(home.run(&["cron", "remove", &id]).status.code(), Some(1));
+
+    let out =
+        home.run(&["goals", "add", "Keep backups fresh", "every host backed up today", "--every", "6h"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let goal = stdout(&out).split(':').next().unwrap().to_string();
+    let listed = stdout(&home.run(&["goals"]));
+    assert!(listed.contains("every 6h") && listed.contains("no review yet"), "{listed}");
+    assert!(stdout(&home.run(&["goals", "done", &goal])).contains("done"));
+    assert!(stdout(&home.run(&["goals", "show", &goal])).contains("Keep backups fresh"));
+    assert!(stdout(&home.run(&["goals", "remove", &goal])).contains("removed"));
+}

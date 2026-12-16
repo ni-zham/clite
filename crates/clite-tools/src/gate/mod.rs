@@ -30,7 +30,7 @@
 //! about rather than waved through.
 
 mod env;
-mod file_safety;
+pub(crate) mod file_safety;
 mod modes;
 mod patterns;
 mod python;

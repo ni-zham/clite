@@ -7,6 +7,7 @@
 
 pub mod checkpoints;
 pub mod env;
+pub mod environments;
 pub mod gate;
 mod guard;
 pub mod patching;
@@ -45,6 +46,8 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(skills::SkillViewTool),
         Arc::new(messaging::SendMessageTool),
         Arc::new(messaging::SendFileTool),
+        Arc::new(clite_cron::tool::CronjobTool),
+        Arc::new(clite_cron::tool::AgentTaskTool),
     ]
 }
 
@@ -112,6 +115,7 @@ pub fn coerce_args(parameters: &Value, args: Value) -> Value {
 /// Kill every background process the tools started (call at shutdown).
 pub fn shutdown() {
     tools::process::clear();
+    environments::cleanup_all();
 }
 
 #[cfg(test)]

@@ -105,6 +105,21 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<GatewayAction>,
     },
+    /// Machines the agent may run commands on over SSH (the `hosts:` inventory).
+    Hosts {
+        #[command(subcommand)]
+        action: Option<HostsAction>,
+    },
+    /// Schedule agent tasks: list, add, pause, resume, run, remove, history, tick, daemon.
+    Cron {
+        #[command(subcommand)]
+        action: Option<CronCommand>,
+    },
+    /// Long-term goals the scheduler reviews on its own (with autonomy.enabled).
+    Goals {
+        #[command(subcommand)]
+        action: Option<GoalsCommand>,
+    },
     /// Run the server and open the web dashboard.
     Dashboard {
         #[command(flatten)]
@@ -112,6 +127,26 @@ pub enum Command {
         /// Do not open a browser.
         #[arg(long)]
         no_open: bool,
+    },
+    /// Connect MCP servers (list, add, remove, test) or expose C-lite as one (`mcp serve`).
+    Mcp {
+        #[command(subcommand)]
+        action: Option<crate::ext::McpAction>,
+    },
+    /// List, enable, install, remove or write plugins.
+    Plugins {
+        #[command(subcommand)]
+        action: Option<crate::ext::PluginsAction>,
+    },
+    /// Review, approve or test the shell hooks from config.yaml.
+    Hooks {
+        #[command(subcommand)]
+        action: Option<crate::ext::HooksAction>,
+    },
+    /// List, search or read the installed skills.
+    Skills {
+        #[command(subcommand)]
+        action: Option<crate::ext::SkillsAction>,
     },
 }
 
@@ -161,6 +196,17 @@ pub struct ServeArgs {
 }
 
 #[derive(Debug, Clone, Subcommand)]
+pub enum HostsAction {
+    /// Show the hosts inventory (the default).
+    List,
+    /// Connect to each host (or the named ones) and run a harmless command.
+    Check {
+        /// Only these hosts.
+        names: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
 pub enum GatewayAction {
     /// Run the gateway in the foreground (the default).
     Run {
@@ -187,6 +233,78 @@ pub enum GatewayAction {
         #[command(subcommand)]
         action: Option<PairAction>,
     },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum CronCommand {
+    /// List jobs.
+    List,
+    /// Schedule a prompt.
+    Add {
+        /// '30m', 'every 2h', '0 9 * * 1-5' or an ISO timestamp.
+        schedule: String,
+        /// What the agent should do on each run.
+        prompt: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// 'local' (save to a file), 'origin', or '<platform>:<chat id>'.
+        #[arg(long, default_value = "local")]
+        deliver: String,
+        /// Stop after this many runs.
+        #[arg(long)]
+        repeat: Option<i64>,
+        /// Skill to load into each run (repeatable).
+        #[arg(long)]
+        skill: Vec<String>,
+        /// User-owned collector, relative to cron/scripts.
+        #[arg(long)]
+        script: Option<String>,
+    },
+    /// List execution history.
+    History {
+        /// Optional job id or unique prefix.
+        job_id: Option<String>,
+    },
+    /// Pause a job.
+    Pause { job_id: String },
+    /// Resume a job.
+    Resume { job_id: String },
+    /// Make a job due on the next tick.
+    Run { job_id: String },
+    /// Remove a job.
+    Remove { job_id: String },
+    /// Run every job that is due, once.
+    Tick,
+    /// Keep running and tick every minute.
+    Daemon {
+        #[arg(long, default_value_t = 60.0)]
+        interval: f64,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum GoalsCommand {
+    /// List goals and their latest progress.
+    List,
+    /// Add a goal.
+    Add {
+        title: String,
+        /// What it means and how to tell it is met.
+        description: Option<String>,
+        /// Review interval: 6h, 1d, 1w.
+        #[arg(long, default_value = "1d")]
+        every: String,
+    },
+    /// A goal with every progress note.
+    Show { goal_id: String },
+    /// Pause a goal.
+    Pause { goal_id: String },
+    /// Resume a goal.
+    Resume { goal_id: String },
+    /// Mark a goal done.
+    Done { goal_id: String },
+    /// Remove a goal.
+    Remove { goal_id: String },
 }
 
 #[derive(Debug, Clone, Subcommand)]
