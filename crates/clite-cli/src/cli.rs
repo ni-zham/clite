@@ -108,6 +108,21 @@ pub enum Command {
         #[arg(long)]
         no_open: bool,
     },
+    /// Connect MCP servers (list, add, remove, test) or expose C-lite as one (`mcp serve`).
+    Mcp {
+        #[command(subcommand)]
+        action: Option<crate::ext::McpAction>,
+    },
+    /// List, enable, install, remove or write plugins.
+    Plugins {
+        #[command(subcommand)]
+        action: Option<crate::ext::PluginsAction>,
+    },
+    /// Review, approve or test the shell hooks from config.yaml.
+    Hooks {
+        #[command(subcommand)]
+        action: Option<crate::ext::HooksAction>,
+    },
 }
 
 #[derive(Debug, Clone, clap::Args, Default)]

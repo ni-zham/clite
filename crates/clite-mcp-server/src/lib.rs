@@ -20,6 +20,9 @@ pub use settings::{McpSettings, Overrides};
 pub struct ServeOptions {
     pub cwd: Option<PathBuf>,
     pub max_turns: Option<u32>,
+    /// Provider and model for the chats instead of the configured ones.
+    pub provider: Option<String>,
+    pub model: Option<String>,
     pub overrides: Overrides,
 }
 
@@ -36,7 +39,15 @@ pub async fn serve(paths: Paths, config: Config, options: ServeOptions) -> anyho
         anyhow::bail!("--max-turns must be at least one");
     }
     let settings = McpSettings::from_config(&config, &options.overrides).map_err(anyhow::Error::msg)?;
-    let service = McpService::with(paths, cwd, config, settings.clone(), options.max_turns, None, None);
+    let service = McpService::with(
+        paths,
+        cwd,
+        config,
+        settings.clone(),
+        options.max_turns,
+        options.provider,
+        options.model,
+    );
     if settings.transport == "http" {
         // Fail before binding when the token is missing.
         http::load_token(&service).map_err(anyhow::Error::msg)?;

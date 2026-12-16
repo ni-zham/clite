@@ -82,10 +82,13 @@ where
         });
         while tasks.try_join_next().is_some() {}
     }
-    // The client is gone: stop what runs, give it the grace period, then leave.
-    service.interrupt();
+    // Input is closed: what runs gets the grace period to answer, then is interrupted and
+    // gets it once more to close.
     let grace = Duration::from_secs_f64(service.settings.cancel_grace);
-    let _ = tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await;
+    if tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await.is_err() {
+        service.interrupt();
+        let _ = tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await;
+    }
     tasks.abort_all();
     drop(tx);
     let _ = tokio::time::timeout(Duration::from_secs(1), writer_task).await;

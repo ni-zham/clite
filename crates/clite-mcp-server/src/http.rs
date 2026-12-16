@@ -181,7 +181,11 @@ async fn post(
     } else {
         match session {
             None => {
-                return rpc_error(StatusCode::BAD_REQUEST, INVALID_REQUEST, "Bad Request: Missing session ID");
+                return rpc_error(
+                    StatusCode::BAD_REQUEST,
+                    INVALID_REQUEST,
+                    "Bad Request: Missing session ID",
+                );
             }
             Some(id) if state.sessions.lock().unwrap().contains(&id) => id,
             Some(_) => return rpc_error(StatusCode::NOT_FOUND, INVALID_REQUEST, "Session not found"),

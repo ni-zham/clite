@@ -128,3 +128,28 @@ fn config_model_providers_and_doctor() {
     let version = stdout(&home.run(&["--version"]));
     assert!(version.starts_with("clite-rust "), "{version}");
 }
+
+#[test]
+fn mcp_serve_over_stdio() {
+    let home = Home::new();
+    let lines = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"clite_chat","arguments":{"prompt":"hi from mcp"}}}"#,
+        "not json",
+    ];
+    let out = home.run_with_input(&["--provider", "mock", "mcp", "serve"], &(lines.join("\n") + "\n"));
+    assert!(out.status.success(), "{}", stderr(&out));
+    let replies: Vec<serde_json::Value> =
+        stdout(&out).lines().map(|l| serde_json::from_str(l).expect("only JSON on stdout")).collect();
+    let by_id = |id: i64| {
+        replies.iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("no reply {id}: {replies:?}"))
+    };
+    assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "c-lite");
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 3);
+    let chat = &by_id(3)["result"];
+    assert_eq!(chat["isError"], false, "{chat}");
+    assert_eq!(chat["structuredContent"]["response"], "You said: hi from mcp");
+    assert!(replies.iter().any(|r| r["error"]["code"] == -32700));
+}
