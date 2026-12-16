@@ -116,6 +116,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(Command::Mcp { action }) => ext::mcp(&paths, config, &global, action).await,
         Some(Command::Plugins { action }) => ext::plugins(&paths, &config, &global, action),
         Some(Command::Hooks { action }) => ext::hooks(&paths, &config, action),
+        Some(Command::Skills { action }) => Ok(ext::skills(&paths, &config, &global, action)),
         Some(Command::Doctor) | Some(Command::Config { .. }) => unreachable!("handled above"),
     }
 }

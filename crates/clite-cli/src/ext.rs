@@ -139,6 +139,24 @@ pub enum HooksAction {
     },
 }
 
+#[derive(Debug, Clone, Subcommand)]
+pub enum SkillsAction {
+    /// List the skills, disabled ones included (the default).
+    List,
+    /// Rank the installed skills against a few words.
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Print a skill, or one of its files.
+    View {
+        name: String,
+        /// A supporting file instead of SKILL.md, e.g. references/api.md.
+        file: Option<String>,
+    },
+}
+
 fn quoted(text: &str) -> String {
     format!("'{text}'")
 }
@@ -658,6 +676,59 @@ pub fn hooks(paths: &Paths, config: &Config, action: Option<HooksAction>) -> any
                 }
             }
             Ok(0)
+        }
+    }
+}
+
+// ── skills ───────────────────────────────────────────────────────────────────────────────
+
+pub fn skills(paths: &Paths, config: &Config, global: &GlobalArgs, action: Option<SkillsAction>) -> i32 {
+    use clite_tools::tools::skills::{discover_skills, linked_files, read_skill_file, search_skills};
+    let cwd = plugin_cwd(global);
+    let all = discover_skills(&cwd, paths, config, true, true);
+    let line = |s: &clite_tools::tools::skills::Skill| {
+        let category = if s.category.is_empty() { "general" } else { &s.category };
+        let description: String = s.description.chars().take(70).collect();
+        format!("{:<30} {:<9} {category:<22} {description}", s.name, s.tier)
+    };
+    match action.unwrap_or(SkillsAction::List) {
+        SkillsAction::List => {
+            if all.is_empty() {
+                println!("No skills installed.");
+            }
+            all.iter().for_each(|s| println!("{}", line(s)));
+            0
+        }
+        SkillsAction::Search { query, limit } => {
+            let found = search_skills(&all, &query, limit.clamp(1, 50));
+            if found.is_empty() {
+                println!("Nothing matches {}.", quoted(&query));
+                return 1;
+            }
+            found.iter().for_each(|i| println!("{}", line(&all[*i])));
+            0
+        }
+        SkillsAction::View { name, file } => {
+            let Some(skill) = all.iter().find(|s| s.name == name) else {
+                println!("No skill named {}.", quoted(&name));
+                return 1;
+            };
+            match read_skill_file(skill, file.as_deref()) {
+                Ok(text) => {
+                    println!("# {} ({}) — {}\n", skill.name, skill.tier, skill.directory.display());
+                    println!("{text}");
+                    if file.is_none() {
+                        for (kind, files) in linked_files(skill) {
+                            println!("\n{kind}: {}", files.join(", "));
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    println!("{e}");
+                    1
+                }
+            }
         }
     }
 }
