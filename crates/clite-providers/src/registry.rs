@@ -27,6 +27,18 @@ pub enum Quirks {
     Azure,
 }
 
+/// How a request is authenticated when it is not a plain key header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signing {
+    /// The key (or OAuth token) goes in `auth_header`.
+    None,
+    /// AWS SigV4 per request (Bedrock); the route's key is the credential JSON.
+    AwsSigV4,
+    /// A Google service account's JWT traded for an access token (Vertex); the route's key is
+    /// the service-account JSON.
+    GoogleServiceAccount,
+}
+
 #[derive(Debug, Clone)]
 pub struct Profile {
     pub name: String,
@@ -62,6 +74,8 @@ pub struct Profile {
     pub quirks: Quirks,
     /// OAuth login (`clite-rust auth login NAME`), when the provider offers one.
     pub oauth: Option<OAuthConfig>,
+    /// Request signing that replaces the key header (Bedrock, Vertex).
+    pub signing: Signing,
     /// Defined under `providers:` in config.yaml.
     pub from_config: bool,
 }
@@ -94,6 +108,7 @@ impl Profile {
             max_tokens_param: "max_tokens".to_string(),
             quirks: Quirks::Plain,
             oauth: None,
+            signing: Signing::None,
             from_config: false,
         }
     }
@@ -138,7 +153,7 @@ impl Profile {
     /// Auth plus provider headers for one request.
     pub fn headers(&self, api_key: &str) -> Vec<(String, String)> {
         let mut headers = self.default_headers.clone();
-        if !api_key.is_empty() && !self.auth_none {
+        if !api_key.is_empty() && !self.auth_none && self.signing == Signing::None {
             let value = format!("{} {}", self.auth_scheme, api_key).trim().to_string();
             headers.push((self.auth_header.clone(), value));
         }
@@ -163,6 +178,10 @@ impl Profile {
 
     /// True when the provider can be used without asking the user for anything.
     pub fn is_configured(&self, paths: &Paths) -> bool {
+        if self.signing == Signing::AwsSigV4 {
+            return paths.secret("AWS_ACCESS_KEY_ID").is_some()
+                && paths.secret("AWS_SECRET_ACCESS_KEY").is_some();
+        }
         self.auth_none
             || self.find_key(paths, &self.env_vars).is_some()
             || (self.supports_oauth() && crate::oauth::stored_token(&paths.home, &self.name).is_some())
@@ -407,6 +426,16 @@ fn builtin() -> Vec<Profile> {
     azure.quirks = Quirks::Azure;
     v.push(azure);
 
+    let mut bedrock = Profile::new("bedrock", "AWS Bedrock", "AWS Bedrock Chat Completions (SigV4)").env(&[
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    ]);
+    bedrock.signing = Signing::AwsSigV4;
+    bedrock.auto_select = false;
+    bedrock.supports_model_listing = false;
+    v.push(bedrock);
+
     let mut custom = Profile::new(
         "custom",
         "Custom endpoint",
@@ -533,6 +562,12 @@ fn builtin() -> Vec<Profile> {
             .url("http://localhost:8000/v1", "VLLM_BASE_URL")
             .local(),
     );
+    let mut vertex = Profile::new("vertex", "Google Vertex", "Google Vertex service-account JSON")
+        .env(&["GOOGLE_SERVICE_ACCOUNT_JSON"]);
+    vertex.signing = Signing::GoogleServiceAccount;
+    vertex.auto_select = false;
+    vertex.supports_model_listing = false;
+    v.push(vertex);
     v.push(
         Profile::new("xai", "xAI", "xAI API")
             .env(&["XAI_API_KEY"])

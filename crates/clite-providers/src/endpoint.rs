@@ -22,6 +22,9 @@ pub struct Endpoint {
     /// Set when `api_key` is an OAuth access token from `<home>/auth.json`: it is checked, and
     /// refreshed when about to expire, before every request.
     pub oauth_home: Option<std::path::PathBuf>,
+    /// Where a service-account assertion is traded (Vertex); Google's token endpoint when unset.
+    /// Only tests point it elsewhere.
+    pub token_url: Option<String>,
 }
 
 impl Endpoint {
@@ -39,6 +42,7 @@ impl Endpoint {
             progress_updates: true,
             refusal_fallback: true,
             oauth_home: None,
+            token_url: None,
         }
     }
 }

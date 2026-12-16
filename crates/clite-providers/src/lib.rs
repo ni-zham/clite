@@ -26,15 +26,17 @@ pub mod oauth;
 pub mod pricing;
 pub mod registry;
 pub mod responses;
+pub mod sigv4;
 pub mod sse;
+pub mod vertex;
 pub mod wire;
 
 pub use endpoint::Endpoint;
 pub use mock::MockProvider;
 pub use pricing::{ModelPricing, estimate_cost, format_cost, resolve_model_pricing};
 pub use registry::{
-    API_MODE_ANTHROPIC, API_MODE_CHAT_COMPLETIONS, API_MODE_MOCK, API_MODE_RESPONSES, Profile, get_profile,
-    list_profiles,
+    API_MODE_ANTHROPIC, API_MODE_CHAT_COMPLETIONS, API_MODE_MOCK, API_MODE_RESPONSES, Profile, Signing,
+    get_profile, list_profiles,
 };
 
 /// Used when nothing knows the window. Conservative: too large makes compression fire late.
@@ -143,6 +145,9 @@ fn credential_with_source(
     if profile.auth_none {
         return Ok((String::new(), CredentialSource::None));
     }
+    if profile.signing != Signing::None {
+        return signed_credential(paths, profile, base_url, override_env).map(|c| (c, CredentialSource::Key));
+    }
     let native = profile.resolve_base_url(paths);
     let vendor = if profile.base_url.is_empty() { native } else { profile.base_url.clone() };
     let same_origin = vendor.is_empty() || registry::origin(base_url) == registry::origin(&vendor);
@@ -186,6 +191,51 @@ fn credential_with_source(
         profile.display_name,
         home_hint(paths)
     ))
+}
+
+/// The credential JSON a signed provider (Bedrock, Vertex) carries as its key. A JSON given
+/// whole through `model.api_key_env` works with any endpoint; one assembled from the standard
+/// variables only with the vendor's own endpoint shape.
+fn signed_credential(
+    paths: &Paths,
+    profile: &Profile,
+    base_url: &str,
+    override_env: &str,
+) -> Result<String, String> {
+    let explicit = if override_env.is_empty() { None } else { paths.secret(override_env) };
+    match profile.signing {
+        Signing::AwsSigV4 => {
+            if let Some(raw) = explicit {
+                sigv4::AwsCredentials::parse(raw.trim())?;
+                return Ok(raw.trim().to_string());
+            }
+            let region = sigv4::region_of(base_url)?;
+            let (Some(access_key), Some(secret_key)) =
+                (paths.secret("AWS_ACCESS_KEY_ID"), paths.secret("AWS_SECRET_ACCESS_KEY"))
+            else {
+                return Err(format!(
+                    "Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in {} or the environment; temporary credentials also need AWS_SESSION_TOKEN.",
+                    home_hint(paths)
+                ));
+            };
+            let creds = sigv4::AwsCredentials {
+                access_key: access_key.trim().to_string(),
+                secret_key: secret_key.trim().to_string(),
+                region,
+                session_token: paths.secret("AWS_SESSION_TOKEN").map(|t| t.trim().to_string()),
+            };
+            Ok(creds.to_json())
+        }
+        Signing::GoogleServiceAccount => {
+            if explicit.is_none() {
+                vertex::validate_endpoint(base_url)?;
+            }
+            let raw = explicit.or_else(|| paths.secret("GOOGLE_SERVICE_ACCOUNT_JSON")).unwrap_or_default();
+            vertex::parse_account(raw.trim())?;
+            Ok(raw.trim().to_string())
+        }
+        Signing::None => Ok(String::new()),
+    }
 }
 
 struct Resolved {
@@ -297,6 +347,8 @@ pub fn fallback_routes(paths: &Paths, config: &Config) -> Vec<Route> {
 pub struct HttpProvider {
     endpoint: Endpoint,
     client: reqwest::Client,
+    /// The service-account access token (Vertex), reused until shortly before it expires.
+    google_token: tokio::sync::Mutex<Option<vertex::CachedToken>>,
 }
 
 impl HttpProvider {
@@ -309,8 +361,14 @@ impl HttpProvider {
                 endpoint.api_mode
             )));
         }
+        if endpoint.profile.signing != Signing::None && endpoint.api_mode != API_MODE_CHAT_COMPLETIONS {
+            return Err(ProviderError::Config(format!(
+                "{} supports the OpenAI-compatible chat_completions endpoint only, not '{}'.",
+                endpoint.profile.display_name, endpoint.api_mode
+            )));
+        }
         let client = http::build_client(&endpoint.base_url)?;
-        Ok(HttpProvider { endpoint, client })
+        Ok(HttpProvider { endpoint, client, google_token: tokio::sync::Mutex::new(None) })
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -328,6 +386,20 @@ impl HttpProvider {
             API_MODE_RESPONSES => responses::build_request(&self.endpoint, request, stream),
             _ => chat_completions::build_request(&self.endpoint, request, stream),
         }
+    }
+}
+
+impl HttpProvider {
+    async fn google_token(&self, cancel: &CancellationToken) -> Result<String, ProviderError> {
+        let mut cached = self.google_token.lock().await;
+        if let Some(t) = cached.as_ref().filter(|t| t.until > std::time::Instant::now()) {
+            return Ok(t.token.clone());
+        }
+        let url = self.endpoint.token_url.as_deref().unwrap_or(vertex::TOKEN_URL);
+        let fresh = vertex::exchange(&self.client, url, &self.endpoint.api_key, cancel).await?;
+        let token = fresh.token.clone();
+        *cached = Some(fresh);
+        Ok(token)
     }
 }
 
@@ -370,6 +442,17 @@ impl Provider for HttpProvider {
                 );
             }
         }
+        match self.endpoint.profile.signing {
+            Signing::None => {}
+            Signing::AwsSigV4 => {
+                sigv4::authenticate(&mut http_request, &self.endpoint.api_key, chrono::Utc::now())
+                    .map_err(ProviderError::Config)?;
+            }
+            Signing::GoogleServiceAccount => {
+                let token = self.google_token(cancel).await?;
+                http::set_header(&mut http_request, "Authorization", &format!("Bearer {token}"));
+            }
+        }
         let mut acc: Box<dyn http::Accumulator> = match self.endpoint.api_mode.as_str() {
             API_MODE_ANTHROPIC => Box::new(anthropic::AnthropicAccumulator::new(&request.model)),
             API_MODE_RESPONSES => Box::new(responses::ResponsesAccumulator::new(&request.model)),
@@ -383,7 +466,16 @@ impl Provider for HttpProvider {
             acc.as_mut(),
             on_chunk,
         )
-        .await?;
+        .await
+        .inspect_err(|e| {
+            // A refused token is not reused: the next attempt trades a fresh assertion.
+            if matches!(e, ProviderError::Http { status: 401, .. })
+                && self.endpoint.profile.signing == Signing::GoogleServiceAccount
+                && let Ok(mut cached) = self.google_token.try_lock()
+            {
+                *cached = None;
+            }
+        })?;
         if response.model.is_empty() {
             response.model = request.model.clone();
         }
