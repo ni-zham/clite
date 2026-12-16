@@ -707,3 +707,34 @@ async fn responses_streams_end_to_end_and_replays_its_output() {
         json!({"type": "function_call_output", "call_id": "call_r1", "output": "b.txt"})
     );
 }
+
+// ── pricing from the live catalog ───────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn catalog_prices_are_cached_and_used() {
+    let catalog = json!({"data": [
+        {"id": "vendor/priced", "context_length": 64000,
+         "pricing": {"prompt": "0.000002", "completion": "0.000008", "input_cache_read": "0.0000002"}},
+        {"id": "vendor/free-form"}
+    ]})
+    .to_string();
+    let script = Script {
+        head: format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            catalog.len()
+        ),
+        pieces: vec![(0, catalog)],
+        stall: false,
+    };
+    let (base, _seen) = serve(script).await;
+    let (_d, paths, config) =
+        home("", &format!("providers:\n  router:\n    base_url: {base}/v1\n    models: [vendor/priced]\n"));
+    let ids = refresh_models(&paths, &config, "router").await.unwrap();
+    assert_eq!(ids, vec!["vendor/priced", "vendor/free-form"]);
+    let p = resolve_model_pricing(&paths, &config, "router", "vendor/priced").unwrap();
+    assert_eq!((p.input_cost_per_million, p.output_cost_per_million), (2.0, 8.0));
+    assert!((p.cache_read_cost_per_million - 0.2).abs() < 1e-9);
+    assert!(resolve_model_pricing(&paths, &config, "router", "vendor/free-form").is_none());
+    let usage = clite_core::Usage { input_tokens: 1_000_000, output_tokens: 1_000_000, ..Default::default() };
+    assert_eq!(estimate_cost(&paths, &config, "router", "vendor/priced", &usage), Some(10.0));
+}

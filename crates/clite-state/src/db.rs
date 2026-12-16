@@ -374,6 +374,20 @@ impl SessionDb {
         Ok(())
     }
 
+    /// `(model calls, estimated cost)` recorded for one session; the cost is None while nobody
+    /// could price it.
+    pub fn session_cost(&self, session_id: &str) -> Result<(u64, Option<f64>)> {
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare_cached("SELECT api_call_count, estimated_cost_usd FROM sessions WHERE id = ?1")?;
+        Ok(stmt
+            .query_row([session_id], |row| {
+                Ok((row.get::<_, Option<i64>>(0)?.unwrap_or(0).max(0) as u64, row.get::<_, Option<f64>>(1)?))
+            })
+            .optional()?
+            .unwrap_or((0, None)))
+    }
+
     /// Add one model call's token counts.
     pub fn add_usage(&self, session_id: &str, usage: &Usage) -> Result<()> {
         self.add_usage_with(session_id, usage, 1, None)

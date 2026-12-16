@@ -8,6 +8,8 @@ use serde_json::{Map, Value, json};
 
 use clite_core::{Config, Paths};
 
+use crate::pricing::ModelPricing;
+
 pub const API_MODE_CHAT_COMPLETIONS: &str = "chat_completions";
 pub const API_MODE_ANTHROPIC: &str = "anthropic_messages";
 pub const API_MODE_RESPONSES: &str = "responses";
@@ -51,6 +53,8 @@ pub struct Profile {
     pub default_model: String,
     /// Exact id or id prefix -> tokens (longest prefix wins).
     pub context_lengths: Vec<(String, u64)>,
+    /// Exact id or id prefix -> rates (longest prefix wins).
+    pub model_pricing: Vec<(String, ModelPricing)>,
     pub default_headers: Vec<(String, String)>,
     pub default_max_tokens: Option<u64>,
     pub max_tokens_param: String,
@@ -81,6 +85,7 @@ impl Profile {
             fallback_models: Vec::new(),
             default_model: String::new(),
             context_lengths: Vec::new(),
+            model_pricing: Vec::new(),
             default_headers: Vec::new(),
             default_max_tokens: None,
             max_tokens_param: "max_tokens".to_string(),
@@ -167,6 +172,18 @@ impl Profile {
             .filter(|(k, _)| model.starts_with(k.as_str()))
             .max_by_key(|(k, _)| k.len())
             .map(|(_, v)| *v)
+    }
+
+    /// Declared rates for `model` (exact id, else longest prefix).
+    pub fn model_pricing(&self, model: &str) -> Option<ModelPricing> {
+        if let Some((_, p)) = self.model_pricing.iter().find(|(k, _)| k == model) {
+            return Some(p.clone());
+        }
+        self.model_pricing
+            .iter()
+            .filter(|(k, _)| model.starts_with(k.as_str()))
+            .max_by_key(|(k, _)| k.len())
+            .map(|(_, p)| p.clone())
     }
 
     /// The wire protocol for `model`, unless the route overrides it. OpenAI's Codex models
@@ -365,6 +382,7 @@ fn builtin() -> Vec<Profile> {
     anthropic.auth_scheme = String::new();
     anthropic.default_max_tokens = Some(32_000);
     anthropic.quirks = Quirks::Anthropic;
+    anthropic.model_pricing = crate::pricing::anthropic_table();
     v.push(anthropic);
 
     let mut azure =

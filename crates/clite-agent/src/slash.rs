@@ -1203,17 +1203,18 @@ fn handle_usage(rt: &Runtime) -> SlashResult {
             }
         ),
     ];
+    lines.push(format!("Model calls:        {} over the life of this session", rt.api_call_total()));
     if usage.prompt_tokens() > 0 {
         lines.push(format!(
             "Cache hit rate:     {}% of prompt tokens",
             (usage.cache_read_tokens as f64 * 100.0 / usage.prompt_tokens() as f64).round()
         ));
     }
-    SlashResult {
-        text: lines.join("\n"),
-        data: serde_json::to_value(usage).unwrap_or(Value::Null),
-        ..Default::default()
-    }
+    let cost = rt.cost_usd();
+    lines.push(format!("Estimated cost:     {}", clite_providers::format_cost(cost)));
+    let mut data = serde_json::to_value(usage).unwrap_or(Value::Null);
+    data["estimated_cost_usd"] = json!(cost);
+    SlashResult { text: lines.join("\n"), data, ..Default::default() }
 }
 
 fn handle_tasks(rt: &Runtime) -> SlashResult {

@@ -548,10 +548,13 @@ fn session_usage(server: &RpcServer, params: Value) -> Outcome {
     let session = session(server, "session.usage", params)?;
     let usage = session.runtime.usage();
     let info = session.info();
+    let cost = session.runtime.cost_usd();
+    let mut usage = crate::session::usage_totals(&usage);
+    usage["estimated_cost_usd"] = json!(cost);
     Ok(json!({
-        "usage": crate::session::usage_totals(&usage),
+        "usage": usage,
         "context": info["context"],
-        "estimated_cost_usd": Value::Null,
+        "estimated_cost_usd": cost,
     }))
 }
 

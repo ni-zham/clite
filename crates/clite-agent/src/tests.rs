@@ -1326,3 +1326,39 @@ async fn rollback_undoes_the_file_tools_turn_by_turn() {
     assert!(!file.exists());
     assert_eq!(rt.slash("/rollback").await.text, crate::slash::NO_CHECKPOINTS);
 }
+
+#[tokio::test]
+async fn usage_reports_the_estimated_cost_and_keeps_it_across_resume() {
+    let h = harness();
+    // USD per million tokens: each scripted reply reads 100 tokens and writes 10.
+    let priced = format!("{QUIET}pricing:\n  overrides:\n    test-model: {{input: 1.0, output: 10.0}}\n");
+    let provider = Scripted::named("test", vec![Step::Reply(text("one"))], Some("two"));
+    let rt = h.runtime(&priced, provider);
+    rt.run_turn("hello".into(), EventSink::none()).await.unwrap();
+    let after_one = rt.cost_usd().unwrap();
+    assert!(after_one >= 0.0002 - 1e-12, "{after_one}");
+    let report = rt.run_turn_report("again".into(), EventSink::none()).await.unwrap();
+    assert!((report.cost_usd.unwrap() - 0.0002).abs() < 1e-12, "{report:?}");
+    let total = rt.cost_usd().unwrap();
+    let r = rt.slash("/usage").await;
+    assert!(
+        r.text.contains(&format!("Estimated cost:     {}", clite_providers::format_cost(Some(total)))),
+        "{}",
+        r.text
+    );
+    assert!(r.text.contains("Model calls:"), "{}", r.text);
+    assert!((r.data["estimated_cost_usd"].as_f64().unwrap() - total).abs() < 1e-12);
+
+    let first = rt.session_id();
+    rt.slash("/new").await;
+    assert_eq!(rt.cost_usd(), None);
+    rt.slash(&format!("/resume {first}")).await;
+    assert!((rt.cost_usd().unwrap() - total).abs() < 1e-12);
+
+    // An unpriced model: the cost is unknown, never zero.
+    let h2 = harness();
+    let rt2 = h2.runtime(QUIET, Scripted::named("test", vec![Step::Reply(text("x"))], None));
+    rt2.run_turn("hello".into(), EventSink::none()).await.unwrap();
+    assert_eq!(rt2.cost_usd(), None);
+    assert!(rt2.slash("/usage").await.text.contains("Estimated cost:     unknown"));
+}

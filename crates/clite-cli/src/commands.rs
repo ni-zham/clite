@@ -65,12 +65,14 @@ pub fn sessions(paths: &Paths, action: SessionsCommand) -> anyhow::Result<i32> {
             }
             for row in rows {
                 let at = if row.updated_at > 0.0 { row.updated_at } else { row.created_at };
+                let cost = db.session_cost(&row.id).ok().and_then(|(_, c)| c);
                 println!(
-                    "{}  {}  {:<8} {:>4} msgs  {:<24} {}{}",
+                    "{}  {}  {:<8} {:>4} msgs  {:>10}  {:<24} {}{}",
                     row.id,
                     when(at),
                     row.source,
                     row.message_count,
+                    clite_providers::format_cost(cost),
                     clip(&row.model, 24),
                     row.title,
                     if row.pinned { "  [pinned]" } else { "" }

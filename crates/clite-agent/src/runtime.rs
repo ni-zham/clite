@@ -527,6 +527,9 @@ impl Runtime {
             total.error = last.error.clone();
             total.exit_reason = last.exit_reason.clone();
             total.usage.add(&last.usage);
+            if let Some(c) = last.cost_usd {
+                total.cost_usd = Some(total.cost_usd.unwrap_or(0.0) + c);
+            }
             total.iterations += last.iterations;
             total.api_calls += last.api_calls;
         }
@@ -578,6 +581,14 @@ impl Runtime {
     }
     pub fn usage(&self) -> Usage {
         self.agent().usage()
+    }
+    /// Estimated cost of the session so far (None: nothing could be priced).
+    pub fn cost_usd(&self) -> Option<f64> {
+        self.agent().cost_usd()
+    }
+    /// Model calls over the life of the session.
+    pub fn api_call_total(&self) -> u64 {
+        self.agent().api_call_total()
     }
     pub fn context_usage(&self) -> ContextUsage {
         let agent = self.agent();

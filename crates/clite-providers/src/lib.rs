@@ -22,6 +22,7 @@ pub mod endpoint;
 pub mod errors;
 pub mod http;
 pub mod mock;
+pub mod pricing;
 pub mod registry;
 pub mod responses;
 pub mod sse;
@@ -29,6 +30,7 @@ pub mod wire;
 
 pub use endpoint::Endpoint;
 pub use mock::MockProvider;
+pub use pricing::{ModelPricing, estimate_cost, format_cost, resolve_model_pricing};
 pub use registry::{
     API_MODE_ANTHROPIC, API_MODE_CHAT_COMPLETIONS, API_MODE_MOCK, API_MODE_RESPONSES, Profile, get_profile,
     list_profiles,
@@ -428,6 +430,17 @@ fn cached_catalog(home: &std::path::Path, provider: &str) -> Option<Vec<(String,
     )
 }
 
+/// Rates the provider's cached live catalog reports for `model` (OpenRouter prices its list).
+pub fn cached_model_pricing(home: &std::path::Path, provider: &str, model: &str) -> Option<ModelPricing> {
+    let text = std::fs::read_to_string(cache_file(home, provider)).ok()?;
+    let data: Value = serde_json::from_str(&text).ok()?;
+    data.get("models")?
+        .as_array()?
+        .iter()
+        .find(|m| m.get("id").and_then(Value::as_str) == Some(model))
+        .and_then(|m| m.get("pricing")?.as_object().map(ModelPricing::from_map))
+}
+
 /// Models for `provider`: the cached live catalog when there is one, else the profile's list.
 /// Never touches the network (call [`refresh_models`] for that).
 pub fn list_models(paths: &Paths, config: &Config, provider: &str) -> Vec<String> {
@@ -473,20 +486,25 @@ pub async fn refresh_models(paths: &Paths, config: &Config, provider: &str) -> a
         .unwrap_or_default();
     let mut models = Vec::new();
     for entry in entries {
-        let (id, ctx, name) = match &entry {
-            Value::String(s) => (s.clone(), None, String::new()),
+        let (id, ctx, name, pricing) = match &entry {
+            Value::String(s) => (s.clone(), None, String::new(), None),
             Value::Object(m) => {
                 let id = m.get("id").or_else(|| m.get("name")).and_then(Value::as_str).unwrap_or("");
                 let ctx =
                     CONTEXT_KEYS.iter().find_map(|k| m.get(*k).and_then(Value::as_f64)).map(|v| v as u64);
                 let name =
                     m.get("display_name").or_else(|| m.get("name")).and_then(Value::as_str).unwrap_or("");
-                (id.trim_start_matches("models/").to_string(), ctx, name.to_string())
+                let pricing = m.get("pricing").and_then(Value::as_object).map(ModelPricing::from_map);
+                (id.trim_start_matches("models/").to_string(), ctx, name.to_string(), pricing)
             }
             _ => continue,
         };
         if !id.is_empty() {
-            models.push(json!({"id": id, "context_length": ctx, "name": name}));
+            let mut model = json!({"id": id, "context_length": ctx, "name": name});
+            if let Some(p) = pricing {
+                model["pricing"] = serde_json::to_value(p).unwrap_or(Value::Null);
+            }
+            models.push(model);
         }
     }
     if models.is_empty() {
