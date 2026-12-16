@@ -738,3 +738,60 @@ async fn catalog_prices_are_cached_and_used() {
     let usage = clite_core::Usage { input_tokens: 1_000_000, output_tokens: 1_000_000, ..Default::default() };
     assert_eq!(estimate_cost(&paths, &config, "router", "vendor/priced", &usage), Some(10.0));
 }
+
+// ── OAuth credentials ───────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_oauth_login_is_the_credential_and_is_refreshed_before_use() {
+    use axum::routing::post;
+    // The token endpoint: answers every refresh with a new access token.
+    let refreshes = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = refreshes.clone();
+    let app = axum::Router::new().route(
+        "/token",
+        post(move |body: String| {
+            let log = log.clone();
+            async move {
+                log.lock().unwrap().push(body);
+                axum::Json(json!({"access_token": "fake-access-new", "expires_in": 3600}))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth_base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let (base, seen) = serve(sse_script(
+        &[json!({"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]})],
+        true,
+    ))
+    .await;
+    let (_d, paths, config) = home(
+        "",
+        &format!(
+            "providers:\n  lab:\n    base_url: {base}/v1\n    api_key_env: LAB_KEY_NOT_SET\n    models: [m-1]\n    oauth:\n      flow: device_code\n      client_id: clite-test\n      token_url: {auth_base}/token\n      device_code_url: {auth_base}/device\n      scopes: models offline\n"
+        ),
+    );
+    let profile = get_profile("lab", &config).unwrap();
+    assert!(profile.supports_oauth());
+    assert_eq!(profile.oauth.as_ref().unwrap().scopes, vec!["models", "offline"]);
+    // Not logged in: the error says how to log in.
+    let err = resolve_route(&paths, &config, Some("lab"), None).unwrap_err().to_string();
+    assert!(err.contains("clite-rust auth login lab"), "{err}");
+    assert!(!profile.is_configured(&paths));
+
+    let mut tokens = serde_json::Map::new();
+    tokens.insert("access_token".into(), json!("fake-access-old"));
+    tokens.insert("refresh_token".into(), json!("fake-refresh"));
+    tokens.insert("expires_at".into(), json!(1.0)); // long expired, but refreshable
+    oauth::save_provider_tokens(&paths.home, "lab", tokens).unwrap();
+    assert!(profile.is_configured(&paths));
+    let route = resolve_route(&paths, &config, Some("lab"), None).unwrap();
+    let provider = build_provider(&paths, &config, &route).unwrap();
+    let (r, _) = complete(provider.as_ref(), &chat_request(vec![Message::user("hi")])).await;
+    assert_eq!(r.unwrap().content.as_deref(), Some("hi"));
+    assert_eq!(seen.lock().unwrap()[0].header("authorization").as_deref(), Some("Bearer fake-access-new"));
+    assert!(refreshes.lock().unwrap()[0].contains("grant_type=refresh_token"));
+    assert_eq!(oauth::stored_token(&paths.home, "lab"), Some(("fake-access-new".into(), false)));
+}

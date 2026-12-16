@@ -22,6 +22,7 @@ pub mod endpoint;
 pub mod errors;
 pub mod http;
 pub mod mock;
+pub mod oauth;
 pub mod pricing;
 pub mod registry;
 pub mod responses;
@@ -116,14 +117,31 @@ fn home_hint(paths: &Paths) -> String {
 /// The credential for `profile` at `base_url`, or a message saying which variable to set.
 /// A vendor key stays on its own scheme, host and port; another endpoint needs an explicitly
 /// named variable (`model.api_key_env`).
+/// Where a route's credential came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialSource {
+    None,
+    Key,
+    OAuth,
+}
+
 fn credential(
     paths: &Paths,
     profile: &Profile,
     base_url: &str,
     override_env: &str,
 ) -> Result<String, String> {
+    credential_with_source(paths, profile, base_url, override_env).map(|(k, _)| k)
+}
+
+fn credential_with_source(
+    paths: &Paths,
+    profile: &Profile,
+    base_url: &str,
+    override_env: &str,
+) -> Result<(String, CredentialSource), String> {
     if profile.auth_none {
-        return Ok(String::new());
+        return Ok((String::new(), CredentialSource::None));
     }
     let native = profile.resolve_base_url(paths);
     let vendor = if profile.base_url.is_empty() { native } else { profile.base_url.clone() };
@@ -136,7 +154,15 @@ fn credential(
         Vec::new()
     };
     if let Some((_, key)) = profile.find_key(paths, &env_vars) {
-        return Ok(key);
+        return Ok((key, CredentialSource::Key));
+    }
+    // A logged-in OAuth token, on the provider's own origin. One that needs a refresh is
+    // refreshed right before the request that uses it.
+    if (same_origin || !override_env.is_empty())
+        && profile.supports_oauth()
+        && let Some((token, _)) = oauth::stored_token(&paths.home, &profile.name)
+    {
+        return Ok((token, CredentialSource::OAuth));
     }
     let names = if !override_env.is_empty() {
         override_env.to_string()
@@ -150,8 +176,13 @@ fn credential(
     } else {
         " (the provider's own key is not sent to a different host; set model.api_key_env)"
     };
+    let login = if profile.supports_oauth() {
+        format!(" (or run `clite-rust auth login {}`)", profile.name)
+    } else {
+        String::new()
+    };
     Err(format!(
-        "Provider '{}' needs {names} in .env{hint}. Put it in {} or the environment, or run with `--provider mock` to try clite-rust offline.",
+        "Provider '{}' needs {names} in .env{hint}{login}. Put it in {} or the environment, or run with `--provider mock` to try clite-rust offline.",
         profile.display_name,
         home_hint(paths)
     ))
@@ -322,7 +353,23 @@ impl Provider for HttpProvider {
             request
         };
         let mut taken: HashSet<String> = wire::history_ids(&request.messages);
-        let http_request = self.build_request(request, true)?;
+        let mut http_request = self.build_request(request, true)?;
+        if let Some(home) = &self.endpoint.oauth_home {
+            let profile = &self.endpoint.profile;
+            let token = oauth::valid_token(home, profile).await.ok_or_else(|| {
+                ProviderError::Config(format!(
+                    "The OAuth login for {} expired. Run `clite-rust auth login {}`.",
+                    profile.display_name, profile.name
+                ))
+            })?;
+            if token != self.endpoint.api_key {
+                http::set_header(
+                    &mut http_request,
+                    &profile.auth_header,
+                    format!("{} {token}", profile.auth_scheme).trim(),
+                );
+            }
+        }
         let mut acc: Box<dyn http::Accumulator> = match self.endpoint.api_mode.as_str() {
             API_MODE_ANTHROPIC => Box::new(anthropic::AnthropicAccumulator::new(&request.model)),
             API_MODE_RESPONSES => Box::new(responses::ResponsesAccumulator::new(&request.model)),
@@ -369,8 +416,12 @@ pub fn build_provider(paths: &Paths, config: &Config, route: &Route) -> anyhow::
     let section = model_section(config);
     let applies = config_owner(paths, config, &section).is_some_and(|o| o.name == profile.name);
     let override_env = if applies { section.api_key_env.as_str() } else { "" };
-    let api_key = credential(paths, &profile, &route.base_url, override_env).map_err(anyhow::Error::msg)?;
+    let (api_key, source) =
+        credential_with_source(paths, &profile, &route.base_url, override_env).map_err(anyhow::Error::msg)?;
     let mut endpoint = Endpoint::new(profile, &route.model, &route.base_url, &api_key);
+    if source == CredentialSource::OAuth {
+        endpoint.oauth_home = Some(paths.home.clone());
+    }
     endpoint.api_mode = route.api_mode.clone();
     endpoint.provider = route.provider.clone();
     endpoint.config_max_tokens =

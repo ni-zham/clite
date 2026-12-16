@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 
 use clite_core::{Config, Paths};
 
+use crate::oauth::{OAuthConfig, OAuthStyle};
 use crate::pricing::ModelPricing;
 
 pub const API_MODE_CHAT_COMPLETIONS: &str = "chat_completions";
@@ -59,6 +60,8 @@ pub struct Profile {
     pub default_max_tokens: Option<u64>,
     pub max_tokens_param: String,
     pub quirks: Quirks,
+    /// OAuth login (`clite-rust auth login NAME`), when the provider offers one.
+    pub oauth: Option<OAuthConfig>,
     /// Defined under `providers:` in config.yaml.
     pub from_config: bool,
 }
@@ -90,6 +93,7 @@ impl Profile {
             default_max_tokens: None,
             max_tokens_param: "max_tokens".to_string(),
             quirks: Quirks::Plain,
+            oauth: None,
             from_config: false,
         }
     }
@@ -159,7 +163,14 @@ impl Profile {
 
     /// True when the provider can be used without asking the user for anything.
     pub fn is_configured(&self, paths: &Paths) -> bool {
-        self.auth_none || self.find_key(paths, &self.env_vars).is_some()
+        self.auth_none
+            || self.find_key(paths, &self.env_vars).is_some()
+            || (self.supports_oauth() && crate::oauth::stored_token(&paths.home, &self.name).is_some())
+    }
+
+    /// True when this provider can authenticate with an OAuth login.
+    pub fn supports_oauth(&self) -> bool {
+        self.oauth.as_ref().is_some_and(OAuthConfig::usable)
     }
 
     /// Context window for `model` from the profile (exact id, else longest prefix).
@@ -501,6 +512,14 @@ fn builtin() -> Vec<Profile> {
     openrouter.default_headers =
         vec![("HTTP-Referer".into(), "https://github.com/".into()), ("X-Title".into(), "C-lite".into())];
     openrouter.quirks = Quirks::OpenRouter;
+    openrouter.oauth = Some(OAuthConfig {
+        flow: "pkce".into(),
+        authorize_url: "https://openrouter.ai/auth".into(),
+        token_url: "https://openrouter.ai/api/v1/auth/keys".into(),
+        redirect_path: "/callback".into(),
+        style: OAuthStyle::OpenRouter,
+        ..OAuthConfig::default()
+    });
     v.push(openrouter);
     v.push(
         Profile::new("together", "Together", "Together API")
@@ -596,10 +615,40 @@ fn config_layer(config: &Config) -> Vec<Profile> {
             spec.get("supports_model_listing").and_then(Value::as_bool).unwrap_or(true);
         p.auto_select = false;
         p.grouped_models = spec.get("grouped_models").and_then(Value::as_bool).unwrap_or(false);
+        if let Some(Value::Object(o)) = spec.get("oauth") {
+            p.oauth = Some(oauth_from_config(o));
+            p.auth_none = false; // the OAuth login is the credential
+        }
         p.from_config = true;
         out.push(p);
     }
     out
+}
+
+/// An `oauth:` block of a config provider (clite-rust has no provider plugins, so this is
+/// where a provider with its own OAuth app is declared). Secrets stay out of config.yaml: a
+/// confidential client names the variable that holds its secret (`client_secret_env`).
+fn oauth_from_config(o: &Map<String, Value>) -> OAuthConfig {
+    let s = |k: &str| as_str(o.get(k));
+    let scopes = match o.get("scopes") {
+        Some(Value::Array(list)) => list.iter().map(|v| as_str(Some(v))).filter(|v| !v.is_empty()).collect(),
+        Some(Value::String(text)) => text.split_whitespace().map(str::to_string).collect(),
+        _ => Vec::new(),
+    };
+    OAuthConfig {
+        flow: s("flow"),
+        client_id: s("client_id"),
+        client_secret: String::new(),
+        client_secret_env: s("client_secret_env"),
+        authorize_url: s("authorize_url"),
+        token_url: s("token_url"),
+        device_code_url: s("device_code_url"),
+        scopes,
+        redirect_path: s("redirect_path"),
+        callback_port: o.get("callback_port").and_then(Value::as_u64).unwrap_or(0).min(65535) as u16,
+        audience: s("audience"),
+        style: OAuthStyle::Standard,
+    }
 }
 
 /// Every known provider: bundled first, then config providers (a config name replaces a

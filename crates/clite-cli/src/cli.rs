@@ -76,6 +76,11 @@ pub enum Command {
     },
     /// List providers and whether they are configured.
     Providers,
+    /// Log in to, inspect or log out of OAuth model providers (tokens in <home>/auth.json).
+    Auth {
+        #[command(subcommand)]
+        action: Option<AuthAction>,
+    },
     /// Check the installation.
     Doctor,
     /// Speak JSON-RPC on stdin and stdout, one message per line (the terminal UI and other
@@ -108,6 +113,28 @@ pub enum Command {
         #[arg(long)]
         no_open: bool,
     },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum AuthAction {
+    /// Authenticate with an OAuth provider (e.g. openrouter).
+    Login {
+        provider: String,
+        /// OAuth flow: pkce or device_code (default: the provider's).
+        #[arg(long, value_parser = ["pkce", "device_code", "device-code"])]
+        flow: Option<String>,
+        /// Do not open a browser; print the address instead.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Show which providers are logged in.
+    Status {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Forget a provider's OAuth tokens.
+    Logout { provider: String },
 }
 
 #[derive(Debug, Clone, clap::Args, Default)]

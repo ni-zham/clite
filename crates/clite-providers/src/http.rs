@@ -34,6 +34,12 @@ impl HttpRequest {
     }
 }
 
+/// Replace (or add) one header.
+pub fn set_header(request: &mut HttpRequest, name: &str, value: &str) {
+    request.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+    request.headers.push((name.to_string(), value.to_string()));
+}
+
 /// Turns one wire protocol's events into a normalised response.
 pub trait Accumulator: Send {
     /// Consume one SSE event. `Ok(false)` when the stream is finished.

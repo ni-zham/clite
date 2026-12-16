@@ -128,3 +128,92 @@ fn config_model_providers_and_doctor() {
     let version = stdout(&home.run(&["--version"]));
     assert!(version.starts_with("clite-rust "), "{version}");
 }
+
+/// A tiny OAuth server on 127.0.0.1: `/device` hands out a code, `/token` grants a token.
+fn fake_oauth_server() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some(pos) = text.find("\r\n\r\n") {
+                    let len = text[..pos]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let head = String::from_utf8_lossy(&buf).to_string();
+            let body = if head.starts_with("POST /device") {
+                r#"{"device_code": "dev-1", "user_code": "TEST-CODE", "verification_uri": "https://example.invalid/activate", "interval": 0, "expires_in": 30}"#
+            } else {
+                r#"{"access_token": "fake-cli-token", "expires_in": 3600, "refresh_token": "fake-cli-refresh"}"#
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    base
+}
+
+#[test]
+fn auth_login_status_and_logout() {
+    let home = Home::new();
+    let out = home.run(&["auth"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("No OAuth providers authenticated."));
+
+    let out = home.run(&["auth", "login", "nope"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("Unknown provider 'nope'"), "{}", stderr(&out));
+    let out = home.run(&["auth", "login", "deepseek", "--no-browser"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("does not support OAuth"), "{}", stderr(&out));
+
+    let base = fake_oauth_server();
+    let config = format!(
+        "providers:\n  lab:\n    base_url: {base}/v1\n    models: [m-1]\n    oauth:\n      flow: device_code\n      client_id: clite-test\n      token_url: {base}/token\n      device_code_url: {base}/device\n"
+    );
+    std::fs::create_dir_all(home.dir.path().join("home")).unwrap();
+    std::fs::write(home.dir.path().join("home/config.yaml"), config).unwrap();
+    let out = home.run(&["auth", "login", "lab", "--no-browser"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("Enter code: TEST-CODE"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("Successfully authenticated with lab!"));
+    let stored = std::fs::read_to_string(home.dir.path().join("home/auth.json")).unwrap();
+    assert!(stored.contains("fake-cli-token"));
+
+    let out = home.run(&["auth", "status"]);
+    assert!(stdout(&out).contains("lab: logged in (refresh token available)"), "{}", stdout(&out));
+    let out = home.run(&["auth", "status", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["lab"]["expired"], false);
+    // The login is the provider's credential.
+    let out = home.run(&["providers"]);
+    assert!(out.status.success());
+
+    let out = home.run(&["auth", "logout", "lab"]);
+    assert!(stdout(&out).contains("Logged out from lab."));
+    let out = home.run(&["auth", "logout", "lab"]);
+    assert!(stdout(&out).contains("was not logged in"));
+}

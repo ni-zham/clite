@@ -1,5 +1,6 @@
 //! `clite-rust`: the command line of C-lite (Rust).
 
+mod auth;
 mod cli;
 mod commands;
 mod gateway;
@@ -81,6 +82,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(Command::Sessions(action)) => commands::sessions(&paths, action),
         Some(Command::Model { name }) => commands::model(&paths, &config, &global, name),
         Some(Command::Providers) => Ok(commands::providers(&paths, &config)),
+        Some(Command::Auth { action }) => auth::command(&paths, &config, action).await,
         Some(Command::Chat(args)) => chat(paths, config, &global, args, false).await,
         Some(Command::Rpc { platform }) => {
             let mut factory = clite_rpc::hub::DefaultFactory::new(paths.clone());
