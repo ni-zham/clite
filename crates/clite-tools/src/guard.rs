@@ -21,6 +21,18 @@ pub(crate) trait GateHooks: Send + Sync {
     fn check_file_read(&self, path: &Path, ctx: &ToolContext) -> Result<(), String>;
     fn redact(&self, text: &str) -> String;
     fn scrubbed_env(&self, ctx: &ToolContext) -> Vec<(String, String)>;
+    /// An action the tool classified itself (router commands). The real gate in tests too:
+    /// the classification is what those tests check.
+    async fn check_action(
+        &self,
+        action: &str,
+        tool_name: &str,
+        matches: Vec<gate::DangerMatch>,
+        strict: bool,
+        ctx: &ToolContext,
+    ) -> GateDecision {
+        gate::check_tool_action(action, tool_name, matches, strict, ctx).await
+    }
 }
 
 /// The real gate.
@@ -98,6 +110,16 @@ pub(crate) fn redact(text: &str) -> String {
 
 pub(crate) fn scrubbed_env(ctx: &ToolContext) -> Vec<(String, String)> {
     hooks().scrubbed_env(ctx)
+}
+
+pub(crate) async fn check_action(
+    action: &str,
+    tool_name: &str,
+    matches: Vec<gate::DangerMatch>,
+    strict: bool,
+    ctx: &ToolContext,
+) -> GateDecision {
+    hooks().check_action(action, tool_name, matches, strict, ctx).await
 }
 
 /// The text the model reads for a refused file operation: the gate's own sentence when it

@@ -100,6 +100,11 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<GatewayAction>,
     },
+    /// List the configured MikroTik routers, or check that one answers and accepts the login.
+    Mikrotik {
+        #[command(subcommand)]
+        action: Option<MikrotikAction>,
+    },
     /// Run the server and open the web dashboard.
     Dashboard {
         #[command(flatten)]
@@ -159,6 +164,17 @@ pub enum GatewayAction {
     Pair {
         #[command(subcommand)]
         action: Option<PairAction>,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum MikrotikAction {
+    /// Show the routers in mikrotik.routers and whether their passwords are set (the default).
+    List,
+    /// Connect, log in and read the identity and version (changes nothing).
+    Test {
+        /// Router name (optional when there is one, or a default_router).
+        router: Option<String>,
     },
 }
 

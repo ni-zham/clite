@@ -29,6 +29,7 @@
 //! and with the spellings a shell ignores undone. What it cannot read before the run is asked
 //! about rather than waved through.
 
+mod actions;
 mod env;
 mod file_safety;
 mod modes;
@@ -56,6 +57,7 @@ use python::{PythonReading, read_python};
 use self_access::{NEVER_REMEMBERED, detect_self_access, runs_core_changing_cli};
 use shell::{fnmatchcase, guard_parse_limits, readings};
 
+pub use actions::check_tool_action;
 pub use modes::{command_touches_protected, parse_review, plan_allows_command, protected_path};
 pub use redact::{register_credential_value, unregister_credential_value};
 

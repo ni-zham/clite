@@ -150,6 +150,13 @@ pub const TOOLSETS: &[ToolsetSpec] = &[
         tools: &["send_message", "send_file", "text_to_speech"],
         includes: &[],
     },
+    // Not in any platform toolset: enable it with `toolsets: [..., mikrotik]`.
+    ToolsetSpec {
+        name: "mikrotik",
+        description: "Run RouterOS commands on configured MikroTik routers (API or REST)",
+        tools: &["mikrotik"],
+        includes: &[],
+    },
     ToolsetSpec {
         name: "clite-cli",
         description: "Everything, for the interactive terminal",

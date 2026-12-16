@@ -2,13 +2,14 @@
 //!
 //! Built-in tools (port of C-lite's `tools/builtin/*`): `read_file`, `write_file`, `patch`,
 //! `search_files`, `terminal`, `process`, `execute_code`, `todo`, `clarify`, `delegate_task`,
-//! `web_fetch`, `web_search`, `skills_list`, `skill_view`. Each one reaches the approval gate
-//! (`gate`) through `guard`.
+//! `web_fetch`, `web_search`, `skills_list`, `skill_view`, and `mikrotik` (off until its toolset
+//! is enabled). Each one reaches the approval gate (`gate`) through `guard`.
 
 pub mod checkpoints;
 pub mod env;
 pub mod gate;
 mod guard;
+pub mod mikrotik;
 pub mod patching;
 pub mod tools;
 pub mod toolsets;
@@ -45,6 +46,7 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(skills::SkillViewTool),
         Arc::new(messaging::SendMessageTool),
         Arc::new(messaging::SendFileTool),
+        Arc::new(crate::mikrotik::MikrotikTool),
     ]
 }
 

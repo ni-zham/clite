@@ -107,11 +107,48 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(Command::Dashboard { options, no_open }) => {
             serve(paths, config, &global, options, !no_open).await
         }
+        Some(Command::Mikrotik { action }) => Ok(mikrotik(&paths, &config, action).await),
         None => {
             let args = ChatArgs { query: cli.query, ..ChatArgs::default() };
             chat(paths, config, &global, args, true).await
         }
         Some(Command::Doctor) | Some(Command::Config { .. }) => unreachable!("handled above"),
+    }
+}
+
+/// `clite-rust mikrotik list|test`.
+async fn mikrotik(paths: &Paths, config: &Config, action: Option<cli::MikrotikAction>) -> i32 {
+    match action.unwrap_or(cli::MikrotikAction::List) {
+        cli::MikrotikAction::List => {
+            let lines = clite_tools::mikrotik::describe_routers(paths, config);
+            if lines.is_empty() {
+                println!(
+                    "No routers are configured (mikrotik.routers in {}).",
+                    paths.config_file().display()
+                );
+            }
+            for line in lines {
+                println!("{line}");
+            }
+            if !config.get_list("toolsets").iter().any(|t| t == "mikrotik" || t == "all" || t == "*") {
+                println!(
+                    "The mikrotik toolset is not enabled; add it to `toolsets` to let the agent use it."
+                );
+            }
+            0
+        }
+        cli::MikrotikAction::Test { router } => {
+            match clite_tools::mikrotik::test_router(paths, config, router.as_deref()).await {
+                Ok(report) => {
+                    println!("{report}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("clite-rust: {e}");
+                    1
+                }
+            }
+        }
     }
 }
 
@@ -404,6 +441,21 @@ mod tests {
         assert!(matches!(parse(&["model", "openai:gpt-x"]).command, Some(Command::Model { name: Some(_) })));
         assert!(matches!(parse(&["providers"]).command, Some(Command::Providers)));
         assert!(matches!(parse(&["doctor"]).command, Some(Command::Doctor)));
+    }
+
+    #[test]
+    fn mikrotik_commands() {
+        assert!(matches!(parse(&["mikrotik"]).command, Some(Command::Mikrotik { action: None })));
+        assert!(matches!(
+            parse(&["mikrotik", "list"]).command,
+            Some(Command::Mikrotik { action: Some(cli::MikrotikAction::List) })
+        ));
+        match parse(&["mikrotik", "test", "office"]).command {
+            Some(Command::Mikrotik { action: Some(cli::MikrotikAction::Test { router }) }) => {
+                assert_eq!(router.as_deref(), Some("office"))
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
