@@ -30,7 +30,9 @@ use serde_json::Value;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::controls::{APPROVAL_PREFIX, approval_keyboard, copy_keyboard};
+use crate::controls::{
+    APPROVAL_PREFIX, MODEL_PICKER_PREFIX, REASONING_PICKER_PREFIX, approval_keyboard, copy_keyboard,
+};
 use crate::event::{CallbackEvent, ChatType, Inbound, Keyboard, MessageEvent, SessionSource};
 use crate::live::{
     DEFAULT_MIN_EDIT_INTERVAL, DEFAULT_MIN_FIRST_SHOW, Progress, Stream, start_typing, tool_line,
@@ -177,6 +179,8 @@ pub struct Runner {
     pub home_channels: HomeChannels,
     pub pairing: PairingStore,
     prompts: Mutex<HashMap<String, Prompt>>,
+    /// The open `/model` and `/reasoning` pickers (see [`crate::pickers`]).
+    pub(crate) pickers: crate::pickers::Pickers,
     next_pending: AtomicU64,
     accepting: AtomicBool,
     running: AtomicBool,
@@ -207,6 +211,7 @@ impl Runner {
             home_channels: HomeChannels::new(&home),
             pairing: PairingStore::new(&home),
             prompts: Mutex::new(HashMap::new()),
+            pickers: crate::pickers::Pickers::default(),
             next_pending: AtomicU64::new(1),
             accepting: AtomicBool::new(true),
             running: AtomicBool::new(false),
@@ -692,7 +697,7 @@ impl Runner {
         text: &str,
         reply_to: Option<String>,
     ) -> Option<String> {
-        let (name, _args) = clite_agent::slash::split_command(text);
+        let (name, args) = clite_agent::slash::split_command(text);
         let source = &event.source;
         match name.as_str() {
             "approve" | "deny" => {
@@ -739,6 +744,17 @@ impl Runner {
                     None,
                 )
                 .await;
+                return None;
+            }
+        }
+        // An argument-less /model or /reasoning gets buttons where the platform shows them.
+        if args.trim().is_empty() && !session.busy() {
+            let offered = match info.map(|i| i.name) {
+                Some("model") => self.offer_model_picker(session).await,
+                Some("reasoning") => self.offer_reasoning_picker(session).await,
+                _ => false,
+            };
+            if offered {
                 return None;
             }
         }
@@ -990,7 +1006,7 @@ impl Runner {
 
     // ── questions a turn waits on ────────────────────────────────────────────────────────
 
-    async fn current_session(&self, key: &str) -> Option<Arc<GatewaySession>> {
+    pub(crate) async fn current_session(&self, key: &str) -> Option<Arc<GatewaySession>> {
         self.sessions.lock().await.get(key).cloned()
     }
 
@@ -1141,6 +1157,14 @@ impl Runner {
     /// A button press. Only an approval press is handled in this phase; the others answer
     /// that they are not supported.
     async fn handle_callback(&self, event: CallbackEvent) {
+        if event.data.starts_with(&format!("{MODEL_PICKER_PREFIX}:")) {
+            self.model_picker_callback(&event).await;
+            return;
+        }
+        if event.data.starts_with(&format!("{REASONING_PICKER_PREFIX}:")) {
+            self.reasoning_picker_callback(&event).await;
+            return;
+        }
         let Some(adapter) = self.adapter(&event.source.platform) else { return };
         if !event.data.starts_with(&format!("{APPROVAL_PREFIX}:")) {
             adapter.answer_callback(&event.callback_id, "Unsupported action.").await;

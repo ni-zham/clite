@@ -526,6 +526,10 @@ impl Platform for SlackAdapter {
     fn max_message_length(&self) -> usize {
         MAX_MESSAGE_LENGTH
     }
+    /// Slack caps a button text at 75 characters; counting bytes stays within it.
+    fn max_button_label_bytes(&self) -> Option<usize> {
+        Some(75)
+    }
     fn allowed_users(&self) -> HashSet<String> {
         self.allowed.clone()
     }
