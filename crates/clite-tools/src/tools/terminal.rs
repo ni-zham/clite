@@ -7,6 +7,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::env::{self, ExecOptions};
+use crate::environments::{self, Remote};
 use crate::guard;
 use crate::util::{arg_bool, arg_int, arg_nonempty, error, error_with};
 
@@ -70,12 +71,38 @@ impl Tool for TerminalTool {
             "required": ["command"],
         })
     }
+    /// Offer the `host` argument, naming each machine, when the `hosts` inventory has any.
+    fn parameters_for(&self, config: &Config) -> Value {
+        let mut schema = self.parameters();
+        let hosts = environments::inventory(config);
+        if !hosts.is_empty() {
+            let lines: Vec<String> = hosts.iter().map(|h| h.line()).collect();
+            schema["properties"]["host"] = json!({
+                "type": "string",
+                "enum": environments::hosts::names(config),
+                "description": format!(
+                    "Run the command on this machine over SSH instead of here. The machines you can reach:\n{}",
+                    lines.join("\n")
+                ),
+            });
+        }
+        schema
+    }
     async fn call(&self, args: Value, ctx: &ToolContext) -> String {
         let command = match args.get("command") {
             Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
             _ => return error("command is required"),
         };
         let workdir = arg_nonempty(&args, "workdir");
+        let remote = match arg_nonempty(&args, "host") {
+            Some(host) => environments::host_environment(ctx, &host).map(Some),
+            None => environments::environment_for(ctx),
+        };
+        match remote {
+            Err(message) => return error(message),
+            Ok(Some(environment)) => return remote_call(&environment, &command, workdir, &args, ctx).await,
+            Ok(None) => {}
+        }
         let key = env::task_key(ctx);
         let cwd = match &workdir {
             Some(w) => env::resolve_path(ctx, w),
@@ -123,4 +150,63 @@ impl Tool for TerminalTool {
         }
         payload.to_string()
     }
+}
+
+/// The terminal on a container or a remote host: the same gate, background processes through
+/// the client, the same result shape.
+async fn remote_call(
+    environment: &std::sync::Arc<Remote>,
+    command: &str,
+    workdir: Option<String>,
+    args: &Value,
+    ctx: &ToolContext,
+) -> String {
+    let cwd = match &workdir {
+        Some(w) => match environment.resolve_path(w) {
+            Ok(p) => p,
+            Err(message) => return error(message),
+        },
+        None => environment.cwd(),
+    };
+    // The gate sees the command and where it will run, as it does for a local command.
+    let decision = guard::check_command(command, std::path::Path::new(&cwd), false, ctx).await;
+    if !decision.approved {
+        return error_with(decision.reason, json!({"status": "blocked"}));
+    }
+
+    if arg_bool(args, "background") {
+        let env2 = environment.clone();
+        let (command2, cwd2, key) = (command.to_string(), cwd.clone(), env::task_key(ctx));
+        let started = tokio::task::spawn_blocking(move || {
+            let (argv, client_env) = env2.background_command(&command2, &cwd2)?;
+            crate::tools::process::spawn_client(&argv, client_env.as_deref(), &command2, &cwd2, &key)
+        })
+        .await;
+        return match started {
+            Ok(Ok(id)) => json!({
+                "process_id": id,
+                "status": "running",
+                "hint": "Use the process tool to poll, wait or kill it.",
+            })
+            .to_string(),
+            Ok(Err(e)) => error(format!("could not start background process: {e}")),
+            Err(e) => error(format!("could not start background process: {e}")),
+        };
+    }
+
+    let timeout = match arg_int(args, "timeout") {
+        Ok(v) => v.unwrap_or(environment.default_timeout() as i64).clamp(1, MAX_TIMEOUT_SECONDS) as u64,
+        Err(()) => return error("timeout must be an integer number of seconds"),
+    };
+    let result = environment
+        .execute(command, workdir.as_deref(), timeout, None, env::max_output_chars(&ctx.config), &ctx.cancel)
+        .await;
+    let output = clip_lines(&strip_ansi(&result.output), max_lines(&ctx.config));
+    let mut payload = json!({"output": guard::redact(&output), "exit_code": result.exit_code});
+    if result.timed_out {
+        payload["error"] = json!(format!("timed out after {timeout}s"));
+    } else if result.interrupted {
+        payload["error"] = json!("interrupted");
+    }
+    payload.to_string()
 }

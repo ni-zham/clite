@@ -337,7 +337,7 @@ impl Agent {
             .map(|t| ToolSchema {
                 name: t.name().into(),
                 description: t.description().into(),
-                parameters: t.parameters(),
+                parameters: t.parameters_for(&self.setup.config),
             })
             .collect()
     }

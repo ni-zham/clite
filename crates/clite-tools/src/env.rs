@@ -91,11 +91,13 @@ pub(crate) fn set_session_cwd(key: &str, cwd: PathBuf) {
     CWDS.lock().unwrap().insert(key.to_string(), cwd);
 }
 
-/// Forget a task's environment: its working directory, and kill its background processes.
+/// Forget a task's environment: its working directory, its background processes, and its
+/// container or remote connections.
 pub fn reset_environment(task_id: &str) {
     let key = if task_id.is_empty() { "default" } else { task_id };
     CWDS.lock().unwrap().remove(key);
     crate::tools::process::kill_all(Some(key));
+    crate::environments::cleanup_environment(key);
 }
 
 /// Absolute form of `path` as the file tools see it: `~` expanded, relative to the task cwd.
@@ -235,7 +237,7 @@ pub async fn execute(command: &str, opts: ExecOptions, cancel: &CancellationToke
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(false);
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             if let Some(f) = &cwd_file {
@@ -245,7 +247,44 @@ pub async fn execute(command: &str, opts: ExecOptions, cancel: &CancellationToke
         }
     };
     let pid = child.id().unwrap_or(0);
-    let limit = opts.max_output_chars;
+    let result =
+        capture(child, opts.stdin.clone(), opts.timeout, opts.max_output_chars, cancel, Stop::Group(pid))
+            .await;
+    let (timed_out, interrupted) = (result.timed_out, result.interrupted);
+    if let Some(file) = &cwd_file {
+        if !(timed_out || interrupted)
+            && let (Ok(text), Some(key)) = (std::fs::read_to_string(file), &opts.track_key)
+        {
+            let new_cwd = PathBuf::from(text.trim());
+            if !text.trim().is_empty() && new_cwd.is_dir() {
+                set_session_cwd(key, new_cwd);
+            }
+        }
+        let _ = std::fs::remove_file(file);
+    }
+    result
+}
+
+/// How [`capture`] ends a command that timed out or was interrupted.
+pub(crate) enum Stop {
+    /// A local shell: signal its whole process group (SIGTERM, then SIGKILL).
+    Group(u32),
+    /// A client (`docker exec`, `ssh`) whose command lives elsewhere: kill the client only;
+    /// the remote side keeps its own state.
+    Client,
+}
+
+/// Wait for a started command (port of `capture.capture`): feed `stdin`, collect stdout and
+/// stderr merged up to `limit` characters, and stop it on timeout (exit 124) or interrupt
+/// (exit 130). Every backend waits the same way, so the result reads the same on all of them.
+pub(crate) async fn capture(
+    mut child: tokio::process::Child,
+    stdin: Option<String>,
+    timeout: u64,
+    limit: usize,
+    cancel: &CancellationToken,
+    stop: Stop,
+) -> ExecResult {
     // Characters are at most 4 bytes; keep enough bytes for `limit` characters plus one.
     let sink = Arc::new(Mutex::new(Sink {
         data: Vec::new(),
@@ -259,14 +298,14 @@ pub async fn execute(command: &str, opts: ExecOptions, cancel: &CancellationToke
     if let Some(err) = child.stderr.take() {
         readers.push(tokio::spawn(drain(err, sink.clone())));
     }
-    if let (Some(data), Some(mut stdin)) = (opts.stdin.clone(), child.stdin.take()) {
+    if let (Some(data), Some(mut stdin)) = (stdin, child.stdin.take()) {
         tokio::spawn(async move {
             let _ = stdin.write_all(data.as_bytes()).await;
             let _ = stdin.shutdown().await;
         });
     }
 
-    let timeout = opts.timeout.max(1);
+    let timeout = timeout.max(1);
     let mut timed_out = false;
     let mut interrupted = false;
     let mut status = None;
@@ -276,16 +315,27 @@ pub async fn execute(command: &str, opts: ExecOptions, cancel: &CancellationToke
         _ = cancel.cancelled() => interrupted = true,
     }
     if timed_out || interrupted {
-        kill_group(pid, false);
-        match tokio::time::timeout(KILL_GRACE, child.wait()).await {
-            Ok(s) => {
-                status = s.ok();
-                // A cooperative leader can exit before a child that ignores SIGTERM.
-                kill_group(pid, true);
+        match stop {
+            Stop::Group(pid) => {
+                kill_group(pid, false);
+                match tokio::time::timeout(KILL_GRACE, child.wait()).await {
+                    Ok(s) => {
+                        status = s.ok();
+                        // A cooperative leader can exit before a child that ignores SIGTERM.
+                        kill_group(pid, true);
+                    }
+                    Err(_) => {
+                        kill_group(pid, true);
+                        status = child.wait().await.ok();
+                    }
+                }
             }
-            Err(_) => {
-                kill_group(pid, true);
-                status = child.wait().await.ok();
+            Stop::Client => {
+                // A client that does not die in time is left to the system, not the turn.
+                let _ = child.start_kill();
+                if let Ok(s) = tokio::time::timeout(KILL_GRACE, child.wait()).await {
+                    status = s.ok();
+                }
             }
         }
     }
@@ -320,17 +370,6 @@ pub async fn execute(command: &str, opts: ExecOptions, cancel: &CancellationToke
         exit_code = 130;
     }
 
-    if let Some(file) = &cwd_file {
-        if !(timed_out || interrupted)
-            && let (Ok(text), Some(key)) = (std::fs::read_to_string(file), &opts.track_key)
-        {
-            let new_cwd = PathBuf::from(text.trim());
-            if !text.trim().is_empty() && new_cwd.is_dir() {
-                set_session_cwd(key, new_cwd);
-            }
-        }
-        let _ = std::fs::remove_file(file);
-    }
     ExecResult { output, exit_code, timed_out, interrupted, truncated }
 }
 

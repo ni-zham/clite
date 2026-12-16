@@ -114,6 +114,11 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
     /// JSON schema of the arguments.
     fn parameters(&self) -> Value;
+    /// The schema the model sees under `config` (a tool whose arguments depend on settings,
+    /// such as the terminal's `host`, overrides this). Defaults to [`Tool::parameters`].
+    fn parameters_for(&self, _config: &Config) -> Value {
+        self.parameters()
+    }
     /// Whether the tool can run here (e.g. a binary or key is present).
     fn is_available(&self, _config: &Config) -> bool {
         true
