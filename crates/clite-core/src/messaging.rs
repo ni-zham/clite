@@ -62,6 +62,11 @@ pub trait MessageGateway: Send + Sync {
     async fn webhook(&self, _platform: &str, _body: &[u8], _secret: Option<&str>) -> (u16, bool) {
         (404, false)
     }
+    /// A platform's subscription check (WhatsApp's `GET` with `hub.challenge`), given the query
+    /// parameters: `(HTTP status, body to answer with)`. 404 when no connected adapter takes it.
+    async fn webhook_verify(&self, _platform: &str, _query: &HashMap<String, String>) -> (u16, String) {
+        (404, String::new())
+    }
 }
 
 /// Where a gateway session came from: its chat (`origin`) and its media directory.

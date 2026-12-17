@@ -195,7 +195,8 @@ pub struct ServeArgs {
     #[arg(long)]
     pub insecure: bool,
     /// Also run the messaging gateway in this process (it then takes Telegram's webhook on
-    /// /api/webhooks/telegram).
+    /// /api/webhooks/telegram, and WhatsApp's on /api/webhooks/whatsapp with
+    /// server.webhooks_enabled).
     #[arg(long)]
     pub gateway: bool,
 }

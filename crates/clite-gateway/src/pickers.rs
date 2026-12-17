@@ -53,6 +53,13 @@ fn owns(source: &SessionSource, message_id: &str, event: &CallbackEvent) -> bool
         && message_id == event.message_id
 }
 
+/// Whether a picker can be shown on `adapter`: it needs buttons, and every tap redraws the
+/// picker in place, so the platform must edit messages too (WhatsApp cannot; it answers
+/// `/model` and `/reasoning` in text).
+fn redraws_buttons(adapter: &dyn Platform) -> bool {
+    adapter.can_send_buttons() && adapter.can_edit()
+}
+
 /// `items` without repeats, first occurrence kept.
 fn dedup(items: Vec<String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
@@ -74,7 +81,8 @@ impl Runner {
     /// The button form of an argument-less `/model`, on platforms that can show buttons.
     /// `false` when no picker was sent (the caller answers in text instead).
     pub(crate) async fn offer_model_picker(&self, session: &Arc<GatewaySession>) -> bool {
-        let Some(adapter) = self.adapter(&session.source.platform).filter(|a| a.can_send_buttons()) else {
+        let Some(adapter) = self.adapter(&session.source.platform).filter(|a| redraws_buttons(a.as_ref()))
+        else {
             return false;
         };
         let runtime = session.runtime();
@@ -266,7 +274,8 @@ impl Runner {
 
     /// The button form of an argument-less `/reasoning`, on platforms that can show buttons.
     pub(crate) async fn offer_reasoning_picker(&self, session: &Arc<GatewaySession>) -> bool {
-        let Some(adapter) = self.adapter(&session.source.platform).filter(|a| a.can_send_buttons()) else {
+        let Some(adapter) = self.adapter(&session.source.platform).filter(|a| redraws_buttons(a.as_ref()))
+        else {
             return false;
         };
         let key = crate::token(4);
