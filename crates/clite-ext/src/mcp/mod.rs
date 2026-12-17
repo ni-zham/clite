@@ -25,7 +25,7 @@
 //!   files:
 //!     command: npx
 //!     args: ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/notes"]
-//!     env: {SOME_KEY: value}
+//!     env: {SOME_KEY: value, SOME_TOKEN: "${SOME_TOKEN}"}
 //!     timeout: 60
 //!     tools: {include: [read_file], exclude: []}
 //!     enabled: true
@@ -34,6 +34,10 @@
 //!     headers: {Authorization: "Bearer ${REMOTE_MCP_TOKEN}"}
 //!     sampling: {enabled: true, require_approval: true, max_tokens: 4096}
 //! ```
+//!
+//! A `${NAME}` (or `$NAME`) reference in a header value or in a stdio server's `env` value is
+//! read from `.env`, so a token reaches the server without being written into the config; the
+//! resolved value is redacted from what the model reads.
 //!
 //! `sampling` is clite-rust's own addition (C-lite refuses sampling requests); see [`sampling`].
 //! So is OAuth for HTTP servers (`clite-rust mcp login <name>`, an optional `oauth:` block);

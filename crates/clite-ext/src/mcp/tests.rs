@@ -416,3 +416,45 @@ async fn http_server_end_to_end() {
     assert!(down.start().await.unwrap_err().0.contains("is unreachable"));
     manager::stop_servers(&paths);
 }
+
+#[test]
+fn stdio_env_resolves_env_references() {
+    let (_dir, paths) = home();
+    let token = "fake-artex-token-not-real";
+    std::fs::write(paths.env_file(), format!("ARTEX_TOKEN={token}\n")).unwrap();
+    let config = config_with(json!({}));
+    let get = |env: &[(String, String)], k: &str| env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.clone());
+
+    // A ${NAME} reference is read from .env, even though ARTEX_TOKEN is a scrubbed secret name,
+    // because an explicit reference is a deliberate pass of the credential to this server.
+    let server = McpServer::new(
+        "artex",
+        json!({"command": "x", "env": {"ARTEX_URL": "http://artex.internal", "ARTEX_TOKEN": "${ARTEX_TOKEN}"}}),
+        &paths,
+        &config,
+    );
+    let env = server.child_env().unwrap();
+    assert_eq!(get(&env, "ARTEX_URL").as_deref(), Some("http://artex.internal"));
+    assert_eq!(get(&env, "ARTEX_TOKEN").as_deref(), Some(token));
+    // The resolved token is redacted from what the model reads.
+    assert!(!clite_tools::gate::redact(&format!("token {token}")).contains(token));
+
+    // A plain literal for a scrubbed name has no reference, so it is still dropped.
+    let literal = McpServer::new(
+        "artex",
+        json!({"command": "x", "env": {"ARTEX_TOKEN": "plain-literal"}}),
+        &paths,
+        &config,
+    );
+    assert_eq!(get(&literal.child_env().unwrap(), "ARTEX_TOKEN"), None);
+
+    // A missing .env variable is named, not passed as empty.
+    let unset = McpServer::new(
+        "artex",
+        json!({"command": "x", "env": {"ARTEX_TOKEN": "${CLITE_TEST_UNSET_ENV}"}}),
+        &paths,
+        &config,
+    );
+    let err = unset.child_env().unwrap_err().0;
+    assert!(err.contains("env var 'ARTEX_TOKEN' references CLITE_TEST_UNSET_ENV"), "{err}");
+}

@@ -167,6 +167,7 @@ impl StdioTransport {
             .and_then(Value::as_array)
             .map(|a| a.iter().map(py_str).collect())
             .unwrap_or_default();
+        let child_env = server.child_env()?;
         let mut cmd = tokio::process::Command::new(&command);
         cmd.args(&args)
             .stdin(Stdio::piped())
@@ -174,7 +175,7 @@ impl StdioTransport {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .env_clear()
-            .envs(server.child_env());
+            .envs(child_env);
         if let Some(cwd) = spec.get("cwd").map(py_str).filter(|c| !c.is_empty() && c != "None") {
             cmd.current_dir(cwd);
         }
@@ -379,7 +380,13 @@ impl McpServer {
     }
 
     /// The environment of a stdio server: the agent's own, without credentials, plus `env`.
-    fn child_env(&self) -> Vec<(String, String)> {
+    ///
+    /// A value holding a `${NAME}` / `$NAME` reference is resolved from `.env` (as header values
+    /// are), and the resolved value is redacted from what the model reads, so a token reaches the
+    /// server from `.env` without being written into the config. Such a reference is a deliberate
+    /// pass of a credential to this server, so the variable is set even when its name would
+    /// otherwise be scrubbed; a missing variable is an error.
+    pub(crate) fn child_env(&self) -> Result<Vec<(String, String)>, McpError> {
         let mut ctx = ToolContext::for_test(PathBuf::from("."), self.paths.clone());
         ctx.config = Arc::new(self.config.clone());
         let mut env = clite_tools::gate::scrubbed_env(&ctx);
@@ -400,12 +407,17 @@ impl McpServer {
         set(&mut env, "GIT_PAGER", "cat");
         if let Some(extra) = self.spec.get("env").and_then(Value::as_object) {
             for (k, v) in extra {
-                if !removed.contains(k) || self.config.get_list("terminal.env_passthrough").contains(k) {
-                    set(&mut env, k, &py_str(v));
+                let raw = py_str(v);
+                if super::http::value_has_reference(&raw) {
+                    let resolved = super::http::resolve_env_value(&self.paths, &raw, k, &self.name, true)?;
+                    set(&mut env, k, &resolved);
+                } else if !removed.contains(k) || self.config.get_list("terminal.env_passthrough").contains(k)
+                {
+                    set(&mut env, k, &raw);
                 }
             }
         }
-        env
+        Ok(env)
     }
 
     // ── process and wire ─────────────────────────────────────────────────────────────────

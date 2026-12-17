@@ -554,18 +554,22 @@ mod tests {
             "-y server /notes",
             "--header",
             "A=b",
+            "--env",
+            "TOKEN=${TOKEN}",
         ])
         .command
         {
-            Some(Command::Mcp { action: Some(McpAction::Add { name, command, args, header, .. }) }) => {
+            Some(Command::Mcp { action: Some(McpAction::Add { name, command, args, header, env, .. }) }) => {
                 assert_eq!(name, "files");
                 assert_eq!(command.as_deref(), Some("npx"));
                 assert_eq!(crate::ext::split_args(&args), ["-y", "server", "/notes"]);
                 assert_eq!(crate::ext::parse_headers(&header).unwrap()["A"], "b");
+                assert_eq!(crate::ext::parse_env(&env).unwrap()["TOKEN"], "${TOKEN}");
             }
             other => panic!("{other:?}"),
         }
         assert!(crate::ext::parse_headers(&["novalue".into()]).is_err());
+        assert!(crate::ext::parse_env(&["novalue".into()]).is_err());
         match parse(&["--cwd", "/tmp", "mcp", "serve", "--transport", "http", "--port", "9000"]) {
             Cli {
                 command: Some(Command::Mcp { action: Some(McpAction::Serve { transport, port, .. }) }),

@@ -53,6 +53,10 @@ pub enum McpAction {
         /// An HTTP header; use ${VAR} to read a secret from .env (repeatable).
         #[arg(long, value_name = "NAME=VALUE")]
         header: Vec<String>,
+        /// An environment variable for a stdio server; use ${VAR} to read a secret from .env
+        /// (repeatable).
+        #[arg(long, value_name = "NAME=VALUE")]
+        env: Vec<String>,
         /// Working directory for a stdio server.
         #[arg(long = "server-cwd", value_name = "DIR")]
         server_cwd: Option<String>,
@@ -215,6 +219,19 @@ pub fn parse_headers(pairs: &[String]) -> anyhow::Result<serde_json::Map<String,
     Ok(headers)
 }
 
+pub fn parse_env(pairs: &[String]) -> anyhow::Result<serde_json::Map<String, Value>> {
+    let mut env = serde_json::Map::new();
+    for pair in pairs {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty() || value.is_empty() {
+            anyhow::bail!("invalid --env {}: write it as NAME=VALUE", quoted(pair));
+        }
+        env.insert(name.to_string(), json!(value));
+    }
+    Ok(env)
+}
+
 fn configured(config: &Config) -> serde_json::Map<String, Value> {
     match config.get_json("mcp_servers") {
         Some(Value::Object(map)) => map,
@@ -257,7 +274,7 @@ pub async fn mcp(
             clite_mcp_server::serve(paths.clone(), config, options).await?;
             Ok(0)
         }
-        McpAction::Add { name, command, args, url, header, server_cwd, timeout, disabled } => {
+        McpAction::Add { name, command, args, url, header, env, server_cwd, timeout, disabled } => {
             if !valid_server_name(&name) {
                 anyhow::bail!("invalid server name {}: use letters, digits, '-' and '_'", quoted(&name));
             }
@@ -266,6 +283,10 @@ pub async fn mcp(
                     "give exactly one of --command (a local process) or --url (a remote HTTP endpoint)"
                 );
             }
+            if !env.is_empty() && url.is_some() {
+                anyhow::bail!("--env is for a stdio server (--command); an HTTP server takes --header");
+            }
+            let env = parse_env(&env)?;
             let mut spec = serde_json::Map::new();
             if let Some(url) = &url {
                 spec.insert("url".into(), json!(url));
@@ -276,6 +297,9 @@ pub async fn mcp(
                 }
                 if let Some(cwd) = &server_cwd {
                     spec.insert("cwd".into(), json!(cwd));
+                }
+                if !env.is_empty() {
+                    spec.insert("env".into(), Value::Object(env));
                 }
             }
             let headers = parse_headers(&header)?;

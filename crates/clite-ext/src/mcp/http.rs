@@ -26,12 +26,20 @@ static REFERENCE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)").unwrap());
 pub const DEFAULT_HTTP_TIMEOUT_SECONDS: f64 = 60.0;
 
-/// Expand `${NAME}` references in a header value. A missing variable is an error, not an
-/// empty header: a bare 401 would send the user hunting for the wrong problem.
-pub fn resolve_header_value(
+/// Whether `value` holds a `${NAME}` or `$NAME` reference that [`resolve_references`] expands.
+pub fn value_has_reference(value: &str) -> bool {
+    REFERENCE.is_match(value)
+}
+
+/// Expand `${NAME}` / `$NAME` references in `value` from the environment or `.env`. `field`
+/// names where the value came from, for the error message (e.g. `header 'Authorization'`). A
+/// missing variable is an error, not an empty value: a bare 401 or an unauthenticated call
+/// would send the user hunting for the wrong problem. When `register`, each resolved value is
+/// registered as a credential so it is redacted from what the model reads.
+fn resolve_references(
     paths: &Paths,
     value: &str,
-    header: &str,
+    field: &str,
     server: &str,
     register: bool,
 ) -> Result<String, McpError> {
@@ -53,12 +61,34 @@ pub fn resolve_header_value(
     });
     if !missing.is_empty() {
         return Err(McpError(format!(
-            "mcp server '{server}': header '{header}' references {}, which is not set in .env. \
+            "mcp server '{server}': {field} references {}, which is not set in .env. \
              Add it to .env, or write the value literally.",
             missing.join(", ")
         )));
     }
     Ok(resolved.into_owned())
+}
+
+/// Expand `${NAME}` references in a header value. See [`resolve_references`].
+pub fn resolve_header_value(
+    paths: &Paths,
+    value: &str,
+    header: &str,
+    server: &str,
+    register: bool,
+) -> Result<String, McpError> {
+    resolve_references(paths, value, &format!("header '{header}'"), server, register)
+}
+
+/// Expand `${NAME}` references in a stdio server's `env` value. See [`resolve_references`].
+pub fn resolve_env_value(
+    paths: &Paths,
+    value: &str,
+    var: &str,
+    server: &str,
+    register: bool,
+) -> Result<String, McpError> {
+    resolve_references(paths, value, &format!("env var '{var}'"), server, register)
 }
 
 /// Request headers from `spec.headers`, with `.env` references resolved.
