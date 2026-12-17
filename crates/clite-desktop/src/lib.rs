@@ -7,6 +7,8 @@
 //! dashboard gains, the app gains.
 
 pub mod backend;
+pub mod icon;
+pub mod menu;
 pub mod policy;
 
 /// The product name, spelled once for the app (window title, error page).

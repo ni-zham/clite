@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- C-lite: a teal "C-" on a warm rounded square. src/icon.rs draws the same shapes. -->
+  <rect x="30" y="30" width="452" height="452" rx="98" fill="#f5f2ec" stroke="#d6cebf" stroke-width="12"/>
+  <path d="M 303.75 161.25 A 134 134 0 1 0 303.75 350.75 L 266.98 313.98 A 82 82 0 1 1 266.98 198.02 Z" fill="#0b6e69"/>
+  <rect x="357" y="230" width="80" height="52" fill="#0b6e69"/>
+</svg>

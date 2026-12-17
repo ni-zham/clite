@@ -11,7 +11,7 @@ license.workspace = true
 #
 #   cargo build -p clite-desktop --features window --release
 [features]
-window = ["dep:wry", "dep:tao", "dep:ctrlc"]
+window = ["dep:wry", "dep:tao", "dep:ctrlc", "dep:muda"]
 
 [[bin]]
 name = "clite-desktop"
@@ -25,6 +25,10 @@ wry = { version = "0.58", optional = true }
 tao = { version = "0.38", optional = true }
 # Ctrl-C and SIGTERM stop the server too, not only closing the window.
 ctrlc = { version = "3", features = ["termination"], optional = true }
+# The application menu (File, Edit, View, Window, Help), as the Electron app had.
+muda = { version = "0.22", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+# Checks (and with CLITE_WRITE_ICONS=1 writes) the committed icon PNGs.
+png = "0.18"

@@ -11,12 +11,13 @@ use std::sync::{Arc, Mutex};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::WindowBuilder;
-use wry::{NewWindowResponse, WebViewBuilder};
+use tao::window::{Fullscreen, Icon, Window, WindowBuilder};
+use wry::{NewWindowResponse, WebView, WebViewBuilder};
 
-use clite_desktop::DISPLAY_NAME;
 use clite_desktop::backend::{self, RunningBackend};
+use clite_desktop::menu::{self, Action, Entry, Platform, Zoom};
 use clite_desktop::policy::{Navigation, decide_navigation};
+use clite_desktop::{DISPLAY_NAME, icon};
 
 /// The dashboard's own light background, so the window does not flash white or black first.
 const BACKGROUND: (u8, u8, u8, u8) = (0xf5, 0xf2, 0xec, 0xff);
@@ -26,6 +27,97 @@ enum UserEvent {
     Failed(String),
     /// Ctrl-C or SIGTERM: leave as if the window were closed.
     Quit,
+    /// A menu entry the app carries out itself.
+    Menu(Action),
+}
+
+/// The window icon, drawn at the size desktops mostly ask for.
+fn window_icon() -> Option<Icon> {
+    const SIZE: u32 = 256;
+    Icon::from_rgba(icon::rgba(SIZE), SIZE, SIZE).ok()
+}
+
+/// The standard application menu, from the tested template in `menu.rs`.
+fn build_menu() -> muda::Menu {
+    use muda::{AboutMetadata, MenuItem, PredefinedMenuItem, Submenu};
+    let platform = Platform::current();
+    let bar = muda::Menu::new();
+    for template in menu::menu_template(DISPLAY_NAME, platform, cfg!(debug_assertions)) {
+        let submenu = Submenu::new(&template.label, true);
+        for entry in template.entries {
+            let action = match entry {
+                Entry::Separator => {
+                    let _ = submenu.append(&PredefinedMenuItem::separator());
+                    continue;
+                }
+                Entry::Item(action) => action,
+            };
+            let label = action.label(DISPLAY_NAME, platform);
+            let text = Some(label.as_str());
+            let native = match action {
+                Action::About => {
+                    let about = AboutMetadata { name: Some(DISPLAY_NAME.into()), ..Default::default() };
+                    Some(PredefinedMenuItem::about(text, Some(about)))
+                }
+                Action::Services => Some(PredefinedMenuItem::services(text)),
+                Action::Hide => Some(PredefinedMenuItem::hide(text)),
+                Action::HideOthers => Some(PredefinedMenuItem::hide_others(text)),
+                Action::Unhide => Some(PredefinedMenuItem::show_all(text)),
+                Action::Undo => Some(PredefinedMenuItem::undo(text)),
+                Action::Redo => Some(PredefinedMenuItem::redo(text)),
+                Action::Cut => Some(PredefinedMenuItem::cut(text)),
+                Action::Copy => Some(PredefinedMenuItem::copy(text)),
+                Action::Paste => Some(PredefinedMenuItem::paste(text)),
+                Action::SelectAll => Some(PredefinedMenuItem::select_all(text)),
+                Action::BringAllToFront => Some(PredefinedMenuItem::bring_all_to_front(text)),
+                _ => None,
+            };
+            let _ = match native {
+                Some(item) => submenu.append(&item),
+                None => {
+                    let accelerator = action.accelerator(platform).and_then(|a| a.parse().ok());
+                    submenu.append(&MenuItem::with_id(action.id(), &label, true, accelerator))
+                }
+            };
+        }
+        let _ = bar.append(&submenu);
+    }
+    bar
+}
+
+/// Carries out a menu entry that is not the platform's own. Returns true to quit.
+fn run_menu_action(action: Action, window: &Window, webview: &WebView, zoom: &mut Zoom) -> bool {
+    match action {
+        Action::Quit | Action::CloseWindow => return true,
+        Action::Reload => {
+            let _ = webview.reload();
+        }
+        // The webview has no cache-bypassing reload; a scripted one is the closest.
+        Action::ForceReload => {
+            let _ = webview.evaluate_script("location.reload()");
+        }
+        #[cfg(debug_assertions)]
+        Action::ToggleDevTools => {
+            if webview.is_devtools_open() {
+                webview.close_devtools();
+            } else {
+                webview.open_devtools();
+            }
+        }
+        Action::ResetZoom | Action::ZoomIn | Action::ZoomOut => {
+            zoom.apply(action);
+            let _ = webview.zoom(zoom.factor());
+        }
+        Action::ToggleFullscreen => {
+            let next = if window.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) };
+            window.set_fullscreen(next);
+        }
+        Action::Minimize => window.set_minimized(true),
+        Action::Maximize => window.set_maximized(!window.is_maximized()),
+        Action::OpenDocs => open_external(menu::DOCS_URL),
+        _ => {}
+    }
+    false
 }
 
 struct Args {
@@ -98,8 +190,38 @@ fn main() -> wry::Result<()> {
         .with_title(DISPLAY_NAME)
         .with_inner_size(LogicalSize::new(1200.0, 800.0))
         .with_min_inner_size(LogicalSize::new(640.0, 420.0))
+        .with_window_icon(window_icon())
         .build(&event_loop)
         .expect("could not open a window");
+
+    // The menu goes in before the webview, so on Linux it sits above it in the window's box.
+    let app_menu = build_menu();
+    #[cfg(target_os = "macos")]
+    app_menu.init_for_nsapp();
+    #[cfg(target_os = "windows")]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        // SAFETY: the window outlives the menu: both live until the event loop ends.
+        if let Err(e) = unsafe { app_menu.init_for_hwnd(window.hwnd()) } {
+            eprintln!("clite-desktop: no menu ({e})");
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        use tao::platform::unix::WindowExtUnix;
+        if let Err(e) = app_menu.init_for_gtk_window(window.gtk_window(), window.default_vbox()) {
+            eprintln!("clite-desktop: no menu ({e})");
+        }
+    }
+    {
+        let proxy = Mutex::new(event_loop.create_proxy());
+        muda::MenuEvent::set_event_handler(Some(Arc::new(move |event: muda::MenuEvent| {
+            if let Some(action) = Action::from_id(&event.id().0) {
+                let _ = proxy.lock().unwrap().send_event(UserEvent::Menu(action));
+            }
+        })));
+    }
+    let mut zoom = Zoom::default();
 
     // Unknown until the server is up; until then only the local loading page may show.
     let origin: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -175,6 +297,8 @@ fn main() -> wry::Result<()> {
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
+        // The menu lives as long as the loop.
+        let _ = &app_menu;
         match event {
             Event::UserEvent(UserEvent::Ready(url)) => {
                 if let Err(e) = webview.load_url(&url) {
@@ -191,14 +315,21 @@ fn main() -> wry::Result<()> {
                 );
                 let _ = webview.load_html(&page("Could not start", &body));
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. }
-            | Event::UserEvent(UserEvent::Quit) => {
-                if let Some(mut server) = running.lock().unwrap().take() {
-                    server.stop();
+            Event::UserEvent(UserEvent::Menu(action)) => {
+                if run_menu_action(action, &window, &webview, &mut zoom) {
+                    stop_and_exit(&running, control_flow);
                 }
-                *control_flow = ControlFlow::Exit;
             }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. }
+            | Event::UserEvent(UserEvent::Quit) => stop_and_exit(&running, control_flow),
             _ => {}
         }
     });
+}
+
+fn stop_and_exit(running: &Mutex<Option<RunningBackend>>, control_flow: &mut ControlFlow) {
+    if let Some(mut server) = running.lock().unwrap().take() {
+        server.stop();
+    }
+    *control_flow = ControlFlow::Exit;
 }
