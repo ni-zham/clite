@@ -165,6 +165,13 @@ pub const TOOLSETS: &[ToolsetSpec] = &[
         tools: &["mikrotik"],
         includes: &[],
     },
+    // Not in any platform toolset: enable it with `toolsets: [..., artex]`.
+    ToolsetSpec {
+        name: "artex",
+        description: "Call the ARTEX executor over its HTTP API (health, tasks, retest)",
+        tools: &["artex_health", "artex_list_tasks", "artex_get_task", "artex_create_task", "artex_retest"],
+        includes: &[],
+    },
     ToolsetSpec {
         name: "clite-cli",
         description: "Everything, for the interactive terminal",
