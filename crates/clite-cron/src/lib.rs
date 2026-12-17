@@ -16,6 +16,9 @@ pub mod history;
 pub mod jobs;
 pub mod schedule;
 pub mod scheduler;
+pub mod settings;
+pub mod task_prompt;
+pub mod tasks;
 pub mod tool;
 pub mod verify;
 
