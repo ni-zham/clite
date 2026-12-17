@@ -112,6 +112,8 @@ struct Turn {
     text: String,
     reply_to: Option<String>,
     images: Vec<PathBuf>,
+    /// The turn came from a voice message; whether to answer in voice is a policy.
+    voice: bool,
 }
 
 /// One conversation: a chat (or a person in a group thread) and the agent serving it.
@@ -679,14 +681,17 @@ impl Runner {
                 None => return,
             }
         }
-        let (images, notes) = crate::media::collect_attachments(self, session, &event).await;
+        let (images, notes, transcript) = crate::media::collect_attachments(self, session, &event).await;
+        if !transcript.is_empty() {
+            text = if text.is_empty() { transcript.clone() } else { format!("{text}\n\n{transcript}") };
+        }
         if !notes.is_empty() {
             text = if text.is_empty() { notes } else { format!("{text}\n\n{notes}") };
         }
         if text.trim().is_empty() && images.is_empty() {
             return;
         }
-        self.submit(session, Turn { text, reply_to, images }).await;
+        self.submit(session, Turn { text, reply_to, images, voice: !transcript.is_empty() }).await;
     }
 
     /// Run a slash command. Returns the text to run as a turn, or `None` when it was answered.
@@ -771,7 +776,7 @@ impl Runner {
             Some(SlashAction::Queue(queued)) => {
                 self.submit_with(
                     session,
-                    Turn { text: queued, reply_to: None, images: Vec::new() },
+                    Turn { text: queued, reply_to: None, images: Vec::new(), voice: false },
                     BusyMode::Queue,
                 )
                 .await;
@@ -845,7 +850,9 @@ impl Runner {
                     if BusyMode::from_config(&self.config()) == BusyMode::Interrupt && queue.len() > 1 {
                         let turns: Vec<Turn> = queue.drain(..).collect();
                         let last = turns.last().cloned().unwrap();
+                        let voice = turns.iter().any(|t| t.voice);
                         Some(Turn {
+                            voice,
                             text: turns.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join("\n\n"),
                             reply_to: last.reply_to,
                             images: turns.into_iter().flat_map(|t| t.images).collect(),
@@ -999,6 +1006,18 @@ impl Runner {
                     }
                 };
                 let _ = first_id;
+                if report.error.is_none() {
+                    crate::voice::speak_reply(
+                        &config,
+                        &self.paths,
+                        &adapter,
+                        &source,
+                        &session.key,
+                        &report.final_text,
+                        turn.voice,
+                    )
+                    .await;
+                }
             }
         }
         typing.cancel();

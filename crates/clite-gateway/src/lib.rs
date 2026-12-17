@@ -19,6 +19,7 @@ pub mod slack;
 pub mod split;
 pub mod store;
 pub mod telegram;
+pub mod voice;
 
 pub use event::{
     Attachment, Button, CallbackEvent, ChatType, Inbound, Keyboard, MessageEvent, SendResult, SessionSource,

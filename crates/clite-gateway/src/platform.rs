@@ -90,6 +90,11 @@ pub trait Platform: Send + Sync {
     ) -> SendResult {
         SendResult::failed(format!("{} cannot send files", self.name()))
     }
+    /// Send an audio file as a playable voice message. A platform without one refuses, and
+    /// the caller sends the file with [`Platform::send_file`] instead.
+    async fn send_voice(&self, _chat_id: &str, _path: &str, _thread_id: Option<&str>) -> SendResult {
+        SendResult::failed(format!("{} has no voice messages", self.name()))
+    }
     /// Fetch an inbound file's bytes, at most `max_bytes`.
     async fn fetch_attachment(&self, _file_id: &str, _max_bytes: u64) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("{} cannot fetch files", self.name())

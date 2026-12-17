@@ -30,6 +30,8 @@ struct State {
     files: Vec<(String, String, String)>,
     typing: usize,
     inbox: Option<Inbox>,
+    /// Inbound files by id, for [`Platform::fetch_attachment`].
+    uploads: std::collections::HashMap<String, Vec<u8>>,
 }
 
 pub struct LocalAdapter {
@@ -105,6 +107,10 @@ impl LocalAdapter {
     }
     pub fn callback_answers(&self) -> Vec<String> {
         self.state.lock().unwrap().callbacks.iter().map(|(_, t)| t.clone()).collect()
+    }
+    /// Make an inbound file available under `file_id`.
+    pub fn add_upload(&self, file_id: &str, data: &[u8]) {
+        self.state.lock().unwrap().uploads.insert(file_id.into(), data.to_vec());
     }
     pub fn files(&self) -> Vec<(String, String, String)> {
         self.state.lock().unwrap().files.clone()
@@ -252,5 +258,15 @@ impl Platform for LocalAdapter {
         };
         self.changed.notify_waiters();
         SendResult::ok(format!("file-{n}"))
+    }
+    async fn fetch_attachment(&self, file_id: &str, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
+        let data = self.state.lock().unwrap().uploads.get(file_id).cloned();
+        match data {
+            Some(data) if data.len() as u64 > max_bytes => {
+                anyhow::bail!("larger than the {max_bytes} byte limit")
+            }
+            Some(data) => Ok(data),
+            None => anyhow::bail!("local cannot fetch {file_id}"),
+        }
     }
 }

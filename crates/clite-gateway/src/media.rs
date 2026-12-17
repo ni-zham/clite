@@ -4,7 +4,7 @@
 //! everything lands under `<home>/gateway/media/<session>`.
 //!
 //! An image becomes a picture the model sees; anything else is announced as a path the model
-//! can read with its file tools. Voice transcription comes with the media phase.
+//! can read with its file tools; a voice message becomes the words in it (`voice.rs`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -121,20 +121,23 @@ pub fn store(
     Ok((path, kind))
 }
 
-/// Store a message's files: the image paths for the turn, and notes on the rest.
+/// Store a message's files: the image paths for the turn, notes on the rest, and the
+/// transcripts of the voice messages.
 pub async fn collect_attachments(
     runner: &Runner,
     session: &Arc<GatewaySession>,
     event: &MessageEvent,
-) -> (Vec<PathBuf>, String) {
+) -> (Vec<PathBuf>, String, String) {
     if event.attachments.is_empty() {
-        return (Vec::new(), String::new());
+        return (Vec::new(), String::new(), String::new());
     }
+    let config = runner.config();
     let max_bytes =
         runner.config().get_u64("attachments.max_bytes").filter(|m| *m > 0).unwrap_or(DEFAULT_MAX_BYTES);
     let adapter = runner.adapter(&event.source.platform);
     let mut images = Vec::new();
     let mut notes = Vec::new();
+    let mut spoken = Vec::new();
     for attachment in &event.attachments {
         if attachment.size.is_some_and(|s| s > max_bytes) {
             let why = format!("{} is larger than the {max_bytes} byte limit", describe(attachment));
@@ -154,11 +157,14 @@ pub async fn collect_attachments(
                 runner.reply(&event.source, &format!("I could not take that file: {why}"), None, None).await;
             }
             Ok((path, IMAGE)) => images.push(path),
-            Ok((path, AUDIO)) => notes.push(format!(
-                "The user sent a voice or audio message ({}), saved at {}. It cannot be transcribed yet.",
-                describe(attachment),
-                path.display()
-            )),
+            Ok((path, AUDIO)) => {
+                let (words, note) = crate::voice::transcribe(&config, &runner.paths, attachment, &path).await;
+                if words.is_empty() {
+                    notes.push(note);
+                } else {
+                    spoken.push(words);
+                }
+            }
             Ok((path, _)) => notes.push(format!(
                 "The user attached {}, saved at {}. Read it with the file tools if it is relevant.",
                 describe(attachment),
@@ -166,7 +172,7 @@ pub async fn collect_attachments(
             )),
         }
     }
-    (images, notes.join("\n"))
+    (images, notes.join("\n"), spoken.join("\n\n"))
 }
 
 #[cfg(test)]

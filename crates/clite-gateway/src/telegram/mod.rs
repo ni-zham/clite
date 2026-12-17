@@ -608,6 +608,61 @@ impl TelegramAdapter {
     }
 }
 
+impl TelegramAdapter {
+    /// One multipart upload (`sendDocument`, `sendVoice`, `sendAudio`).
+    #[allow(clippy::too_many_arguments)]
+    async fn upload(
+        &self,
+        method: &str,
+        field: &str,
+        name: &str,
+        chat_id: &str,
+        target: &Path,
+        caption: &str,
+        thread_id: Option<&str>,
+        duration: Option<u64>,
+    ) -> SendResult {
+        let data = match tokio::fs::read(target).await {
+            Ok(data) => data,
+            Err(_) => return SendResult::failed(format!("no file at {}", target.display())),
+        };
+        let mut fields = vec![("chat_id", chat_id.to_string())];
+        if !caption.is_empty() {
+            let chars: Vec<char> = caption.chars().collect();
+            let fit = fitting_prefix(&chars, MAX_CAPTION_LENGTH, &|t: &str| utf16_len(t));
+            fields.push(("caption", chars[..fit].iter().collect()));
+        }
+        if let Some(thread) = thread_id {
+            fields.push(("message_thread_id", thread.to_string()));
+        }
+        if let Some(seconds) = duration {
+            fields.push(("duration", seconds.to_string()));
+        }
+        let (boundary, body) = self.multipart(&fields, field, name, &data);
+        let response = self
+            .client
+            .post(format!("{}/bot{}/{method}", self.base_url, self.token))
+            .timeout(Duration::from_secs(120))
+            .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+            .body(body)
+            .send()
+            .await;
+        let parsed = match response {
+            Ok(r) => r.json::<Value>().await.map_err(|e| self.scrub(&e.without_url().to_string())),
+            Err(e) => Err(self.scrub(&e.without_url().to_string())),
+        };
+        match parsed {
+            Ok(body) if body.get("ok").and_then(Value::as_bool) == Some(true) => {
+                SendResult::ok(id_text(body.pointer("/result/message_id")))
+            }
+            Ok(body) => SendResult::failed(
+                self.scrub(body.get("description").and_then(Value::as_str).unwrap_or("upload refused")),
+            ),
+            Err(e) => SendResult::failed(e),
+        }
+    }
+}
+
 fn attachments_of(message: &Value) -> Vec<Attachment> {
     let size = |v: &Value| v.get("file_size").and_then(Value::as_u64);
     let file_id = |v: &Value| id_text(v.get("file_id"));
@@ -790,43 +845,42 @@ impl Platform for TelegramAdapter {
         thread_id: Option<&str>,
     ) -> SendResult {
         let target = Path::new(path);
-        let data = match tokio::fs::read(target).await {
-            Ok(data) => data,
-            Err(_) => return SendResult::failed(format!("no file at {path}")),
-        };
-        let mut fields = vec![("chat_id", chat_id.to_string())];
-        if !caption.is_empty() {
-            let chars: Vec<char> = caption.chars().collect();
-            let fit = fitting_prefix(&chars, MAX_CAPTION_LENGTH, &|t: &str| utf16_len(t));
-            fields.push(("caption", chars[..fit].iter().collect()));
-        }
-        if let Some(thread) = thread_id {
-            fields.push(("message_thread_id", thread.to_string()));
-        }
         let name =
             target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-        let (boundary, body) = self.multipart(&fields, "document", &name, &data);
-        let response = self
-            .client
-            .post(format!("{}/bot{}/sendDocument", self.base_url, self.token))
-            .timeout(Duration::from_secs(120))
-            .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
-            .body(body)
-            .send()
-            .await;
-        let parsed = match response {
-            Ok(r) => r.json::<Value>().await.map_err(|e| self.scrub(&e.without_url().to_string())),
-            Err(e) => Err(self.scrub(&e.without_url().to_string())),
-        };
-        match parsed {
-            Ok(body) if body.get("ok").and_then(Value::as_bool) == Some(true) => {
-                SendResult::ok(id_text(body.pointer("/result/message_id")))
-            }
-            Ok(body) => SendResult::failed(
-                self.scrub(body.get("description").and_then(Value::as_str).unwrap_or("upload refused")),
-            ),
-            Err(e) => SendResult::failed(e),
+        self.upload("sendDocument", "document", &name, chat_id, target, caption, thread_id, None).await
+    }
+
+    /// `.ogg`/`.opus` goes as a voice bubble, `.mp3`/`.m4a` as audio; with ffmpeg on PATH any
+    /// other format is transcoded to Ogg/Opus first. The clip's length is sent when it can be
+    /// read, since Telegram shows `0:00` otherwise.
+    async fn send_voice(&self, chat_id: &str, path: &str, thread_id: Option<&str>) -> SendResult {
+        let mut target = PathBuf::from(path);
+        if !target.is_file() {
+            return SendResult::failed(format!("no file at {path}"));
         }
+        let mut transcoded = None;
+        if !crate::voice::VOICE_EXTENSIONS.contains(&crate::voice::extension_of(&target).as_str())
+            && let Some(ogg) = crate::voice::transcode_to_ogg_opus(&target).await
+        {
+            target = ogg.clone();
+            transcoded = Some(ogg);
+        }
+        let duration = crate::voice::duration_seconds(&target);
+        let extension = crate::voice::extension_of(&target);
+        let result = if crate::voice::VOICE_EXTENSIONS.contains(&extension.as_str()) {
+            self.upload("sendVoice", "voice", "voice.ogg", chat_id, &target, "", thread_id, duration).await
+        } else if crate::voice::AUDIO_EXTENSIONS.contains(&extension.as_str()) {
+            let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            self.upload("sendAudio", "audio", &name, chat_id, &target, "", thread_id, duration).await
+        } else {
+            let shown =
+                if extension.is_empty() { "that format".to_string() } else { format!(".{extension}") };
+            SendResult::failed(format!("Telegram cannot play {shown} as voice or audio"))
+        };
+        if let Some(temp) = transcoded {
+            let _ = std::fs::remove_file(temp);
+        }
+        result
     }
 
     async fn fetch_attachment(&self, file_id: &str, max_bytes: u64) -> anyhow::Result<Vec<u8>> {

@@ -357,3 +357,36 @@ async fn the_gateway_answers_over_long_polling() {
     runner.stop().await;
     assert!(receipts::receipt_path(&b.home, "777").exists());
 }
+
+#[tokio::test]
+async fn spoken_files_go_as_voice_or_audio_and_others_are_refused() {
+    let b = bot("").await;
+    let adapter = b.adapter(json!({}));
+    let ogg = b.home.join("reply.ogg");
+    std::fs::write(&ogg, crate::voice::tests::tiny_opus(3.0)).unwrap();
+    let sent = adapter.send_voice("42", &ogg.display().to_string(), Some("5")).await;
+    assert!(sent.success, "{sent:?}");
+    let raw = b.fake.raw.lock().unwrap().iter().find(|(m, _)| m == "sendVoice").unwrap().1.clone();
+    let body = String::from_utf8_lossy(&raw);
+    assert!(body.contains("name=\"voice\"; filename=\"voice.ogg\""), "{body}");
+    assert!(body.contains("name=\"duration\"\r\n\r\n3\r\n") && body.contains("name=\"message_thread_id\""));
+
+    // Not Ogg: ffmpeg (when present) cannot make sense of these bytes, so it goes as audio.
+    let mp3 = b.home.join("reply.mp3");
+    std::fs::write(&mp3, b"ID3 not really audio").unwrap();
+    assert!(adapter.send_voice("42", &mp3.display().to_string(), None).await.success);
+    assert!(b.fake.calls("sendAudio").len() == 1);
+
+    let text = b.home.join("notes.txt");
+    std::fs::write(&text, "words").unwrap();
+    let refused = adapter.send_voice("42", &text.display().to_string(), None).await;
+    assert!(refused.error.unwrap().contains("cannot play .txt"));
+    assert!(!adapter.send_voice("42", "/nonexistent/x.ogg", None).await.success);
+    // No temporary transcode is left behind.
+    let left: Vec<_> = std::fs::read_dir(&b.home)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".voice-"))
+        .collect();
+    assert!(left.is_empty());
+}
