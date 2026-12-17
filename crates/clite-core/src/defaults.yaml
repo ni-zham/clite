@@ -55,7 +55,7 @@ tool_result_max_chars: 100000
 file_read_max_chars: 100000
 compression:
   enabled: true
-  threshold: 0.50
+  threshold: 0.85
   protect_first_n: 3
   protect_last_n: 20
   max_attempts: 3

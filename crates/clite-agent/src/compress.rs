@@ -147,7 +147,7 @@ pub struct CompressSettings {
 
 impl CompressSettings {
     pub fn from_config(config: &Config, context_length: u64) -> Self {
-        let mut percent = config.get_f64("compression.threshold").filter(|v| *v > 0.0).unwrap_or(0.5);
+        let mut percent = config.get_f64("compression.threshold").filter(|v| *v > 0.0).unwrap_or(0.85);
         if context_length < SMALL_WINDOW_LIMIT {
             percent = percent.max(SMALL_WINDOW_THRESHOLD);
         }
