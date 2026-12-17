@@ -5,10 +5,11 @@
 //! in the home's `.env`. A delivery must carry `X-Clite-Signature: sha256=<hex HMAC of the
 //! body>`. Its payload reaches the agent fenced as untrusted data, after the configured prompt.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use hmac::{Hmac, Mac};
@@ -38,9 +39,38 @@ fn not_found() -> Response {
     (StatusCode::NOT_FOUND, axum::Json(json!({"error": "not found"}))).into_response()
 }
 
-/// Telegram and WhatsApp deliver to their own routes, for the messaging gateway's adapters.
-pub async fn platform_not_here() -> Response {
-    not_found()
+/// Meta's subscription check on `/api/webhooks/whatsapp` (a `GET` with `hub.mode`,
+/// `hub.verify_token` and `hub.challenge`): the challenge comes back as plain text only when the
+/// gateway's WhatsApp adapter holds that verify token.
+pub async fn whatsapp_verify(Query(query): Query<HashMap<String, String>>) -> Response {
+    let Some(gateway) = clite_core::messaging::active() else {
+        return not_found();
+    };
+    match gateway.webhook_verify("whatsapp", &query).await {
+        (200, challenge) => (StatusCode::OK, challenge).into_response(),
+        (404, _) => not_found(),
+        (status, _) => {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+            (status, axum::Json(json!({"error": "forbidden"}))).into_response()
+        }
+    }
+}
+
+/// A WhatsApp delivery pushed to `/api/webhooks/whatsapp`. Like Telegram's, it reaches the
+/// gateway running in this process, whose adapter checks `X-Hub-Signature-256` (an HMAC of the
+/// body under the app secret) before it reads anything.
+pub async fn whatsapp(headers: HeaderMap, raw: Bytes) -> Response {
+    let Some(gateway) = clite_core::messaging::active() else {
+        return not_found();
+    };
+    let signature =
+        headers.get("x-hub-signature-256").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+    let (status, ok) = gateway.webhook("whatsapp", &raw, signature.as_deref()).await;
+    if status == 404 {
+        return not_found();
+    }
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::UNAUTHORIZED);
+    (status, axum::Json(json!({"ok": ok}))).into_response()
 }
 
 /// A Telegram update pushed to `/api/webhooks/telegram`. It reaches the gateway running in this

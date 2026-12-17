@@ -257,10 +257,11 @@ pub fn router(state: Arc<AppState>) -> Router {
     // adapter checks that header.
     open = open.route("/api/webhooks/telegram", post(crate::webhooks::telegram));
     if webhooks {
-        // WhatsApp's adapter is not in this build yet.
+        // Meta cannot send the token either: its subscription check needs the verify token and
+        // each delivery the app secret's signature, both checked by the gateway's adapter.
         open = open.route(
             "/api/webhooks/whatsapp",
-            get(crate::webhooks::platform_not_here).post(crate::webhooks::platform_not_here),
+            get(crate::webhooks::whatsapp_verify).post(crate::webhooks::whatsapp),
         );
     }
     open.merge(guarded).layer(limit).with_state(state)
