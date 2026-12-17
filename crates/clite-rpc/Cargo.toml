@@ -12,6 +12,7 @@ clite-tools.workspace = true
 clite-state.workspace = true
 clite-agent.workspace = true
 clite-cron.workspace = true
+clite-ext.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 tokio.workspace = true

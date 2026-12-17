@@ -1,9 +1,8 @@
 //! The method handlers (port of `rpc/methods/*.py`). Each takes the raw params, checks them
 //! against the method's contract and returns the result object.
 //!
-//! Hooks, MCP servers and plugins arrive in later phases of the port: their
-//! listing methods answer with empty lists, and the ones that would change something say that
-//! the feature is not in this build yet.
+//! Plugins, shell hooks and MCP servers are read through `clite-ext`, the same code the agent
+//! loads them with.
 
 use std::sync::Arc;
 
@@ -31,10 +30,6 @@ pub(crate) fn parse<T: DeserializeOwned>(method: &str, params: Value) -> Result<
 
 fn ok() -> Outcome {
     Ok(json!({"ok": true}))
-}
-
-fn later(what: &str) -> RpcError {
-    RpcError::failed(format!("{what} are not in this build of clite-rust yet"))
 }
 
 #[derive(Deserialize)]
@@ -160,8 +155,8 @@ pub async fn dispatch(server: &Arc<RpcServer>, method: &str, params: Value) -> O
         "tools.list" => tools_list(server, params),
         "skills.list" => Ok(json!({"skills": skills(&server.hub().factory.paths())})),
         "skills.view" => skills_view(server, params),
-        "plugins.list" => Ok(json!({"plugins": []})),
-        "plugins.set_enabled" => Err(later("plugins")),
+        "plugins.list" => Ok(plugins_state(server)),
+        "plugins.set_enabled" => plugins_set_enabled(server, params),
         "credentials.list" => Ok(credentials(server)),
         "credentials.set" => credentials_set(server, params),
         "credentials.delete" => {
@@ -178,12 +173,8 @@ pub async fn dispatch(server: &Arc<RpcServer>, method: &str, params: Value) -> O
         }
         "memory.get" => Ok(memory_state(server, None)),
         "memory.set" => memory_set(server, params),
-        "hooks.status" => Ok(json!({
-            "hooks": [],
-            "pending": 0,
-            "allowlist_path": server.hub().factory.paths().home.join("shell-hooks-allowlist.json").display().to_string(),
-        })),
-        "mcp.status" => Ok(json!({"servers": [], "configured": 0})),
+        "hooks.status" => Ok(hooks_status(server)),
+        "mcp.status" => Ok(mcp_status(server)),
         "attachment.save" => attachment_save(server, params),
         "cron.list" => crate::cron::list(server),
         "cron.history" => crate::cron::history(server, params),
@@ -221,6 +212,79 @@ fn display_home(paths: &Paths) -> String {
 
 fn dirs_home() -> Option<String> {
     std::env::var("HOME").ok().filter(|h| !h.is_empty())
+}
+
+// ── extensions ───────────────────────────────────────────────────────────────────────────
+
+fn work_dir() -> std::path::PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
+/// Every plugin, loaded the way the agent loads them, with its status.
+fn plugins_state(server: &RpcServer) -> Value {
+    let paths = server.hub().factory.paths();
+    let plugins = clite_ext::plugins::load_all(&paths, &server.config(), &work_dir());
+    json!({"plugins": plugins.iter().map(clite_ext::plugins::PluginInfo::summary).collect::<Vec<_>>()})
+}
+
+fn plugins_set_enabled(server: &RpcServer, params: Value) -> Outcome {
+    #[derive(Deserialize)]
+    struct P {
+        name: String,
+        enabled: bool,
+    }
+    let p: P = parse("plugins.set_enabled", params)?;
+    let paths = server.hub().factory.paths();
+    if !clite_ext::plugins::discover(&paths, &work_dir()).contains_key(&p.name) {
+        return Err(RpcError::failed(format!("no plugin named {:?}", p.name)));
+    }
+    clite_ext::plugins::set_plugin_enabled(&paths, &p.name, p.enabled).map_err(RpcError::from)?;
+    Ok(plugins_state(server))
+}
+
+/// The shell hooks of `config.yaml` and whether each is approved on this machine. Approving
+/// stays a local act (`hooks approve`): the dashboard only reports.
+fn hooks_status(server: &RpcServer) -> Value {
+    let paths = server.hub().factory.paths();
+    let hooks: Vec<Value> = clite_ext::plugins::configured_hooks(&server.config())
+        .iter()
+        .map(|hook| {
+            json!({
+                "event": hook.event,
+                "command": hook.command,
+                "matcher": hook.matcher,
+                "timeout": hook.timeout,
+                "fail_closed": hook.fail_closed,
+                "approved": clite_ext::plugins::is_approved(&paths, hook),
+            })
+        })
+        .collect();
+    let pending = hooks.iter().filter(|h| h["approved"] != json!(true)).count();
+    json!({
+        "hooks": hooks,
+        "pending": pending,
+        "allowlist_path": clite_ext::plugins::shell_hooks::allowlist_path(&paths).display().to_string(),
+    })
+}
+
+/// The MCP servers this process has started, and how many the config names.
+fn mcp_status(server: &RpcServer) -> Value {
+    let paths = server.hub().factory.paths();
+    let servers: Vec<Value> = clite_ext::mcp::mcp_servers_snapshot(&paths)
+        .into_iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "transport": s.transport,
+                "alive": s.alive,
+                "tools": s.tools,
+                "resources": s.resources,
+                "prompts": s.prompts,
+                "tools_changed": s.tools_changed,
+            })
+        })
+        .collect();
+    json!({"servers": servers, "configured": clite_ext::mcp::configured_servers(&server.config()).len()})
 }
 
 // ── system ───────────────────────────────────────────────────────────────────────────────

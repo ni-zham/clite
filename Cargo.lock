@@ -618,6 +618,7 @@ dependencies = [
  "clite-agent",
  "clite-core",
  "clite-cron",
+ "clite-ext",
  "clite-providers",
  "clite-state",
  "clite-tools",
