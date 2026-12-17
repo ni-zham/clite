@@ -71,7 +71,7 @@ Status: **ada** (sudah di Rust), **sebagian**, **belum**.
 | --- | --- |
 | read_file, write_file, patch, search_files, terminal, process, execute_code, todo, clarify, delegate_task, web_fetch, web_search (Tavily), skills_list, skill_view, memory, session_search | ada |
 | recall, agent_task, cronjob, send_message, send_file, skill_manage | belum |
-| browser, vision_analyze, image_generate, text_to_speech | belum |
+| browser, vision_analyze, image_generate, text_to_speech | ada |
 | Gate persetujuan (shell, python, file_safety, self_access, redaksi) | ada |
 | Mode persetujuan `smart` (reviewer model) | belum (berjalan seperti `manual`) |
 | Checkpoint dan rollback (`tools/checkpoints.py`, `/rollback`, `/checkpoints`) | belum |
@@ -220,7 +220,14 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 - [ ] Vault memori, recall, konsolidasi; insights; eval dan evolve
 
 ### Fase 9: media
-- [ ] Browser, vision, pembuat gambar, TTS/STT; ACP
+- [x] Browser, vision, pembuat gambar, TTS/STT; ACP
+- [x] Tool `browser` lewat Chrome DevTools Protocol (pengganti Playwright): nama, aksi, dan skema
+      argumen sama dengan `browser.py`; Chrome/Chromium dari `browser.executable_path`, PATH, atau
+      `browser.cdp_url`; tanpa Chrome tool mengembalikan error yang menyebut Chrome. Setiap request
+      halaman dicek lewat `Fetch` (http/https, `blocked_domains`, `allowed_domains`, alamat privat).
+      Klik, ketik, dan tekan tombol lewat gate persetujuan (kunci `browser_interactive`); `plan`
+      menolak, `browser.interactive_domains` disetujui di depan; kolom kata sandi selalu ditolak.
+      Tes memakai endpoint DevTools palsu; tes dengan Chrome sungguhan diberi `#[ignore]`
 
 ### Fase 10: MikroTik dan computer use
 - [x] Tool `mikrotik`: RouterOS API 8728/8729 (rustls, pin CA) dan REST v7, `mikrotik.routers` dengan
