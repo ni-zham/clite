@@ -617,7 +617,7 @@ fn handle_rollback(rt: &Runtime, args: &str) -> SlashResult {
             }
         }
     };
-    let result = clite_tools::checkpoints::rollback(&rt.paths(), &rt.session_id(), turns);
+    let result = clite_tools::checkpoints::rollback(&rt.paths(), &rt.session_id(), turns, &rt.config());
     if result.is_empty() {
         return ok(NO_CHECKPOINTS);
     }
@@ -645,7 +645,7 @@ fn handle_checkpoints(rt: &Runtime) -> SlashResult {
             when(group.created_at),
             if n == 1 { "" } else { "s" }
         ));
-        lines.extend(group.changes.iter().map(|c| format!("  {:<8} {}", c.kind, c.path)));
+        lines.extend(group.changes.iter().map(|c| format!("  {:<8} {}", c.kind, c.shown())));
     }
     lines.push("Undo the last turn with /rollback, or the last N with /rollback N.".into());
     SlashResult {

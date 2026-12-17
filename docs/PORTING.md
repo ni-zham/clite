@@ -241,7 +241,9 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 ### Fase 7: lingkungan eksekusi
 - [x] Backend docker (termasuk mode strict) dan ssh (ControlMaster), `hosts`, `/hosts`,
       `clite-rust hosts list|check`, pencarian jarak jauh; perintah jarak jauh lewat gate yang sama
-- [ ] Edit file lewat ssh belum masuk checkpoint; kontainer chat gateway baru dibuang saat proses keluar
+- [x] Edit file lewat ssh masuk checkpoint (byte lama dibaca lewat koneksi); `/rollback` memulihkannya di host
+      lewat koneksi baru dari config (host yang tak lagi dikonfigurasi dilewati). Docker sudah tercatat lokal (bind-mount)
+- [ ] Kontainer chat gateway baru dibuang saat proses keluar
 
 ### Fase 8: provider dan memori lanjutan
 - [x] Responses API (model Codex memakainya otomatis), tabel harga dan biaya per panggilan di `/usage`,

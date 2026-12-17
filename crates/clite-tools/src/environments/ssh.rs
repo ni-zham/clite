@@ -355,6 +355,13 @@ impl SshEnvironment {
         if probe.output.contains('\0') {
             return Ok(FileRead { content: String::new(), size: info.size, binary: true });
         }
+        let raw = self.read_bytes(path, max_bytes).await?;
+        Ok(FileRead { content: String::from_utf8_lossy(&raw).into_owned(), size: info.size, binary: false })
+    }
+
+    /// The bytes of `path` as they are (the first `max_bytes` when given), binary or not.
+    pub async fn read_bytes(&self, path: &str, max_bytes: Option<u64>) -> Result<Vec<u8>, String> {
+        let q = quote(path);
         let command = match max_bytes {
             Some(max) => format!("head -c {} {q} | base64", max * 4 / 3 + 8),
             None => format!("base64 {q}"),
@@ -375,7 +382,7 @@ impl SshEnvironment {
         if let Some(max) = max_bytes {
             raw.truncate(max as usize);
         }
-        Ok(FileRead { content: String::from_utf8_lossy(&raw).into_owned(), size: info.size, binary: false })
+        Ok(raw)
     }
 
     /// The command that writes stdin (base64) to `path` through a temp file in the same
@@ -391,15 +398,21 @@ impl SshEnvironment {
 
     /// Create or replace `path` with `content`; parent directories are created.
     pub async fn write_file(&self, path: &str, content: &str) -> Result<(), String> {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
         let me = self.clone();
-        let script = Self::write_script(path);
-        let result = tokio::task::spawn_blocking(move || {
-            me.start()?;
-            Ok::<_, String>(me.run_ssh(&script, Duration::from_secs(120), Some(encoded.as_bytes())))
-        })
-        .await
-        .map_err(|e| e.to_string())??;
+        let path = path.to_string();
+        let bytes = content.as_bytes().to_vec();
+        tokio::task::spawn_blocking(move || me.write_bytes_blocking(&path, &bytes))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    /// Create or replace `path` with `bytes` and wait (blocking): the write half of
+    /// `write_file`, also used by `/rollback`, which runs outside any tool call.
+    pub fn write_bytes_blocking(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        self.start()?;
+        let result =
+            self.run_ssh(&Self::write_script(path), Duration::from_secs(120), Some(encoded.as_bytes()));
         if result.exit_code != 0 {
             let message = result.output.trim();
             return Err(if message.is_empty() {
@@ -407,6 +420,16 @@ impl SshEnvironment {
             } else {
                 message.to_string()
             });
+        }
+        Ok(())
+    }
+
+    /// Remove the file `path` and wait (blocking), for `/rollback`.
+    pub fn remove_file_blocking(&self, path: &str) -> Result<(), String> {
+        self.start()?;
+        let result = self.run_ssh(&format!("rm -f -- {}", quote(path)), Duration::from_secs(30), None);
+        if result.exit_code != 0 {
+            return Err(format!("could not delete {path}: {}", result.output.trim()));
         }
         Ok(())
     }

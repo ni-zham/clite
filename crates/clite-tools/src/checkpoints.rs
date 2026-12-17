@@ -7,6 +7,12 @@
 //! reasoning about single edits. A `/goal` run is one user turn, and so are the subagents a turn
 //! starts: their edits land in the parent's turn.
 //!
+//! With the SSH backend the file tools work on the remote host, so the previous bytes are read
+//! over the same connection and the change remembers the host (`remote`); `/rollback` puts the
+//! file back over a fresh connection to that host, built from the current config (a host no
+//! longer configured is reported as skipped). Docker bind-mounts the working directory, so its
+//! edits are local files and need nothing extra.
+//!
 //! Only files changed through the file tools are recorded. A `terminal` command writes through
 //! the shell and never passes here; that is the documented boundary of the feature.
 //!
@@ -17,9 +23,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use clite_core::{Paths, SessionState, ToolContext};
+use clite_core::{Config, Paths, SessionState, ToolContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::environments::SshEnvironment;
 
 /// The `SessionState` key the agent sets at the start of every user turn:
 /// `{"session": <root session id>, "turn": <n>}`.
@@ -44,6 +52,37 @@ pub struct Change {
     pub size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_reason: Option<String>,
+    /// The remote host the file lives on (`None`: this machine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteRef>,
+}
+
+impl Change {
+    /// The path as `/checkpoints` and `/rollback` show it: `host:path` for a remote file.
+    pub fn shown(&self) -> String {
+        match &self.remote {
+            Some(r) => format!("{}:{}", r.host, self.path),
+            None => self.path.clone(),
+        }
+    }
+}
+
+/// Where a remote file of a checkpoint lives. Only the address is kept; the client, key and
+/// options come from the config at rollback time.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RemoteRef {
+    /// The backend, `ssh`.
+    pub backend: String,
+    /// `user@host` or an alias, as `terminal.ssh.host` names it.
+    pub host: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub port: String,
+}
+
+impl RemoteRef {
+    pub fn ssh(env: &SshEnvironment) -> RemoteRef {
+        RemoteRef { backend: "ssh".into(), host: env.settings.host.clone(), port: env.settings.port.clone() }
+    }
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -190,6 +229,8 @@ pub struct Before {
     pub existed: bool,
     /// The bytes, unless the file was too large (then the reason).
     pub bytes: Result<Option<Vec<u8>>, String>,
+    /// The remote host the file lives on (`None`: this machine).
+    pub remote: Option<RemoteRef>,
 }
 
 /// Capture `path` before a write. Cheap when the file does not exist.
@@ -208,7 +249,23 @@ pub fn capture(path: &Path) -> Before {
             }
         }
     };
-    Before { path: path.to_path_buf(), existed, bytes }
+    Before { path: path.to_path_buf(), existed, bytes, remote: None }
+}
+
+/// Capture the remote file `path` over the SSH connection before a write.
+pub async fn capture_remote(env: &SshEnvironment, path: &str) -> Before {
+    let info = env.stat(path).await;
+    let bytes = if !info.is_file {
+        Ok(None)
+    } else if info.size > MAX_FILE_BYTES {
+        Err(format!("file is {} bytes, larger than the {MAX_FILE_BYTES}-byte checkpoint limit", info.size))
+    } else {
+        env.read_bytes(path, None)
+            .await
+            .map(Some)
+            .map_err(|e| format!("could not read the previous content: {e}"))
+    };
+    Before { path: PathBuf::from(path), existed: info.is_file, bytes, remote: Some(RemoteRef::ssh(env)) }
 }
 
 /// Record a change the tool just made (after the write succeeded). Returns whether the
@@ -238,7 +295,7 @@ pub fn record_change(
     let dir = turn_dir(paths, session, turn);
     let mut group = read_manifest(&dir).unwrap_or(TurnGroup { turn, created_at: now(), changes: Vec::new() });
     let path = before.path.to_string_lossy().to_string();
-    if let Some(existing) = group.changes.iter().find(|c| c.path == path) {
+    if let Some(existing) = group.changes.iter().find(|c| c.path == path && c.remote == before.remote) {
         return Some(existing.clone());
     }
     let kind = if !before.existed {
@@ -248,8 +305,14 @@ pub fn record_change(
     } else {
         "modified"
     };
-    let mut change =
-        Change { path: path.clone(), kind: kind.into(), saved: None, size: 0, skipped_reason: None };
+    let mut change = Change {
+        path: path.clone(),
+        kind: kind.into(),
+        saved: None,
+        size: 0,
+        skipped_reason: None,
+        remote: before.remote.clone(),
+    };
     if before.existed {
         match before.bytes {
             Ok(Some(bytes)) => {
@@ -283,36 +346,95 @@ fn now() -> f64 {
 // ── rollback ─────────────────────────────────────────────────────────────────────────────
 
 /// Restore the last `turns` turn groups of `session` and drop them, newest first, so a file
-/// edited in two turns ends at its oldest saved state.
-pub fn rollback(paths: &Paths, session: &str, turns: usize) -> RollbackResult {
+/// edited in two turns ends at its oldest saved state. `config` names the hosts remote files
+/// are put back on.
+pub fn rollback(paths: &Paths, session: &str, turns: usize, config: &Config) -> RollbackResult {
     let _lock = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut result = RollbackResult::default();
     let groups = list(paths, session);
     let take = turns.max(1).min(groups.len());
+    let mut hosts = Hosts { config, home: &paths.home, open: Vec::new() };
     for group in groups[groups.len() - take..].iter().rev() {
         let dir = turn_dir(paths, session, group.turn);
-        rollback_group(&dir, group, &mut result);
+        rollback_group(&dir, group, &mut hosts, &mut result);
         let _ = std::fs::remove_dir_all(&dir);
         result.restored_groups.push(group.turn);
     }
+    hosts.close();
     result.restored_groups.reverse();
     result
 }
 
-fn rollback_group(dir: &Path, group: &TurnGroup, result: &mut RollbackResult) {
-    for change in group.changes.iter().rev() {
-        let target = Path::new(&change.path);
-        if change.kind == "created" {
-            let removed = if target.is_dir() {
-                std::fs::remove_dir_all(target)
-            } else if target.exists() {
-                std::fs::remove_file(target)
+/// The remote hosts a rollback reaches, connected once each.
+struct Hosts<'a> {
+    config: &'a Config,
+    home: &'a Path,
+    open: Vec<(RemoteRef, Result<SshEnvironment, String>)>,
+}
+
+impl Hosts<'_> {
+    fn get(&mut self, remote: &RemoteRef) -> Result<&SshEnvironment, String> {
+        if !self.open.iter().any(|(r, _)| r == remote) {
+            let env = if remote.backend != "ssh" {
+                Err(format!("unknown backend {}", remote.backend))
             } else {
-                Ok(())
+                match crate::environments::ssh_for_checkpoint(
+                    self.config,
+                    &remote.host,
+                    &remote.port,
+                    self.home,
+                ) {
+                    None => Err(format!("the SSH host {} is no longer configured", remote.host)),
+                    Some(env) => env.start().map(|()| env),
+                }
+            };
+            self.open.push((remote.clone(), env));
+        }
+        let (_, env) = self.open.iter().find(|(r, _)| r == remote).expect("just added");
+        env.as_ref().map_err(|e| e.clone())
+    }
+
+    fn close(self) {
+        for (_, env) in self.open {
+            if let Ok(env) = env {
+                env.cleanup();
+            }
+        }
+    }
+}
+
+fn remove_local(target: &Path) -> Result<(), String> {
+    let removed = if target.is_dir() {
+        std::fs::remove_dir_all(target)
+    } else if target.exists() {
+        std::fs::remove_file(target)
+    } else {
+        Ok(())
+    };
+    removed.map_err(|e| e.to_string())
+}
+
+fn rollback_group(dir: &Path, group: &TurnGroup, hosts: &mut Hosts<'_>, result: &mut RollbackResult) {
+    for change in group.changes.iter().rev() {
+        let shown = change.shown();
+        let env = match &change.remote {
+            None => None,
+            Some(remote) => match hosts.get(remote) {
+                Ok(env) => Some(env),
+                Err(reason) => {
+                    result.skipped.push((shown, reason));
+                    continue;
+                }
+            },
+        };
+        if change.kind == "created" {
+            let removed = match env {
+                None => remove_local(Path::new(&change.path)),
+                Some(env) => env.remove_file_blocking(&change.path),
             };
             match removed {
-                Ok(()) => result.removed.push(change.path.clone()),
-                Err(e) => result.skipped.push((change.path.clone(), format!("could not remove: {e}"))),
+                Ok(()) => result.removed.push(shown),
+                Err(e) => result.skipped.push((shown, format!("could not remove: {e}"))),
             }
             continue;
         }
@@ -321,19 +443,23 @@ fn rollback_group(dir: &Path, group: &TurnGroup, result: &mut RollbackResult) {
                 .skipped_reason
                 .clone()
                 .unwrap_or_else(|| "no saved copy of the previous content".into());
-            result.skipped.push((change.path.clone(), reason));
+            result.skipped.push((shown, reason));
             continue;
         };
         let bytes = match std::fs::read(dir.join(FILES_DIRNAME).join(saved)) {
             Ok(b) => b,
             Err(e) => {
-                result.skipped.push((change.path.clone(), format!("could not read the saved copy: {e}")));
+                result.skipped.push((shown, format!("could not read the saved copy: {e}")));
                 continue;
             }
         };
-        match clite_core::io::atomic_write(target, &bytes) {
-            Ok(()) => result.restored.push(change.path.clone()),
-            Err(e) => result.skipped.push((change.path.clone(), format!("could not restore: {e}"))),
+        let restored = match env {
+            None => clite_core::io::atomic_write(Path::new(&change.path), &bytes).map_err(|e| e.to_string()),
+            Some(env) => env.write_bytes_blocking(&change.path, &bytes),
+        };
+        match restored {
+            Ok(()) => result.restored.push(shown),
+            Err(e) => result.skipped.push((shown, format!("could not restore: {e}"))),
         }
     }
 }
@@ -417,15 +543,15 @@ mod tests {
         std::fs::write(&edited, "four").unwrap();
         record_change(&paths, "s1", 2, b, false).unwrap();
 
-        let r = rollback(&paths, "s1", 1);
+        let r = rollback(&paths, "s1", 1, &Config::default());
         assert_eq!(r.restored_groups, vec![2]);
         assert_eq!(std::fs::read_to_string(&edited).unwrap(), "three");
-        let r = rollback(&paths, "s1", 5);
+        let r = rollback(&paths, "s1", 5, &Config::default());
         assert_eq!(r.restored_groups, vec![1]);
         assert_eq!(std::fs::read_to_string(&edited).unwrap(), "one");
         assert!(!made.exists());
         assert_eq!(r.summary(), "Rolled back 1 turn: 1 file restored, 1 file removed.");
-        assert!(rollback(&paths, "s1", 1).is_empty());
+        assert!(rollback(&paths, "s1", 1, &Config::default()).is_empty());
     }
 
     #[test]
@@ -438,7 +564,7 @@ mod tests {
         assert_eq!(record_change(&paths, "s", 7, b, true).unwrap().kind, "deleted");
         // A fresh session state (a resumed session) continues above the stored turns.
         assert_eq!(begin_turn(&SessionState::default(), &paths, "s"), 8);
-        rollback(&paths, "s", 1);
+        rollback(&paths, "s", 1, &Config::default());
         assert_eq!(std::fs::read_to_string(&gone).unwrap(), "keep me");
     }
 

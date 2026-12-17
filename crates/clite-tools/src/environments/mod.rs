@@ -245,6 +245,36 @@ pub fn host_environment(ctx: &ToolContext, name: &str) -> Result<Arc<Remote>, St
     Ok(env.clone())
 }
 
+/// A fresh SSH environment to the host a checkpoint was recorded on, built from the current
+/// config: `terminal.ssh`, else a machine of the `hosts` inventory with the same address and
+/// port. `None` when no configured host matches (the manifest never names the client to run).
+pub fn ssh_for_checkpoint(
+    config: &Config,
+    host: &str,
+    port: &str,
+    home: &std::path::Path,
+) -> Option<SshEnvironment> {
+    let same_port = |p: &str| normal_port(p) == normal_port(port);
+    let timeout = crate::env::default_timeout(config);
+    if let Ok((settings, cwd)) = ssh::SshSettings::from_config(config)
+        && settings.host == host
+        && same_port(&settings.port)
+    {
+        return Some(SshEnvironment::new(settings, &cwd, timeout, home));
+    }
+    hosts::inventory(config).into_iter().find(|h| h.target() == host && same_port(&h.port)).map(|h| {
+        let (settings, cwd) = ssh::SshSettings::for_host(&h, config);
+        SshEnvironment::new(settings, &cwd, timeout, home)
+    })
+}
+
+fn normal_port(port: &str) -> &str {
+    match port.trim() {
+        "" => "22",
+        p => p,
+    }
+}
+
 /// Where the file tools of a task read and write.
 pub enum FileAccess {
     /// The host filesystem (local, and Docker's bind-mounted workspace).

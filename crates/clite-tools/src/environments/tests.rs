@@ -633,6 +633,87 @@ async fn file_tools_work_over_ssh() {
 }
 
 #[tokio::test]
+async fn file_changes_over_ssh_are_checkpointed_and_rolled_back_on_the_host() {
+    use crate::checkpoints;
+    let d = tempfile::tempdir().unwrap();
+    let remote = d.path().join("remote");
+    std::fs::create_dir(&remote).unwrap();
+    std::fs::write(remote.join("keep.txt"), "old\n").unwrap();
+    std::fs::write(remote.join("raw.bin"), [0xffu8, 0, 1, 0xfe]).unwrap();
+    std::fs::write(remote.join("gone.txt"), "bring me back\n").unwrap();
+    let fake = Fake::ssh();
+    let c = ctx(d.path(), &ssh_yaml(&fake, &format!("    cwd: {}\n", remote.display())));
+    assert_eq!(checkpoints::begin_turn(&c.session_state, &c.paths, "s1"), 1);
+
+    let r = call(&file::WriteFileTool, json!({"path": "keep.txt", "content": "new\n"}), &c).await;
+    assert_eq!(r["checkpointed"], true, "{r}");
+    let r = call(&file::WriteFileTool, json!({"path": "raw.bin", "content": "text now"}), &c).await;
+    assert_eq!(r["checkpointed"], true, "{r}");
+    let r = call(&file::WriteFileTool, json!({"path": "made.txt", "content": "x"}), &c).await;
+    assert_eq!(r["created"], true, "{r}");
+    let r =
+        call(&file::PatchTool, json!({"mode": "patch", "patch": "*** Delete File: gone.txt\n"}), &c).await;
+    assert_eq!(r["count"], 1, "{r}");
+    assert!(!remote.join("gone.txt").exists());
+    // A second edit in the same turn keeps the state from before the turn.
+    let r =
+        call(&file::PatchTool, json!({"path": "keep.txt", "old_string": "new", "new_string": "newer"}), &c)
+            .await;
+    assert_eq!(r["replacements"], 1, "{r}");
+
+    let groups = checkpoints::list(&c.paths, "s1");
+    assert_eq!(groups.len(), 1);
+    let kinds: Vec<(&str, &str)> =
+        groups[0].changes.iter().map(|ch| (ch.kind.as_str(), ch.path.rsplit('/').next().unwrap())).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("modified", "keep.txt"),
+            ("modified", "raw.bin"),
+            ("created", "made.txt"),
+            ("deleted", "gone.txt")
+        ]
+    );
+    let remote_ref = groups[0].changes[0].remote.clone().expect("a remote change");
+    assert_eq!((remote_ref.backend.as_str(), remote_ref.host.as_str()), ("ssh", "me@build-box"));
+    cleanup_environment(&c.task_id);
+
+    // A host that is no longer configured is reported, not guessed.
+    let r = checkpoints::rollback(&c.paths, "s1", 1, &Config::default());
+    assert!(r.restored.is_empty() && r.removed.is_empty(), "{r:?}");
+    assert_eq!(r.skipped.len(), 4);
+    assert!(r.skipped[0].0.starts_with("me@build-box:/"), "{r:?}");
+    assert!(r.skipped[0].1.contains("no longer configured"), "{r:?}");
+
+    // Record the turn again, then roll it back over a fresh connection.
+    let c = ctx(d.path(), &ssh_yaml(&fake, &format!("    cwd: {}\n", remote.display())));
+    std::fs::write(remote.join("keep.txt"), "old\n").unwrap();
+    std::fs::write(remote.join("raw.bin"), [0xffu8, 0, 1, 0xfe]).unwrap();
+    std::fs::write(remote.join("gone.txt"), "bring me back\n").unwrap();
+    std::fs::remove_file(remote.join("made.txt")).unwrap();
+    checkpoints::begin_turn(&c.session_state, &c.paths, "s1");
+    call(&file::WriteFileTool, json!({"path": "keep.txt", "content": "new\n"}), &c).await;
+    call(&file::WriteFileTool, json!({"path": "raw.bin", "content": "text now"}), &c).await;
+    call(&file::WriteFileTool, json!({"path": "made.txt", "content": "x"}), &c).await;
+    call(&file::PatchTool, json!({"mode": "patch", "patch": "*** Delete File: gone.txt\n"}), &c).await;
+    cleanup_environment(&c.task_id);
+    let r = checkpoints::rollback(&c.paths, "s1", 1, &c.config);
+    assert!(r.skipped.is_empty(), "{r:?}");
+    assert_eq!(r.restored.len(), 3);
+    assert_eq!(r.removed, vec![format!("me@build-box:{}", remote.join("made.txt").display())]);
+    assert_eq!(std::fs::read_to_string(remote.join("keep.txt")).unwrap(), "old\n");
+    assert_eq!(std::fs::read(remote.join("raw.bin")).unwrap(), vec![0xffu8, 0, 1, 0xfe]);
+    assert_eq!(std::fs::read_to_string(remote.join("gone.txt")).unwrap(), "bring me back\n");
+    assert!(!remote.join("made.txt").exists());
+    assert!(checkpoints::list(&c.paths, "s1").is_empty());
+    // The rollback closed the connection it opened.
+    assert_eq!(
+        fake.calls().last().unwrap()[fake.calls().last().unwrap().len() - 4..],
+        strings(&["-O", "exit", "--", "me@build-box"])
+    );
+}
+
+#[tokio::test]
 async fn search_runs_as_one_remote_program() {
     let d = tempfile::tempdir().unwrap();
     let remote = d.path().join("remote");

@@ -3,8 +3,9 @@
 //!
 //! The tools decide what to read and write, validate it and pass it through the same gate as
 //! on this machine; the environment only transports the bytes. `search_files` runs as one
-//! remote program when the host has `python3`, and walks file by file otherwise. Changes made
-//! here are not checkpointed: `/rollback` restores files on this machine only.
+//! remote program when the host has `python3`, and walks file by file otherwise. Changes are
+//! checkpointed like local ones: the previous bytes are read over the connection first, and
+//! `/rollback` puts them back on the host.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -17,7 +18,6 @@ use serde_json::{Value, json};
 
 use crate::environments::ssh::{SearchRequest, SshEnvironment, posix_join, posix_parent};
 use crate::environments::{FileAccess, Remote};
-use crate::guard;
 use crate::patching::{PatchHunk, apply_replacement, find_tolerant_match};
 use crate::tools::file::{DIFF_MAX_CHARS, MAX_LINE_CHARS, MAX_READ_BYTES, render_read, replace_text};
 use crate::tools::search::{
@@ -25,6 +25,7 @@ use crate::tools::search::{
     WALK_MAX_DEPTH, name_matcher,
 };
 use crate::util::{self, arg_bool, arg_int, arg_nonempty, error, error_with};
+use crate::{checkpoints, guard};
 
 /// `Ok(Some(env))` when the task's files live over SSH, `Ok(None)` when they are on this host.
 pub(crate) fn ssh_files(ctx: &ToolContext) -> Result<Option<Arc<Remote>>, String> {
@@ -100,11 +101,13 @@ pub(crate) async fn write_file(env: &Remote, raw: &str, content: &str, ctx: &Too
     if !decision.approved {
         return error(guard::refusal("write", Path::new(&path), &decision.reason));
     }
-    let existed = env.stat(&path).await.is_file;
+    let before = checkpoints::capture_remote(env, &path).await;
+    let existed = before.existed;
     if let Err(e) = env.write_file(&path, content).await {
         return error(format!("could not write {path}: {e}"));
     }
-    json!({"path": path, "bytes_written": content.len(), "created": !existed, "checkpointed": false})
+    let checkpointed = checkpoints::record(ctx, before, false);
+    json!({"path": path, "bytes_written": content.len(), "created": !existed, "checkpointed": checkpointed})
         .to_string()
 }
 
@@ -135,9 +138,11 @@ pub(crate) async fn replace(
         Ok(v) => v,
         Err(message) => return message,
     };
+    let before = checkpoints::capture_remote(env, &path).await;
     if let Err(e) = env.write_file(&path, &updated).await {
         return error(format!("could not write {path}: {e}"));
     }
+    checkpoints::record(ctx, before, false);
     let diff = util::unified_diff(&content, &updated, &file_name(&path));
     json!({
         "path": path,
@@ -229,6 +234,11 @@ pub(crate) async fn apply_patch(env: &Remote, hunks: &[PatchHunk], ctx: &ToolCon
         }
         planned.push((hunk, path));
     }
+    // The state before the patch, for /rollback (recorded only once the whole patch applied).
+    let mut captured = Vec::new();
+    for (_, path) in &planned {
+        captured.push(checkpoints::capture_remote(env, path).await);
+    }
     let mut applied: Vec<Applied> = Vec::new();
     for (hunk, path) in planned {
         match apply_hunk(env, hunk, &path).await {
@@ -243,6 +253,13 @@ pub(crate) async fn apply_patch(env: &Remote, hunks: &[PatchHunk], ctx: &ToolCon
                 }
                 return error_with(message, json!({"rolled_back": true}));
             }
+        }
+    }
+    for before in captured {
+        let path = before.path.to_string_lossy().into_owned();
+        if applied.iter().any(|e| e.path == path) {
+            let deleted = !env.stat(&path).await.exists;
+            checkpoints::record(ctx, before, deleted);
         }
     }
     let files: Vec<Value> = applied
