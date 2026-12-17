@@ -528,6 +528,34 @@ impl Agent {
         }
     }
 
+    /// Add a message only while no turn runs (`false` otherwise): a message added during a
+    /// turn would land in the middle of it. Used for a conversation the agent starts itself.
+    pub fn append_between_turns(&self, message: Message) -> bool {
+        if !self.try_begin_turn() {
+            return false;
+        }
+        self.ensure_session(); // a session that never had a turn is not stored yet
+        self.append_message(message);
+        self.end_turn();
+        true
+    }
+
+    /// Take back an assistant message added between turns that could not be delivered: only
+    /// when it is still the last message and no turn runs.
+    pub fn retract_last_assistant(&self, content: &str) -> bool {
+        if !self.try_begin_turn() {
+            return false;
+        }
+        let mut messages = self.messages();
+        let last = messages.last().is_some_and(|m| m.role == Role::Assistant && m.text() == content);
+        if last {
+            messages.pop();
+            self.replace_messages(messages);
+        }
+        self.end_turn();
+        last
+    }
+
     fn append_and_emit(&self, message: Message) {
         self.append_message(message.clone());
         self.events().emit(AgentEvent::Message { message });

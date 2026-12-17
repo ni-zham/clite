@@ -765,3 +765,100 @@ async fn proposal_question_and_never_buttons_are_answered_from_the_operator_chat
     h.local.press(alice(), "oq:no-such-task:cancel", "");
     assert_eq!(wait_answers(&h.local, 3).await[2], "This question is no longer open.");
 }
+
+#[tokio::test]
+async fn c_lite_opens_the_conversation_and_the_reply_continues_from_it() {
+    let h =
+        harness_with("autonomy:\n  escalate_to: local:alice\n", LocalAdapter::new(&["alice", "bob"])).await;
+    let question = "Deploy ke staging kemarin berhenti karena token. Mau dilanjutkan sekarang?";
+    assert!(h.runner.post_initiative(question, "").await);
+    let message = h.local.outbox().pop().unwrap();
+    assert_eq!((message.chat_id.as_str(), message.text.as_str()), ("alice", question));
+    assert_eq!(message.buttons, None, "no suggestion, no 'never again'");
+
+    h.local.inject("alice", "ya, lanjut");
+    h.local.wait_for("You said: ya, lanjut", WAIT).await.expect("the reply is a turn");
+    let session = h.runner.session_for(&alice()).await.unwrap();
+    let history: Vec<(clite_core::Role, String)> =
+        session.runtime().history().into_iter().map(|m| (m.role, m.text().to_string())).collect();
+    let asked = history.iter().position(|m| *m == (clite_core::Role::Assistant, question.to_string()));
+    let replied =
+        history.iter().position(|(role, text)| *role == clite_core::Role::User && text == "ya, lanjut");
+    assert!(asked.is_some() && asked < replied, "{history:?}");
+    let state = clite_cron::initiative::InitiativeState::for_home(&h.runner.paths);
+    assert!(state.read().get("last_user_at").is_some(), "the user is now counted as active");
+}
+
+#[tokio::test]
+async fn an_initiative_offers_never_again_and_a_reaction_to_it_is_an_answer() {
+    let h =
+        harness_with("autonomy:\n  escalate_to: local:alice\n", LocalAdapter::new(&["alice", "bob"])).await;
+    let home = clite_cron::Autonomy::for_home(&h.runner.paths, &h.runner.config());
+    let now = clite_cron::now();
+    let reference = home.feedback.remember("initiative:context", "the user's trip to Bali", None, now);
+    assert!(h.runner.post_initiative("Jadi berangkat ke Bali minggu depan?", &reference).await);
+    let message = h.local.outbox().pop().unwrap();
+    let keyboard = message.buttons.clone().expect("never again");
+    assert_eq!(keyboard[0][0].data.as_deref(), Some(format!("fb:{reference}:never").as_str()));
+
+    let dislike = vec!["👎".to_string()];
+    let bob = LocalAdapter::source("bob", ChatType::Dm, None);
+    assert_eq!(h.runner.handle_reaction(&bob, &message.message_id, &dislike), None, "not the operator chat");
+    assert_eq!(h.runner.handle_reaction(&alice(), &message.message_id, &dislike), Some("disliked"));
+    assert_eq!(home.feedback.stats("initiative:", 30.0, now)["disliked"], 1.0);
+
+    // Pressing "never again" under it mutes the subject.
+    h.local.press(alice(), &format!("fb:{reference}:never"), &message.message_id);
+    wait_answers(&h.local, 1).await;
+    assert!(home.feedback.muted("initiative:context", "the user's trip to Bali", now).is_some());
+}
+
+#[tokio::test]
+async fn a_suggestion_delivered_by_the_loop_is_linked_for_reactions() {
+    let h =
+        harness_with("autonomy:\n  escalate_to: local:alice\n", LocalAdapter::new(&["alice", "bob"])).await;
+    let home = clite_cron::Autonomy::for_home(&h.runner.paths, &h.runner.config());
+    let now = clite_cron::now();
+    let reference = home.feedback.remember("proposal:idea", "Archive old mail", None, now);
+    let buttons = serde_json::json!([clite_cron::feedback::never_button(&reference)]);
+    h.runner
+        .deliver_job_with_feedback(
+            "local:alice",
+            None,
+            "C-lite",
+            "Archive old mail?",
+            Some(&buttons),
+            &reference,
+        )
+        .await
+        .unwrap();
+    let message = h.local.outbox().pop().unwrap();
+    assert!(message.buttons.is_some());
+    assert_eq!(h.runner.handle_reaction(&alice(), &message.message_id, &["👍".to_string()]), Some("liked"));
+    assert_eq!(home.feedback.stats("proposal:idea", 30.0, now)["liked"], 1.0);
+}
+
+#[tokio::test]
+async fn no_initiative_without_an_operator_chat_while_a_turn_waits_or_when_it_cannot_be_sent() {
+    let h = harness().await;
+    assert!(h.runner.operator_source().is_none());
+    assert!(!h.runner.post_initiative("Hello?", "").await, "no escalate_to and no home channel");
+    assert!(h.local.outbox().is_empty());
+
+    let h =
+        harness_with("autonomy:\n  escalate_to: local:alice\n", LocalAdapter::new(&["alice", "bob"])).await;
+    h.local.refuse_sends(true);
+    assert!(!h.runner.post_initiative("Mau dilanjutkan?", "").await);
+    h.local.refuse_sends(false);
+    let session = h.runner.session_for(&alice()).await.unwrap();
+    assert!(
+        !session.runtime().history().iter().any(|m| m.text() == "Mau dilanjutkan?"),
+        "a message that never arrived is not kept"
+    );
+
+    // A turn waiting for an approval is not interrupted by a question.
+    h.local.inject("alice", "!terminal {\"command\": \"rm -rf build\"}");
+    h.local.wait_for("Choose an approval option.", WAIT).await.expect("prompt");
+    assert!(!h.runner.post_initiative("Mau dilanjutkan?", "").await);
+    assert!(!h.local.texts().iter().any(|t| t == "Mau dilanjutkan?"));
+}

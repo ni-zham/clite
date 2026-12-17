@@ -1655,3 +1655,24 @@ async fn vision_analyze_asks_the_helper_model_and_returns_only_its_text() {
     assert!(results[1].contains("not an image"), "{results:?}");
     assert!(results[2].contains("path is required"), "{results:?}");
 }
+
+#[tokio::test]
+async fn a_message_between_turns_waits_for_no_turn_and_can_be_taken_back() {
+    let h = harness();
+    let provider = Scripted::new(vec![]);
+    let agent = h.agent(QUIET, provider, vec![]);
+    assert!(agent.try_begin_turn());
+    assert!(!agent.append_between_turns(Message::assistant("Mau dilanjutkan?")), "a turn is running");
+    assert!(!agent.retract_last_assistant("Mau dilanjutkan?"));
+    agent.end_turn();
+    assert!(agent.messages().is_empty());
+
+    assert!(agent.append_between_turns(Message::assistant("Mau dilanjutkan?")));
+    assert!(agent.session_ready(), "the session is stored before its first turn");
+    assert_eq!(agent.messages().last().map(|m| m.text().to_string()).as_deref(), Some("Mau dilanjutkan?"));
+    assert!(!agent.is_busy());
+    assert!(!agent.retract_last_assistant("something else"));
+    assert!(agent.retract_last_assistant("Mau dilanjutkan?"));
+    assert!(agent.messages().is_empty());
+    assert!(!agent.retract_last_assistant("Mau dilanjutkan?"), "only once");
+}

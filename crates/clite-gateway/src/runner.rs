@@ -477,6 +477,44 @@ impl Runner {
         text: &str,
         buttons: Option<Keyboard>,
     ) -> Result<(), String> {
+        self.deliver_message(target, origin, label, text, buttons).await.map(|_| ())
+    }
+
+    /// [`Runner::deliver_with_buttons`] for a suggestion: the message sent is linked to
+    /// `feedback_ref`, so a reaction to it in the operator chat is an answer to it.
+    pub async fn deliver_with_feedback(
+        &self,
+        target: &str,
+        origin: Option<&Value>,
+        label: &str,
+        text: &str,
+        buttons: Option<Keyboard>,
+        feedback_ref: &str,
+    ) -> Result<(), String> {
+        let (source, message_id) = self.deliver_message(target, origin, label, text, buttons).await?;
+        self.link_feedback(feedback_ref, &source, &message_id);
+        Ok(())
+    }
+
+    /// A reaction to `message_id` in `source`'s chat is an answer to the suggestion
+    /// `feedback_ref` (`clite_cron::feedback`).
+    fn link_feedback(&self, feedback_ref: &str, source: &SessionSource, message_id: &str) {
+        if feedback_ref.is_empty() || message_id.is_empty() {
+            return;
+        }
+        let home = clite_cron::Autonomy::for_home(&self.paths, &self.config());
+        home.feedback.link_message(feedback_ref, &source.platform, &source.chat_id, message_id);
+    }
+
+    /// Deliver a job's message; where it went and the id of its first message.
+    async fn deliver_message(
+        &self,
+        target: &str,
+        origin: Option<&Value>,
+        label: &str,
+        text: &str,
+        buttons: Option<Keyboard>,
+    ) -> Result<(SessionSource, String), String> {
         let config = self.config();
         let (platform, chat, thread) = if target == "origin" {
             let o = origin.cloned().unwrap_or(Value::Null);
@@ -506,9 +544,90 @@ impl Runner {
             ..SessionSource::default()
         };
         match self.reply(&source, &format!("[{label}]\n{text}"), None, buttons).await {
-            Some(_) => Ok(()),
+            Some(message_id) => Ok((source, message_id)),
             None => Err(format!("the message to {platform}:{chat} could not be sent")),
         }
+    }
+
+    // ── conversations C-lite starts ──────────────────────────────────────────────────────
+
+    /// Where the operator talks to the agent: `autonomy.escalate_to` (`platform:chat` or a
+    /// platform's home channel; empty or `cli` means the first connected platform's home
+    /// channel), reusing that chat's stored source when there is one.
+    pub fn operator_source(&self) -> Option<SessionSource> {
+        let config = self.config();
+        let target = config.get_str("autonomy.escalate_to").trim().to_string();
+        let (mut platform, mut chat_id) = match target.split_once(':') {
+            Some((p, c)) => (p.trim().to_string(), c.trim().to_string()),
+            None => (target.clone(), String::new()),
+        };
+        if platform.is_empty() || platform == "cli" {
+            platform = self.platforms().into_iter().next().unwrap_or_default();
+            chat_id.clear();
+        }
+        if chat_id.is_empty() {
+            chat_id = self.home_channels.get(&platform, &config).unwrap_or_default();
+        }
+        if platform.is_empty() || chat_id.is_empty() {
+            return None;
+        }
+        for entry in self.session_map.entries() {
+            let Some(stored) = entry.get("source") else { continue };
+            if stored.get("platform").and_then(Value::as_str) == Some(platform.as_str())
+                && stored.get("chat_id").map(crate::store::value_text).as_deref() == Some(chat_id.as_str())
+                && let Ok(source) = serde_json::from_value::<SessionSource>(stored.clone())
+            {
+                return Some(source);
+            }
+        }
+        let direct = !chat_id.starts_with('-'); // Telegram groups have negative ids
+        Some(SessionSource {
+            platform,
+            user_id: if direct { chat_id.clone() } else { String::new() },
+            chat_type: if direct { ChatType::Dm } else { ChatType::Group },
+            chat_id,
+            ..SessionSource::default()
+        })
+    }
+
+    /// Start a conversation in the operator's chat (port of `runner.py` `post_initiative`):
+    /// the message joins that chat's session as the assistant's, so the user's reply
+    /// continues from it. `false` when there is no operator chat, its platform is not
+    /// connected, a turn is running there, or it could not be sent. With `feedback_ref` the
+    /// message offers "never suggest this again" and is linked for reactions.
+    pub async fn post_initiative(&self, text: &str, feedback_ref: &str) -> bool {
+        let Some(source) = self.operator_source() else { return false };
+        if self.adapter(&source.platform).is_none() {
+            return false;
+        }
+        let session = match self.session_for(&source).await {
+            Ok(session) => session,
+            Err(e) => {
+                tracing::warn!("the operator's conversation could not start: {e:#}");
+                return false;
+            }
+        };
+        if session.busy() || session.has_pending() {
+            return false;
+        }
+        // Added under the agent's turn flag: a check for "busy" alone leaves a gap in which the
+        // user's message starts a turn, and the question would land in the middle of it.
+        let agent = session.runtime().agent();
+        if !agent.append_between_turns(clite_core::Message::assistant(text)) {
+            return false;
+        }
+        let buttons = (!feedback_ref.is_empty()).then(|| {
+            crate::controls::keyboard_from_json(&serde_json::json!([clite_cron::feedback::never_button(
+                feedback_ref
+            )]))
+        });
+        let Some(message_id) = self.reply(&session.source, text, None, buttons).await else {
+            // Never arrived: take it out of the transcript, and do not count it as asked.
+            agent.retract_last_assistant(text);
+            return false;
+        };
+        self.link_feedback(feedback_ref, &session.source, &message_id);
+        true
     }
 
     // ── authorization ────────────────────────────────────────────────────────────────────
@@ -1494,6 +1613,23 @@ impl MessageGateway for Runner {
         let keyboard = crate::controls::keyboard_from_json(buttons);
         let keyboard = (!keyboard.is_empty()).then_some(keyboard);
         self.deliver_with_buttons(target, origin, label, text, keyboard).await
+    }
+
+    async fn deliver_job_with_feedback(
+        &self,
+        target: &str,
+        origin: Option<&Value>,
+        label: &str,
+        text: &str,
+        buttons: Option<&Value>,
+        feedback_ref: &str,
+    ) -> Result<(), String> {
+        let keyboard = buttons.map(crate::controls::keyboard_from_json).filter(|k| !k.is_empty());
+        self.deliver_with_feedback(target, origin, label, text, keyboard, feedback_ref).await
+    }
+
+    async fn post_initiative(&self, text: &str, feedback_ref: &str) -> bool {
+        Runner::post_initiative(self, text, feedback_ref).await
     }
 
     async fn webhook(&self, platform: &str, body: &[u8], secret: Option<&str>) -> (u16, bool) {

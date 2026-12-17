@@ -57,6 +57,33 @@ pub trait MessageGateway: Send + Sync {
         let _ = buttons;
         self.deliver_job(target, origin, label, text).await
     }
+    /// [`MessageGateway::deliver_job_with_buttons`] for a suggestion: the message sent is
+    /// linked to `feedback_ref` (the autonomous loop's feedback memory), so a reaction to it is
+    /// an answer to that suggestion. A gateway that cannot link messages just delivers.
+    async fn deliver_job_with_feedback(
+        &self,
+        target: &str,
+        origin: Option<&Value>,
+        label: &str,
+        text: &str,
+        buttons: Option<&Value>,
+        feedback_ref: &str,
+    ) -> Result<(), String> {
+        let _ = feedback_ref;
+        match buttons {
+            Some(buttons) => self.deliver_job_with_buttons(target, origin, label, text, buttons).await,
+            None => self.deliver_job(target, origin, label, text).await,
+        }
+    }
+    /// Start a conversation in the operator's chat (`autonomy.escalate_to`, or a platform's
+    /// home channel): `text` joins that chat's session as the assistant's message, so the
+    /// user's reply continues from it. With `feedback_ref` the message offers "never suggest
+    /// this again" and a reaction to it is an answer. `false` when there is no operator chat,
+    /// its platform is not connected, a turn is running there, or the message did not go out.
+    async fn post_initiative(&self, text: &str, feedback_ref: &str) -> bool {
+        let _ = (text, feedback_ref);
+        false
+    }
     /// A platform's pushed update reaching the server (`/api/webhooks/<platform>`):
     /// `(HTTP status, accepted)`. 404 when no connected adapter takes it.
     async fn webhook(&self, _platform: &str, _body: &[u8], _secret: Option<&str>) -> (u16, bool) {

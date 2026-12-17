@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 use crate::answers::Autonomy;
 use crate::goals::{ACTIVE, GoalStore};
 use crate::reports::{in_quiet_hours, local_time};
-use crate::scheduler::{Deliverer, JobRunner, SideModel};
+use crate::scheduler::{JobRunner, SideModel};
 use crate::tasks::{ESCALATED, PROPOSED, Task, clip, num, status, text};
 
 pub const TOPIC_COOLDOWN_SECONDS: f64 = 7.0 * 86400.0;
@@ -55,26 +55,17 @@ pub trait Post: Send + Sync {
     async fn post(&self, text: &str, reference: &str) -> bool;
 }
 
-/// Posts through a [`Deliverer`] to `autonomy.escalate_to`.
-pub struct DeliverPost {
-    pub deliver: Arc<dyn Deliverer>,
-    pub target: String,
-}
+/// Posts through the gateway running in this process (`clite_core::messaging`): the message
+/// joins the operator chat's conversation, so the user's reply continues from it, and it is
+/// linked to its suggestion for reactions and "never again" (port of `runner.post_initiative`).
+pub struct GatewayPost;
 
 #[async_trait]
-impl Post for DeliverPost {
+impl Post for GatewayPost {
     async fn post(&self, text: &str, reference: &str) -> bool {
-        if self.target.is_empty() || self.target == "local" {
-            return false;
-        }
-        let job = json!({"id": "initiative", "name": "C-lite", "deliver": self.target, "origin": null,
-                         "feedback_ref": reference});
-        match self.deliver.deliver(&job, text).await {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!("initiative message not delivered: {e}");
-                false
-            }
+        match clite_core::messaging::active() {
+            Some(gateway) => gateway.post_initiative(text, reference).await,
+            None => false,
         }
     }
 }

@@ -208,7 +208,15 @@ impl Deliverer for GatewayDeliverer {
             name.to_string()
         };
         let origin = job.get("origin").filter(|o| !o.is_null());
-        match job.get("buttons").filter(|b| b.as_array().is_some_and(|rows| !rows.is_empty())) {
+        let buttons = job.get("buttons").filter(|b| b.as_array().is_some_and(|rows| !rows.is_empty()));
+        // A suggestion's message is linked to it: a reaction to it is an answer.
+        let feedback_ref = job.get("feedback_ref").and_then(Value::as_str).unwrap_or("");
+        if !feedback_ref.is_empty() {
+            return gateway
+                .deliver_job_with_feedback(target, origin, &label, text, buttons, feedback_ref)
+                .await;
+        }
+        match buttons {
             Some(buttons) => gateway.deliver_job_with_buttons(target, origin, &label, text, buttons).await,
             None => gateway.deliver_job(target, origin, &label, text).await,
         }
