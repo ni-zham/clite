@@ -184,6 +184,9 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       `chat.update`, unggah file tiga langkah); `gateway status` menyebut kunci yang belum diisi
 - [x] Fase 4c: pemilih `/model` (provider, grup, model, per halaman) dan `/reasoning` dengan tombol;
       batas label tombol per platform (Telegram 64, Discord 80, Slack 75 byte)
+- [x] Fase 4d: WhatsApp Cloud API (adapter gateway; webhook di `/api/webhooks/whatsapp` dari
+      `clite-rust serve --gateway` dengan `server.webhooks_enabled`, token verifikasi dan tanda tangan
+      `x-hub-signature-256` diperiksa)
 - Menunggu fase berikutnya: transkripsi suara (fase 9), reaksi dan streaming draft, IP cadangan
   saat api.telegram.org diblokir
 
@@ -227,8 +230,10 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       `clite-rust mcp list|add|remove|test`
 - [x] Crate `clite-mcp-server`: `clite-rust mcp serve` (stdio dan HTTP dengan token)
 - [x] `clite-rust skills list|search|view`
-- [ ] Hub plugin dan skill dari jaringan, curator, salin skill bawaan, sampling dan OAuth MCP,
-      hook yang belum dipanggil (transform_terminal_output, transform_llm_output, pre_memory_write)
+- [x] Fase 6b: hub plugin dan skill dari jaringan (sumber, taps, indeks), pemindai ancaman, curator,
+      salin skill bawaan
+- [ ] Sampling dan OAuth MCP, hook yang belum dipanggil (transform_terminal_output,
+      transform_llm_output, pre_memory_write)
 
 ### Fase 7: lingkungan eksekusi
 - [x] Backend docker (termasuk mode strict) dan ssh (ControlMaster), `hosts`, `/hosts`,
