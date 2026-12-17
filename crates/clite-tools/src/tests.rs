@@ -691,6 +691,59 @@ impl Delegator for Echo {
         }
         Ok(format!("{goal}|{context}|{}", toolsets.join(",")))
     }
+
+    fn delegate_background(
+        &self,
+        index: usize,
+        goal: String,
+        _context: String,
+        _toolsets: Vec<String>,
+        _ctx: &ToolContext,
+    ) -> Result<String, String> {
+        if goal == "fail" {
+            return Err("cannot start".into());
+        }
+        Ok(format!("id{index}"))
+    }
+}
+
+/// A delegator that only runs subagents in the foreground.
+struct ForegroundOnly;
+
+#[async_trait]
+impl Delegator for ForegroundOnly {
+    async fn delegate(
+        &self,
+        _index: usize,
+        _goal: String,
+        _context: String,
+        _toolsets: Vec<String>,
+        _ctx: &ToolContext,
+    ) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[tokio::test]
+async fn background_delegation_returns_ids_at_once() {
+    let d = tmp();
+    let mut ctx = ctx_in(d.path());
+    ctx.delegator = Some(Arc::new(Echo::default()));
+    let r = run(
+        &delegate::DelegateTaskTool,
+        json!({"background": true, "tasks": [{"goal": "a"}, {"goal": "fail"}, {"goal": "c"}]}),
+        &ctx,
+    )
+    .await;
+    assert_eq!(r["background"], true, "{r}");
+    assert_eq!(r["tasks"], json!(["id0", "id2"]));
+    assert_eq!(r["total"], 2);
+    assert!(s(&r["note"]).contains("note"), "{r}");
+    let r = run(&delegate::DelegateTaskTool, json!({"background": true, "goal": "fail"}), &ctx).await;
+    assert_eq!(r["error"], "cannot start", "{r}");
+    ctx.delegator = Some(Arc::new(ForegroundOnly));
+    let r = run(&delegate::DelegateTaskTool, json!({"background": true, "goal": "x"}), &ctx).await;
+    assert!(s(&r["error"]).contains("Background delegation is not available"), "{r}");
 }
 
 #[tokio::test]

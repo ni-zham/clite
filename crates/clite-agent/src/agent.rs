@@ -146,6 +146,8 @@ pub struct Agent {
     /// Sees every tool call before and after it runs (an unattended task's effect ledger).
     tool_gate: Mutex<Option<Arc<dyn clite_core::approval::ToolGate>>>,
     iterations_used: AtomicU32,
+    /// Background subagents this agent started: each one's stop token and task.
+    background: Mutex<Vec<(CancellationToken, tokio::task::JoinHandle<()>)>>,
     weak_self: Weak<Agent>,
 }
 
@@ -313,6 +315,7 @@ impl Agent {
                 compression_lock: tokio::sync::Mutex::new(()),
                 tool_gate: Mutex::new(None),
                 iterations_used: AtomicU32::new(0),
+                background: Mutex::new(Vec::new()),
                 weak_self: weak.clone(),
                 setup,
             };
@@ -656,8 +659,43 @@ impl Agent {
 
     // ── interrupt ────────────────────────────────────────────────────────────────────────
 
+    /// Stop the running turn, and the background subagents this agent started.
     pub fn interrupt(&self) {
         self.cancel.lock().unwrap().cancel();
+        self.stop_background();
+    }
+
+    /// Stop the background subagents this agent started (their reports still come back,
+    /// marked interrupted).
+    pub fn stop_background(&self) {
+        for (token, _) in self.background.lock().unwrap().iter() {
+            token.cancel();
+        }
+    }
+
+    /// Track a background subagent, so `interrupt` stops it and `wait_for_background` can
+    /// wait for it.
+    pub(crate) fn register_background(&self, token: CancellationToken, task: tokio::task::JoinHandle<()>) {
+        let mut background = self.background.lock().unwrap();
+        background.retain(|(_, task)| !task.is_finished());
+        background.push((token, task));
+    }
+
+    /// How many background subagents are still running.
+    pub fn background_running(&self) -> usize {
+        self.background.lock().unwrap().iter().filter(|(_, task)| !task.is_finished()).count()
+    }
+
+    /// Wait (up to `timeout`) for the background subagents this agent started to finish.
+    pub async fn wait_for_background(&self, timeout: Duration) {
+        let tasks: Vec<tokio::task::JoinHandle<()>> =
+            std::mem::take(&mut *self.background.lock().unwrap()).into_iter().map(|(_, t)| t).collect();
+        let _ = tokio::time::timeout(timeout, futures::future::join_all(tasks)).await;
+    }
+
+    /// Notes queued for the next model call that it has not read yet.
+    pub fn pending_notes(&self) -> Vec<String> {
+        self.state.lock().unwrap().notes.clone()
     }
 
     pub fn cancel_token(&self) -> CancellationToken {
@@ -1617,6 +1655,7 @@ impl Agent {
         provider: Arc<dyn Provider>,
         tools: Vec<Arc<dyn Tool>>,
         max_iterations: u32,
+        cancel: CancellationToken,
     ) -> Arc<Agent> {
         let mut setup = self.setup.clone();
         setup.tools = tools;
@@ -1630,7 +1669,7 @@ impl Agent {
             provider,
             self.depth + 1,
             Some(self.session_id.clone()),
-            Some(self.cancel_token()),
+            Some(cancel),
         );
         child.set_mode_cell(self.mode_cell());
         // A subagent's edits belong to the parent's checkpoint turn.

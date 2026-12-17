@@ -49,6 +49,8 @@ pub struct AgentSlot {
     pub text: String,
     pub started: Instant,
     pub ended: Option<Instant>,
+    /// Started with background=true: it outlives the turn that started it.
+    pub background: bool,
 }
 
 /// The subagents of the running turn.
@@ -85,11 +87,15 @@ impl Agents {
                     text: String::new(),
                     started: now,
                     ended: None,
+                    background: false,
                 });
                 self.slots.len() - 1
             }
         };
         let slot = &mut self.slots[at];
+        if payload.get("background").and_then(Value::as_bool) == Some(true) {
+            slot.background = true;
+        }
         let goal = get("goal");
         if !goal.is_empty() {
             slot.goal = goal;
@@ -138,19 +144,22 @@ impl Agents {
         }
     }
 
-    /// The turn ended: whatever was still running was cut off.
+    /// The turn ended: whatever was still running was cut off (background subagents go on).
     pub fn end_turn(&mut self, now: Instant) {
         for slot in &mut self.slots {
-            if slot.state == SlotState::Running {
+            if slot.state == SlotState::Running && !slot.background {
                 slot.state = SlotState::Interrupted;
                 slot.ended = Some(now);
             }
         }
     }
 
-    /// A new turn starts: the panes start empty.
+    /// A new turn starts: the panes start empty but for background subagents still at work.
     pub fn clear(&mut self) {
-        self.slots.clear();
+        self.slots.retain(|s| s.background && s.state == SlotState::Running);
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            slot.number = i + 1;
+        }
     }
 
     pub fn running(&self) -> usize {
@@ -201,6 +210,25 @@ mod tests {
         a.end_turn(now);
         assert_eq!(a.slots[0].state, SlotState::Interrupted);
         assert!(!a.visible());
+    }
+
+    #[test]
+    fn background_slots_outlive_their_turn() {
+        let now = Instant::now();
+        let mut a = Agents::default();
+        a.apply(SubagentEvent::Start, &json!({"spawn_id": "fg", "goal": "now"}), now);
+        a.apply(SubagentEvent::Start, &json!({"spawn_id": "bg", "goal": "later", "background": true}), now);
+        a.end_turn(now);
+        assert_eq!(a.slots[0].state, SlotState::Interrupted);
+        assert_eq!(a.slots[1].state, SlotState::Running);
+        assert!(a.visible());
+        a.clear();
+        assert_eq!(a.slots.len(), 1);
+        assert_eq!((a.slots[0].spawn_id.as_str(), a.slots[0].number), ("bg", 1));
+        a.apply(SubagentEvent::Complete, &json!({"spawn_id": "bg", "status": "completed"}), now);
+        assert_eq!(a.slots[0].state, SlotState::Completed);
+        a.clear();
+        assert!(a.slots.is_empty());
     }
 
     #[test]

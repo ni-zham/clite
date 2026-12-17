@@ -276,6 +276,8 @@ impl Runtime {
     /// Replace the conversation (keeping the model, the mode and the reasoning effort).
     pub(crate) fn replace_agent(&self, session_id: Option<String>) -> Arc<Agent> {
         let old = self.agent();
+        // Background subagents of the old conversation would report into a session that is gone.
+        old.stop_background();
         let reason = if session_id.is_none() { "new_session" } else { "resumed_other" };
         crate::ext::fire_detached(
             &self.options.paths.home,

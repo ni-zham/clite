@@ -873,6 +873,13 @@ impl App {
             return;
         }
         if turn_id != self.turn_id {
+            // A background subagent started in an earlier turn still feeds its pane.
+            if turn_id >= self.title_floor
+                && let AgentEvent::Subagent { event: sub, payload } = &event
+                && payload.get("background").and_then(serde_json::Value::as_bool) == Some(true)
+            {
+                self.agents.apply(*sub, payload, self.now);
+            }
             return;
         }
         let now = self.now;
