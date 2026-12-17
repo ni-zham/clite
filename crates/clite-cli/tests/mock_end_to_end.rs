@@ -247,7 +247,11 @@ fn mcp_serve_over_stdio() {
 fn skills_list_search_and_view() {
     let home = Home::new();
     let out = home.run(&["skills"]);
-    assert_eq!(stdout(&out).trim(), "No skills installed.");
+    assert!(
+        stdout(&out).lines().any(|l| l.starts_with("spike") && l.contains("bundled")),
+        "{}",
+        stdout(&out)
+    );
     let skill = home.dir.path().join("home/skills/notes/tidy-notes");
     std::fs::create_dir_all(skill.join("references")).unwrap();
     std::fs::write(
@@ -257,15 +261,69 @@ fn skills_list_search_and_view() {
     .unwrap();
     std::fs::write(skill.join("references/style.md"), "Bullets.\n").unwrap();
     let out = home.run(&["skills", "list"]);
-    assert!(stdout(&out).starts_with("tidy-notes"), "{}", stdout(&out));
-    let out = home.run(&["skills", "search", "meeting"]);
+    assert!(
+        stdout(&out).lines().any(|l| l.starts_with("tidy-notes") && l.contains("local")),
+        "{}",
+        stdout(&out)
+    );
+    let out = home.run(&["skills", "search", "meeting", "--installed"]);
     assert!(stdout(&out).contains("tidy-notes"));
+    assert_eq!(home.run(&["skills", "search", "zzzz", "--installed"]).status.code(), Some(1));
+    // Without --installed a search reads the index: the bundled skills, not local ones.
+    let out = home.run(&["skills", "search", "meeting"]);
+    assert!(stdout(&out).contains("meeting-action-items") && !stdout(&out).contains("tidy-notes"));
     assert_eq!(home.run(&["skills", "search", "zzzz"]).status.code(), Some(1));
     let out = home.run(&["skills", "view", "tidy-notes"]);
     assert!(stdout(&out).contains("Keep it short.") && stdout(&out).contains("style.md"), "{}", stdout(&out));
     let out = home.run(&["skills", "view", "tidy-notes", "references/style.md"]);
     assert!(stdout(&out).contains("Bullets."));
     assert_eq!(home.run(&["skills", "view", "nope"]).status.code(), Some(1));
+}
+
+#[test]
+fn skills_install_update_tap_and_curate() {
+    let home = Home::new();
+    let src = home.dir.path().join("src/tidy-notes");
+    std::fs::create_dir_all(&src).unwrap();
+    let write = |body: &str| {
+        std::fs::write(
+            src.join("SKILL.md"),
+            format!("---\nname: tidy-notes\ndescription: Tidy meeting notes.\n---\n\n{body}\n"),
+        )
+        .unwrap()
+    };
+    write("Keep it short.");
+    let index = serde_json::json!({"version": 1, "skills": [
+        {"name": "tidy-notes", "description": "Tidy meeting notes.", "source": "local", "identifier": "src/tidy-notes"}]});
+    let index_path = home.dir.path().join("index.json");
+    std::fs::write(&index_path, index.to_string()).unwrap();
+    let out = home.run(&["skills", "tap", "add", index_path.to_str().unwrap()]);
+    assert!(stdout(&out).contains("Added tap index.json"), "{}", stdout(&out));
+    let out = home.run(&["skills", "search", "tidy"]);
+    assert!(stdout(&out).contains("  tidy-notes"), "{}", stdout(&out));
+    let out = home.run(&["skills", "install", "tidy-notes"]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("Scan: nothing to report.") && stdout(&out).contains("Installed tidy-notes")
+    );
+    assert!(stdout(&home.run(&["skills", "search", "tidy"])).contains("* tidy-notes"));
+    write("Keep it shorter.");
+    let out = home.run(&["skills", "update"]);
+    assert!(
+        stdout(&out).contains("tidy-notes: 1 changed") && stdout(&out).contains("updated."),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&home.run(&["skills", "update", "tidy-notes"])).contains("up to date"));
+    assert!(stdout(&home.run(&["skills", "curate"])).contains("No agent-created skill"));
+    let out = home.run(&["skills", "archive", "tidy-notes"]);
+    assert!(stdout(&out).contains("Archived tidy-notes"), "{}", stdout(&out));
+    let archived = stdout(&home.run(&["skills", "restore"])).trim().to_string();
+    assert!(archived.starts_with("tidy-notes-"), "{archived}");
+    assert!(stdout(&home.run(&["skills", "restore", &archived])).contains("Restored tidy-notes"));
+    assert!(stdout(&home.run(&["skills", "remove", "tidy-notes"])).contains("Removed tidy-notes."));
+    assert!(stdout(&home.run(&["skills", "tap", "remove", "index.json"])).contains("Removed tap"));
+    assert_eq!(home.run(&["skills", "tap", "remove", "index.json"]).status.code(), Some(1));
 }
 
 #[test]

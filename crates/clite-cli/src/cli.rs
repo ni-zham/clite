@@ -148,10 +148,10 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<crate::ext::HooksAction>,
     },
-    /// List, search or read the installed skills.
+    /// List, search, install, update and curate skills.
     Skills {
         #[command(subcommand)]
-        action: Option<crate::ext::SkillsAction>,
+        action: Option<crate::skills::SkillsAction>,
     },
 }
 

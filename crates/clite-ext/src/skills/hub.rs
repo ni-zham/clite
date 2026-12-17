@@ -69,11 +69,11 @@ pub fn validate_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn now() -> f64 {
+pub(crate) fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
-fn read_json(path: &Path) -> Map<String, Value> {
+pub(crate) fn read_json(path: &Path) -> Map<String, Value> {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -81,7 +81,7 @@ fn read_json(path: &Path) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-fn write_json(path: &Path, value: &Value) -> anyhow::Result<()> {
+pub(crate) fn write_json(path: &Path, value: &Value) -> anyhow::Result<()> {
     clite_core::io::atomic_write(path, serde_json::to_string_pretty(value)?.as_bytes())?;
     Ok(())
 }
@@ -314,7 +314,7 @@ impl<'a> SkillHub<'a> {
             );
         }
         if !on_report(&report) {
-            bail!("not installed: {name} was not approved after the scan");
+            bail!("{name} was not approved after the scan");
         }
         let existing = self.find_skill(&name);
         if existing.as_ref().is_some_and(|s| s.tier == "local") && !options.force {
@@ -672,7 +672,7 @@ fn looks_like_a_repo(spec: &str) -> bool {
 
 /// Put `files` at `directory`, replacing what is there: staged next to it, then swapped, so a
 /// failure leaves the old copy in place.
-fn replace_directory(directory: &Path, files: &Files) -> anyhow::Result<()> {
+pub(crate) fn replace_directory(directory: &Path, files: &Files) -> anyhow::Result<()> {
     let parent = directory.parent().context("a skill directory has a parent")?;
     std::fs::create_dir_all(parent)?;
     let name = directory.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

@@ -117,6 +117,7 @@ impl JobRunner for AgentRunner {
         let skill =
             discover_skills(&cwd, &self.paths, &config, false, false).into_iter().find(|s| s.name == name)?;
         let body = read_skill_file(&skill, None).ok()?;
+        clite_tools::tools::skill_usage::record_use(&self.paths, &skill.name);
         let mut parts = vec![
             format!(
                 "[The user invoked the \"{}\" skill. Its instructions follow; apply them to this request.]",
