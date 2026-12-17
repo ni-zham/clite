@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::approval::Approver;
+use crate::approval::{ActionReviewer, Approver, PermissionMode};
 use crate::config::Config;
 use crate::events::EventSink;
 use crate::paths::Paths;
@@ -16,14 +16,29 @@ use crate::paths::Paths;
 #[async_trait]
 pub trait Delegator: Send + Sync {
     /// Run one subagent on `goal` (with optional `context`) restricted to `toolsets`
-    /// (empty = the parent's), and return its final report text.
+    /// (empty = the parent's), and return its final report text. `index` is the task's place
+    /// in its `delegate_task` call (0-based), for progress events.
     async fn delegate(
         &self,
+        index: usize,
         goal: String,
         context: String,
         toolsets: Vec<String>,
         ctx: &ToolContext,
     ) -> Result<String, String>;
+
+    /// Start one subagent in the background and return its spawn id at once. Its report comes
+    /// back to the parent later, as a note before the parent's next model call.
+    fn delegate_background(
+        &self,
+        _index: usize,
+        _goal: String,
+        _context: String,
+        _toolsets: Vec<String>,
+        _ctx: &ToolContext,
+    ) -> Result<String, String> {
+        Err("Background delegation is not available here.".into())
+    }
 }
 
 /// What a tool handler may know about the call it is serving.
@@ -42,8 +57,10 @@ pub struct ToolContext {
     pub approver: Arc<dyn Approver>,
     pub events: EventSink,
     pub cancel: CancellationToken,
-    /// "on" (default), "smart", or "off" (what --yolo sets).
-    pub approval_mode: String,
+    /// The permission mode in force for this call (normal, accept-edits, plan, auto, bypass).
+    pub mode: PermissionMode,
+    /// Decides, in auto mode, what normal mode would ask about. None: auto asks the user.
+    pub reviewer: Option<Arc<dyn ActionReviewer>>,
     pub delegator: Option<Arc<dyn Delegator>>,
     /// Delegation depth of the calling agent.
     pub depth: u32,
@@ -72,7 +89,8 @@ impl ToolContext {
             approver: Arc::new(crate::approval::DenyAll),
             events: EventSink::none(),
             cancel: CancellationToken::new(),
-            approval_mode: "on".into(),
+            mode: PermissionMode::Normal,
+            reviewer: None,
             delegator: None,
             depth: 0,
             session_state: Arc::new(SessionState::default()),
@@ -109,6 +127,11 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
     /// JSON schema of the arguments.
     fn parameters(&self) -> Value;
+    /// The schema the model sees under `config` (a tool whose arguments depend on settings,
+    /// such as the terminal's `host`, overrides this). Defaults to [`Tool::parameters`].
+    fn parameters_for(&self, _config: &Config) -> Value {
+        self.parameters()
+    }
     /// Whether the tool can run here (e.g. a binary or key is present).
     fn is_available(&self, _config: &Config) -> bool {
         true

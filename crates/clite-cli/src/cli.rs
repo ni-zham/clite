@@ -33,9 +33,13 @@ pub struct GlobalArgs {
     /// Model for this run, optionally as provider:model.
     #[arg(short = 'm', long, global = true, value_name = "MODEL")]
     pub model: Option<String>,
-    /// Skip command approval prompts (hard refusals still apply).
-    #[arg(long, global = true)]
+    /// Start in bypass mode: nothing is asked (hard refusals still apply). The only way into
+    /// bypass; `--yolo` is the old name.
+    #[arg(long = "dangerously-skip-approvals", alias = "yolo", global = true)]
     pub yolo: bool,
+    /// Permission mode to start in: normal, accept-edits, plan or auto (Shift+Tab cycles them).
+    #[arg(long, global = true, value_name = "MODE", value_parser = parse_mode)]
+    pub permission_mode: Option<clite_core::PermissionMode>,
     /// Working directory for tools.
     #[arg(long, global = true, value_name = "DIR")]
     pub cwd: Option<PathBuf>,
@@ -72,8 +76,337 @@ pub enum Command {
     },
     /// List providers and whether they are configured.
     Providers,
+    /// Log in to, inspect or log out of OAuth model providers (tokens in <home>/auth.json).
+    Auth {
+        #[command(subcommand)]
+        action: Option<AuthAction>,
+    },
     /// Check the installation.
     Doctor,
+    /// Speak JSON-RPC on stdin and stdout, one message per line (the terminal UI and other
+    /// local front-ends start this).
+    Rpc {
+        /// Platform name the sessions report (default: CLITE_RPC_PLATFORM or "tui").
+        #[arg(long, value_name = "NAME")]
+        platform: Option<String>,
+    },
+    /// Agent Client Protocol server for editors (Zed and others), on stdio.
+    Acp,
+    /// Run the HTTP and WebSocket server (the dashboard, the desktop and Android apps, remote
+    /// clients). The session token is read from CLITE_SESSION_TOKEN; without it one is made.
+    /// For a token that outlives this process, see `serve token create`.
+    Serve {
+        #[command(flatten)]
+        options: ServeArgs,
+        #[command(subcommand)]
+        action: Option<ServeAction>,
+    },
+    /// Run the messaging gateway (Telegram now; Discord and Slack later) or manage it as a
+    /// user service.
+    Gateway {
+        #[command(subcommand)]
+        action: Option<GatewayAction>,
+    },
+    /// List the configured MikroTik routers, or check that one answers and accepts the login.
+    Mikrotik {
+        #[command(subcommand)]
+        action: Option<MikrotikAction>,
+    },
+    /// Machines the agent may run commands on over SSH (the `hosts:` inventory).
+    Hosts {
+        #[command(subcommand)]
+        action: Option<HostsAction>,
+    },
+    /// Schedule agent tasks: list, add, pause, resume, run, remove, history, tick, daemon; watch the autonomous loop: watchdog, calibration, ideas, lessons, initiative.
+    Cron {
+        #[command(subcommand)]
+        action: Option<CronCommand>,
+    },
+    /// Long-term goals the scheduler reviews on its own (with autonomy.enabled).
+    Goals {
+        #[command(subcommand)]
+        action: Option<GoalsCommand>,
+    },
+    /// Run the server and open the web dashboard.
+    Dashboard {
+        #[command(flatten)]
+        options: ServeArgs,
+        /// Do not open a browser.
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Connect MCP servers (list, add, remove, test) or expose C-lite as one (`mcp serve`).
+    Mcp {
+        #[command(subcommand)]
+        action: Option<crate::ext::McpAction>,
+    },
+    /// List, enable, install, remove or write plugins.
+    Plugins {
+        #[command(subcommand)]
+        action: Option<crate::ext::PluginsAction>,
+    },
+    /// Review, approve or test the shell hooks from config.yaml.
+    Hooks {
+        #[command(subcommand)]
+        action: Option<crate::ext::HooksAction>,
+    },
+    /// List, search, install, update and curate skills.
+    Skills {
+        #[command(subcommand)]
+        action: Option<crate::skills::SkillsAction>,
+    },
+    /// Show and manage persistent memory: MEMORY.md/USER.md and the long-term vault.
+    Memory {
+        #[command(subcommand)]
+        action: Option<crate::memory::MemoryAction>,
+    },
+    /// Measure the agent on checked tasks, and the offline memory benchmarks.
+    Eval {
+        #[command(subcommand)]
+        action: Option<crate::evals::EvalAction>,
+    },
+    /// Improve the harness settings, measured on evals; applied only by `evolve promote`.
+    Evolve {
+        #[command(subcommand)]
+        action: Option<crate::evals::EvolveAction>,
+    },
+    /// Show usage analytics, tokens and costs.
+    Insights {
+        /// Number of days to analyze (0: all time).
+        #[arg(long, default_value_t = 30)]
+        days: i64,
+        /// Print the raw data as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum AuthAction {
+    /// Authenticate with an OAuth provider (e.g. openrouter).
+    Login {
+        provider: String,
+        /// OAuth flow: pkce or device_code (default: the provider's).
+        #[arg(long, value_parser = ["pkce", "device_code", "device-code"])]
+        flow: Option<String>,
+        /// Do not open a browser; print the address instead.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Show which providers are logged in.
+    Status {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Forget a provider's OAuth tokens.
+    Logout { provider: String },
+}
+
+#[derive(Debug, Clone, clap::Args, Default)]
+pub struct ServeArgs {
+    /// Address to bind (default: server.host, then 127.0.0.1).
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Port to bind (default: server.port); 0 picks a free one and reports it on stdout.
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// PEM certificate; required to bind beyond loopback.
+    #[arg(long, value_name = "FILE")]
+    pub tls_cert: Option<std::path::PathBuf>,
+    /// PEM private key for --tls-cert.
+    #[arg(long, value_name = "FILE")]
+    pub tls_key: Option<std::path::PathBuf>,
+    /// Allow binding beyond loopback without TLS (the token would cross the network in clear text).
+    #[arg(long)]
+    pub insecure: bool,
+    /// Also run the messaging gateway in this process (it then takes Telegram's webhook on
+    /// /api/webhooks/telegram, and WhatsApp's on /api/webhooks/whatsapp with
+    /// server.webhooks_enabled).
+    #[arg(long)]
+    pub gateway: bool,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum HostsAction {
+    /// Show the hosts inventory (the default).
+    List,
+    /// Connect to each host (or the named ones) and run a harmless command.
+    Check {
+        /// Only these hosts.
+        names: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum GatewayAction {
+    /// Run the gateway in the foreground (the default).
+    Run {
+        /// Seconds to let running turns finish when stopping.
+        #[arg(long, default_value_t = 60)]
+        drain: u64,
+    },
+    /// Show the platforms, whether the gateway runs, and the paired users.
+    Status,
+    /// Write a user service (systemd on Linux, launchd on macOS) that runs `gateway run`.
+    Install,
+    /// Remove the user service.
+    Uninstall,
+    /// Start the user service.
+    Start,
+    /// Stop the user service.
+    Stop,
+    /// Restart the user service.
+    Restart,
+    /// Show the user service's recent log.
+    Logs,
+    /// List, approve or revoke the users who may talk to the gateway.
+    Pair {
+        #[command(subcommand)]
+        action: Option<PairAction>,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum MikrotikAction {
+    /// Show the routers in mikrotik.routers and whether their passwords are set (the default).
+    List,
+    /// Connect, log in and read the identity and version (changes nothing).
+    Test {
+        /// Router name (optional when there is one, or a default_router).
+        router: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum CronCommand {
+    /// List jobs.
+    List,
+    /// Schedule a prompt.
+    Add {
+        /// '30m', 'every 2h', '0 9 * * 1-5' or an ISO timestamp.
+        schedule: String,
+        /// What the agent should do on each run.
+        prompt: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// 'local' (save to a file), 'origin', or '<platform>:<chat id>'.
+        #[arg(long, default_value = "local")]
+        deliver: String,
+        /// Stop after this many runs.
+        #[arg(long)]
+        repeat: Option<i64>,
+        /// Skill to load into each run (repeatable).
+        #[arg(long)]
+        skill: Vec<String>,
+        /// User-owned collector, relative to cron/scripts.
+        #[arg(long)]
+        script: Option<String>,
+    },
+    /// List execution history.
+    History {
+        /// Optional job id or unique prefix.
+        job_id: Option<String>,
+    },
+    /// Pause a job.
+    Pause { job_id: String },
+    /// Resume a job.
+    Resume { job_id: String },
+    /// Make a job due on the next tick.
+    Run { job_id: String },
+    /// Remove a job.
+    Remove { job_id: String },
+    /// Run every job that is due, once.
+    Tick,
+    /// Keep running and tick every minute.
+    Daemon {
+        #[arg(long, default_value_t = 60.0)]
+        interval: f64,
+    },
+    /// Check the schedulers' heartbeats and the operator channel; report problems through
+    /// `autonomy.fallback_channels` (run it from a system timer).
+    Watchdog,
+    /// How well the autonomous loop's self-assessed confidence matched its results.
+    Calibration {
+        /// Confidence bins.
+        #[arg(long, default_value_t = 5)]
+        bins: usize,
+    },
+    /// What the last overnight ideas session considered and proposed.
+    Ideas,
+    /// Lessons the autonomous loop learned from its runs.
+    Lessons {
+        /// Only lessons about this.
+        query: Option<String>,
+    },
+    /// Conversations C-lite started; silence or resume them.
+    Initiative {
+        /// Start no conversation for this long ('30m', '3h', '2d'; 'off' for until resumed).
+        #[arg(long, conflicts_with = "unsilence")]
+        silence: Option<String>,
+        /// Allow conversations again.
+        #[arg(long)]
+        unsilence: bool,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum GoalsCommand {
+    /// List goals and their latest progress.
+    List,
+    /// Add a goal.
+    Add {
+        title: String,
+        /// What it means and how to tell it is met.
+        description: Option<String>,
+        /// Review interval: 6h, 1d, 1w.
+        #[arg(long, default_value = "1d")]
+        every: String,
+    },
+    /// A goal with every progress note.
+    Show { goal_id: String },
+    /// Pause a goal.
+    Pause { goal_id: String },
+    /// Resume a goal.
+    Resume { goal_id: String },
+    /// Mark a goal done.
+    Done { goal_id: String },
+    /// Remove a goal.
+    Remove { goal_id: String },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum PairAction {
+    /// Show pending codes and approved users.
+    List,
+    /// Approve the user who was given this code.
+    Approve { platform: String, code: String },
+    /// Take a user's access away.
+    Revoke { platform: String, user_id: String },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ServeAction {
+    /// Create, list or revoke named tokens.
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum TokenAction {
+    /// Make a token and print it once.
+    Create {
+        name: String,
+        /// Expire after this many days.
+        #[arg(long)]
+        days: Option<f64>,
+    },
+    /// Show the tokens and when they were last used.
+    List,
+    /// Drop a token; a client connected with it is cut off on its next message.
+    Revoke { name: String },
 }
 
 #[derive(Debug, Clone, Default, Args)]
@@ -196,4 +529,12 @@ impl GlobalArgs {
             .collect();
         (!list.is_empty()).then_some(list)
     }
+}
+
+fn parse_mode(value: &str) -> Result<clite_core::PermissionMode, String> {
+    clite_core::PermissionMode::parse(value).ok_or_else(|| {
+        format!(
+            "unknown mode {value:?}: choose normal, accept-edits, plan or auto (bypass needs --dangerously-skip-approvals)"
+        )
+    })
 }

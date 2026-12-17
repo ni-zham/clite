@@ -16,6 +16,8 @@ pub enum StatusKind {
     Warning,
     Title,
     Review,
+    /// Progress of a `/goal` run (a step checked, met, waiting on the user, stopped).
+    Goal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +25,8 @@ pub enum StatusKind {
 pub enum SubagentEvent {
     Start,
     Tool,
+    /// The subagent's answer as it streams: `text` holds the new piece.
+    Text,
     Complete,
 }
 

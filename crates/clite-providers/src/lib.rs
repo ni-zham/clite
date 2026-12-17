@@ -18,18 +18,26 @@ use clite_core::{
 
 pub mod anthropic;
 pub mod chat_completions;
+pub mod embeddings;
 pub mod endpoint;
 pub mod errors;
 pub mod http;
 pub mod mock;
+pub mod oauth;
+pub mod pricing;
 pub mod registry;
+pub mod responses;
+pub mod sigv4;
 pub mod sse;
+pub mod vertex;
 pub mod wire;
 
 pub use endpoint::Endpoint;
 pub use mock::MockProvider;
+pub use pricing::{ModelPricing, estimate_cost, format_cost, resolve_model_pricing};
 pub use registry::{
-    API_MODE_ANTHROPIC, API_MODE_CHAT_COMPLETIONS, API_MODE_MOCK, Profile, get_profile, list_profiles,
+    API_MODE_ANTHROPIC, API_MODE_CHAT_COMPLETIONS, API_MODE_MOCK, API_MODE_RESPONSES, Profile, Signing,
+    get_profile, list_profiles,
 };
 
 /// Used when nothing knows the window. Conservative: too large makes compression fire late.
@@ -42,7 +50,7 @@ pub struct Route {
     pub provider: String,
     pub model: String,
     pub base_url: String,
-    /// "chat_completions" | "anthropic_messages" | "mock"
+    /// "chat_completions" | "anthropic_messages" | "responses" | "mock"
     pub api_mode: String,
 }
 
@@ -112,14 +120,34 @@ fn home_hint(paths: &Paths) -> String {
 /// The credential for `profile` at `base_url`, or a message saying which variable to set.
 /// A vendor key stays on its own scheme, host and port; another endpoint needs an explicitly
 /// named variable (`model.api_key_env`).
+/// Where a route's credential came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialSource {
+    None,
+    Key,
+    OAuth,
+}
+
 fn credential(
     paths: &Paths,
     profile: &Profile,
     base_url: &str,
     override_env: &str,
 ) -> Result<String, String> {
+    credential_with_source(paths, profile, base_url, override_env).map(|(k, _)| k)
+}
+
+fn credential_with_source(
+    paths: &Paths,
+    profile: &Profile,
+    base_url: &str,
+    override_env: &str,
+) -> Result<(String, CredentialSource), String> {
     if profile.auth_none {
-        return Ok(String::new());
+        return Ok((String::new(), CredentialSource::None));
+    }
+    if profile.signing != Signing::None {
+        return signed_credential(paths, profile, base_url, override_env).map(|c| (c, CredentialSource::Key));
     }
     let native = profile.resolve_base_url(paths);
     let vendor = if profile.base_url.is_empty() { native } else { profile.base_url.clone() };
@@ -132,7 +160,15 @@ fn credential(
         Vec::new()
     };
     if let Some((_, key)) = profile.find_key(paths, &env_vars) {
-        return Ok(key);
+        return Ok((key, CredentialSource::Key));
+    }
+    // A logged-in OAuth token, on the provider's own origin. One that needs a refresh is
+    // refreshed right before the request that uses it.
+    if (same_origin || !override_env.is_empty())
+        && profile.supports_oauth()
+        && let Some((token, _)) = oauth::stored_token(&paths.home, &profile.name)
+    {
+        return Ok((token, CredentialSource::OAuth));
     }
     let names = if !override_env.is_empty() {
         override_env.to_string()
@@ -146,11 +182,61 @@ fn credential(
     } else {
         " (the provider's own key is not sent to a different host; set model.api_key_env)"
     };
+    let login = if profile.supports_oauth() {
+        format!(" (or run `clite-rust auth login {}`)", profile.name)
+    } else {
+        String::new()
+    };
     Err(format!(
-        "Provider '{}' needs {names} in .env{hint}. Put it in {} or the environment, or run with `--provider mock` to try clite-rust offline.",
+        "Provider '{}' needs {names} in .env{hint}{login}. Put it in {} or the environment, or run with `--provider mock` to try clite-rust offline.",
         profile.display_name,
         home_hint(paths)
     ))
+}
+
+/// The credential JSON a signed provider (Bedrock, Vertex) carries as its key. A JSON given
+/// whole through `model.api_key_env` works with any endpoint; one assembled from the standard
+/// variables only with the vendor's own endpoint shape.
+fn signed_credential(
+    paths: &Paths,
+    profile: &Profile,
+    base_url: &str,
+    override_env: &str,
+) -> Result<String, String> {
+    let explicit = if override_env.is_empty() { None } else { paths.secret(override_env) };
+    match profile.signing {
+        Signing::AwsSigV4 => {
+            if let Some(raw) = explicit {
+                sigv4::AwsCredentials::parse(raw.trim())?;
+                return Ok(raw.trim().to_string());
+            }
+            let region = sigv4::region_of(base_url)?;
+            let (Some(access_key), Some(secret_key)) =
+                (paths.secret("AWS_ACCESS_KEY_ID"), paths.secret("AWS_SECRET_ACCESS_KEY"))
+            else {
+                return Err(format!(
+                    "Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in {} or the environment; temporary credentials also need AWS_SESSION_TOKEN.",
+                    home_hint(paths)
+                ));
+            };
+            let creds = sigv4::AwsCredentials {
+                access_key: access_key.trim().to_string(),
+                secret_key: secret_key.trim().to_string(),
+                region,
+                session_token: paths.secret("AWS_SESSION_TOKEN").map(|t| t.trim().to_string()),
+            };
+            Ok(creds.to_json())
+        }
+        Signing::GoogleServiceAccount => {
+            if explicit.is_none() {
+                vertex::validate_endpoint(base_url)?;
+            }
+            let raw = explicit.or_else(|| paths.secret("GOOGLE_SERVICE_ACCOUNT_JSON")).unwrap_or_default();
+            vertex::parse_account(raw.trim())?;
+            Ok(raw.trim().to_string())
+        }
+        Signing::None => Ok(String::new()),
+    }
 }
 
 struct Resolved {
@@ -216,7 +302,7 @@ fn resolve_full(
         api_mode = API_MODE_ANTHROPIC.to_string(); // the convention for Anthropic-compatible proxies
     }
     if api_mode.is_empty() {
-        api_mode = profile.api_mode.clone();
+        api_mode = profile.resolve_api_mode(&model);
     }
     Ok(Resolved { route: Route { provider: profile.name.clone(), model, base_url, api_mode } })
 }
@@ -262,18 +348,28 @@ pub fn fallback_routes(paths: &Paths, config: &Config) -> Vec<Route> {
 pub struct HttpProvider {
     endpoint: Endpoint,
     client: reqwest::Client,
+    /// The service-account access token (Vertex), reused until shortly before it expires.
+    google_token: tokio::sync::Mutex<Option<vertex::CachedToken>>,
 }
 
 impl HttpProvider {
     pub fn new(endpoint: Endpoint) -> Result<Self, ProviderError> {
-        if endpoint.api_mode != API_MODE_CHAT_COMPLETIONS && endpoint.api_mode != API_MODE_ANTHROPIC {
+        if ![API_MODE_CHAT_COMPLETIONS, API_MODE_ANTHROPIC, API_MODE_RESPONSES]
+            .contains(&endpoint.api_mode.as_str())
+        {
             return Err(ProviderError::Config(format!(
-                "api_mode '{}' is not supported by clite-rust (use chat_completions or anthropic_messages)",
+                "api_mode '{}' is not supported by clite-rust (use chat_completions, anthropic_messages or responses)",
                 endpoint.api_mode
             )));
         }
+        if endpoint.profile.signing != Signing::None && endpoint.api_mode != API_MODE_CHAT_COMPLETIONS {
+            return Err(ProviderError::Config(format!(
+                "{} supports the OpenAI-compatible chat_completions endpoint only, not '{}'.",
+                endpoint.profile.display_name, endpoint.api_mode
+            )));
+        }
         let client = http::build_client(&endpoint.base_url)?;
-        Ok(HttpProvider { endpoint, client })
+        Ok(HttpProvider { endpoint, client, google_token: tokio::sync::Mutex::new(None) })
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -286,11 +382,25 @@ impl HttpProvider {
         request: &ChatRequest,
         stream: bool,
     ) -> Result<http::HttpRequest, ProviderError> {
-        if self.endpoint.api_mode == API_MODE_ANTHROPIC {
-            anthropic::build_request(&self.endpoint, request, stream)
-        } else {
-            chat_completions::build_request(&self.endpoint, request, stream)
+        match self.endpoint.api_mode.as_str() {
+            API_MODE_ANTHROPIC => anthropic::build_request(&self.endpoint, request, stream),
+            API_MODE_RESPONSES => responses::build_request(&self.endpoint, request, stream),
+            _ => chat_completions::build_request(&self.endpoint, request, stream),
         }
+    }
+}
+
+impl HttpProvider {
+    async fn google_token(&self, cancel: &CancellationToken) -> Result<String, ProviderError> {
+        let mut cached = self.google_token.lock().await;
+        if let Some(t) = cached.as_ref().filter(|t| t.until > std::time::Instant::now()) {
+            return Ok(t.token.clone());
+        }
+        let url = self.endpoint.token_url.as_deref().unwrap_or(vertex::TOKEN_URL);
+        let fresh = vertex::exchange(&self.client, url, &self.endpoint.api_key, cancel).await?;
+        let token = fresh.token.clone();
+        *cached = Some(fresh);
+        Ok(token)
     }
 }
 
@@ -316,11 +426,38 @@ impl Provider for HttpProvider {
             request
         };
         let mut taken: HashSet<String> = wire::history_ids(&request.messages);
-        let http_request = self.build_request(request, true)?;
-        let mut acc: Box<dyn http::Accumulator> = if self.endpoint.api_mode == API_MODE_ANTHROPIC {
-            Box::new(anthropic::AnthropicAccumulator::new(&request.model))
-        } else {
-            Box::new(chat_completions::ChatAccumulator::new(&request.model, taken.clone()))
+        let mut http_request = self.build_request(request, true)?;
+        if let Some(home) = &self.endpoint.oauth_home {
+            let profile = &self.endpoint.profile;
+            let token = oauth::valid_token(home, profile).await.ok_or_else(|| {
+                ProviderError::Config(format!(
+                    "The OAuth login for {} expired. Run `clite-rust auth login {}`.",
+                    profile.display_name, profile.name
+                ))
+            })?;
+            if token != self.endpoint.api_key {
+                http::set_header(
+                    &mut http_request,
+                    &profile.auth_header,
+                    format!("{} {token}", profile.auth_scheme).trim(),
+                );
+            }
+        }
+        match self.endpoint.profile.signing {
+            Signing::None => {}
+            Signing::AwsSigV4 => {
+                sigv4::authenticate(&mut http_request, &self.endpoint.api_key, chrono::Utc::now())
+                    .map_err(ProviderError::Config)?;
+            }
+            Signing::GoogleServiceAccount => {
+                let token = self.google_token(cancel).await?;
+                http::set_header(&mut http_request, "Authorization", &format!("Bearer {token}"));
+            }
+        }
+        let mut acc: Box<dyn http::Accumulator> = match self.endpoint.api_mode.as_str() {
+            API_MODE_ANTHROPIC => Box::new(anthropic::AnthropicAccumulator::new(&request.model)),
+            API_MODE_RESPONSES => Box::new(responses::ResponsesAccumulator::new(&request.model)),
+            _ => Box::new(chat_completions::ChatAccumulator::new(&request.model, taken.clone())),
         };
         let mut response = http::stream(
             &self.client,
@@ -330,7 +467,16 @@ impl Provider for HttpProvider {
             acc.as_mut(),
             on_chunk,
         )
-        .await?;
+        .await
+        .inspect_err(|e| {
+            // A refused token is not reused: the next attempt trades a fresh assertion.
+            if matches!(e, ProviderError::Http { status: 401, .. })
+                && self.endpoint.profile.signing == Signing::GoogleServiceAccount
+                && let Ok(mut cached) = self.google_token.try_lock()
+            {
+                *cached = None;
+            }
+        })?;
         if response.model.is_empty() {
             response.model = request.model.clone();
         }
@@ -363,8 +509,12 @@ pub fn build_provider(paths: &Paths, config: &Config, route: &Route) -> anyhow::
     let section = model_section(config);
     let applies = config_owner(paths, config, &section).is_some_and(|o| o.name == profile.name);
     let override_env = if applies { section.api_key_env.as_str() } else { "" };
-    let api_key = credential(paths, &profile, &route.base_url, override_env).map_err(anyhow::Error::msg)?;
+    let (api_key, source) =
+        credential_with_source(paths, &profile, &route.base_url, override_env).map_err(anyhow::Error::msg)?;
     let mut endpoint = Endpoint::new(profile, &route.model, &route.base_url, &api_key);
+    if source == CredentialSource::OAuth {
+        endpoint.oauth_home = Some(paths.home.clone());
+    }
     endpoint.api_mode = route.api_mode.clone();
     endpoint.provider = route.provider.clone();
     endpoint.config_max_tokens =
@@ -424,6 +574,17 @@ fn cached_catalog(home: &std::path::Path, provider: &str) -> Option<Vec<(String,
     )
 }
 
+/// Rates the provider's cached live catalog reports for `model` (OpenRouter prices its list).
+pub fn cached_model_pricing(home: &std::path::Path, provider: &str, model: &str) -> Option<ModelPricing> {
+    let text = std::fs::read_to_string(cache_file(home, provider)).ok()?;
+    let data: Value = serde_json::from_str(&text).ok()?;
+    data.get("models")?
+        .as_array()?
+        .iter()
+        .find(|m| m.get("id").and_then(Value::as_str) == Some(model))
+        .and_then(|m| m.get("pricing")?.as_object().map(ModelPricing::from_map))
+}
+
 /// Models for `provider`: the cached live catalog when there is one, else the profile's list.
 /// Never touches the network (call [`refresh_models`] for that).
 pub fn list_models(paths: &Paths, config: &Config, provider: &str) -> Vec<String> {
@@ -469,20 +630,25 @@ pub async fn refresh_models(paths: &Paths, config: &Config, provider: &str) -> a
         .unwrap_or_default();
     let mut models = Vec::new();
     for entry in entries {
-        let (id, ctx, name) = match &entry {
-            Value::String(s) => (s.clone(), None, String::new()),
+        let (id, ctx, name, pricing) = match &entry {
+            Value::String(s) => (s.clone(), None, String::new(), None),
             Value::Object(m) => {
                 let id = m.get("id").or_else(|| m.get("name")).and_then(Value::as_str).unwrap_or("");
                 let ctx =
                     CONTEXT_KEYS.iter().find_map(|k| m.get(*k).and_then(Value::as_f64)).map(|v| v as u64);
                 let name =
                     m.get("display_name").or_else(|| m.get("name")).and_then(Value::as_str).unwrap_or("");
-                (id.trim_start_matches("models/").to_string(), ctx, name.to_string())
+                let pricing = m.get("pricing").and_then(Value::as_object).map(ModelPricing::from_map);
+                (id.trim_start_matches("models/").to_string(), ctx, name.to_string(), pricing)
             }
             _ => continue,
         };
         if !id.is_empty() {
-            models.push(json!({"id": id, "context_length": ctx, "name": name}));
+            let mut model = json!({"id": id, "context_length": ctx, "name": name});
+            if let Some(p) = pricing {
+                model["pricing"] = serde_json::to_value(p).unwrap_or(Value::Null);
+            }
+            models.push(model);
         }
     }
     if models.is_empty() {

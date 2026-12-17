@@ -649,6 +649,12 @@ async fn clarify_asks_the_user_or_says_there_is_nobody() {
         run(&clarify::ClarifyTool, json!({"question": "Colour?", "choices": ["red", "blue"]}), &ctx).await;
     assert_eq!(r["answer"], "blue", "{r}");
     ctx.platform = "cron".into();
+    // An unattended approver that takes the question (the autonomy loop) answers with a note.
+    let r = run(&clarify::ClarifyTool, json!({"question": "Colour?"}), &ctx).await;
+    assert_eq!(r["answer"], "", "{r}");
+    assert_eq!(r["note"], "blue", "{r}");
+    // The plain unattended approver takes none, so there is nobody to ask.
+    ctx.approver = Arc::new(Answers(None));
     let r = run(&clarify::ClarifyTool, json!({"question": "Colour?"}), &ctx).await;
     assert!(r.get("error").is_some(), "{r}");
     let r = run(&clarify::ClarifyTool, json!({}), &ctx).await;
@@ -661,18 +667,21 @@ async fn clarify_asks_the_user_or_says_there_is_nobody() {
 struct Echo {
     running: std::sync::atomic::AtomicUsize,
     peak: std::sync::atomic::AtomicUsize,
+    indexes: std::sync::Mutex<Vec<usize>>,
 }
 
 #[async_trait]
 impl Delegator for Echo {
     async fn delegate(
         &self,
+        index: usize,
         goal: String,
         context: String,
         toolsets: Vec<String>,
         _ctx: &ToolContext,
     ) -> Result<String, String> {
         use std::sync::atomic::Ordering::SeqCst;
+        self.indexes.lock().unwrap().push(index);
         let now = self.running.fetch_add(1, SeqCst) + 1;
         self.peak.fetch_max(now, SeqCst);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -682,6 +691,59 @@ impl Delegator for Echo {
         }
         Ok(format!("{goal}|{context}|{}", toolsets.join(",")))
     }
+
+    fn delegate_background(
+        &self,
+        index: usize,
+        goal: String,
+        _context: String,
+        _toolsets: Vec<String>,
+        _ctx: &ToolContext,
+    ) -> Result<String, String> {
+        if goal == "fail" {
+            return Err("cannot start".into());
+        }
+        Ok(format!("id{index}"))
+    }
+}
+
+/// A delegator that only runs subagents in the foreground.
+struct ForegroundOnly;
+
+#[async_trait]
+impl Delegator for ForegroundOnly {
+    async fn delegate(
+        &self,
+        _index: usize,
+        _goal: String,
+        _context: String,
+        _toolsets: Vec<String>,
+        _ctx: &ToolContext,
+    ) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[tokio::test]
+async fn background_delegation_returns_ids_at_once() {
+    let d = tmp();
+    let mut ctx = ctx_in(d.path());
+    ctx.delegator = Some(Arc::new(Echo::default()));
+    let r = run(
+        &delegate::DelegateTaskTool,
+        json!({"background": true, "tasks": [{"goal": "a"}, {"goal": "fail"}, {"goal": "c"}]}),
+        &ctx,
+    )
+    .await;
+    assert_eq!(r["background"], true, "{r}");
+    assert_eq!(r["tasks"], json!(["id0", "id2"]));
+    assert_eq!(r["total"], 2);
+    assert!(s(&r["note"]).contains("note"), "{r}");
+    let r = run(&delegate::DelegateTaskTool, json!({"background": true, "goal": "fail"}), &ctx).await;
+    assert_eq!(r["error"], "cannot start", "{r}");
+    ctx.delegator = Some(Arc::new(ForegroundOnly));
+    let r = run(&delegate::DelegateTaskTool, json!({"background": true, "goal": "x"}), &ctx).await;
+    assert!(s(&r["error"]).contains("Background delegation is not available"), "{r}");
 }
 
 #[tokio::test]
@@ -707,6 +769,9 @@ async fn delegate_runs_tasks_concurrently_and_reports_in_order() {
     assert!(s(&r["results"][5]["summary"]).starts_with("t5|"), "{r}");
     let peak = echo.peak.load(SeqCst);
     assert!((2..=3).contains(&peak), "peak concurrency {peak}");
+    let mut indexes = echo.indexes.lock().unwrap().clone();
+    indexes.sort();
+    assert_eq!(indexes, vec![0, 0, 1, 2, 3, 4, 5], "each task gets its place in the call");
     let r = run(&delegate::DelegateTaskTool, json!({"goal": "  "}), &ctx).await;
     assert!(r.get("error").is_some(), "{r}");
     ctx.depth = 5;
@@ -956,4 +1021,29 @@ fn coerce_args_repairs_shapes() {
     }});
     let out = crate::coerce_args(&schema, json!({"n": "5", "b": "true", "l": "[1,2]", "s": "7", "x": "y"}));
     assert_eq!(out, json!({"n": 5, "b": true, "l": [1, 2], "s": "7", "x": "y"}));
+}
+
+#[tokio::test]
+async fn a_hook_may_rewrite_terminal_output() {
+    let d = tmp();
+    let ctx = ctx_in(d.path());
+    let bus = clite_core::hooks::bus_for(&ctx.paths.home);
+    bus.register(
+        "transform_terminal_output",
+        "shorten",
+        "shorten",
+        Arc::new(|args| {
+            let lines = args["output"].as_str().unwrap_or("").lines().count();
+            Ok(Some(json!(format!(
+                "{lines} lines from `{}` (exit {})",
+                s(&args["command"]),
+                args["exit_code"]
+            ))))
+        }),
+    )
+    .unwrap();
+    let r = run(&terminal::TerminalTool, json!({"command": "printf 'a\\nb\\nc\\n'; exit 2"}), &ctx).await;
+    bus.unregister_plugin("shorten");
+    assert_eq!(s(&r["output"]), "3 lines from `printf 'a\\nb\\nc\\n'; exit 2` (exit 2)");
+    assert_eq!(r["exit_code"], 2);
 }

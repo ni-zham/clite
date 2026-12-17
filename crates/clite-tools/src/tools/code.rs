@@ -190,10 +190,20 @@ impl Tool for ExecuteCodeTool {
                  Write the data to a file and have the program read it instead."
             ));
         }
-        let Some(python) = interpreter() else {
-            return error("no Python interpreter (python3) was found on PATH");
+        // A container or remote host runs the program with its own `python3`.
+        let remote = match crate::environments::environment_for(ctx) {
+            Ok(r) => r,
+            Err(message) => return error(message),
         };
-        let cwd = env::session_cwd(ctx);
+        let python = match (&remote, interpreter()) {
+            (Some(_), _) => std::path::PathBuf::from("python3"),
+            (None, Some(p)) => p,
+            (None, None) => return error("no Python interpreter (python3) was found on PATH"),
+        };
+        let cwd = match &remote {
+            Some(environment) => std::path::PathBuf::from(environment.cwd()),
+            None => env::session_cwd(ctx),
+        };
         let decision = guard::check_command(&code, &cwd, true, ctx).await;
         if !decision.approved {
             return error_with(decision.reason, json!({"status": "blocked"}));
@@ -207,15 +217,25 @@ impl Tool for ExecuteCodeTool {
         let limit = output_limit(&ctx.config);
         let runner = runner_source(&code, limit);
         let command = format!("{} -", shell_words::quote(&python.to_string_lossy()));
-        let opts = ExecOptions {
-            cwd,
-            track_key: None,
-            timeout,
-            stdin: Some(runner.source.clone()),
-            max_output_chars: 2 * limit + OUTPUT_HEADROOM,
-            env: env::child_env(ctx),
+        let result = match &remote {
+            Some(environment) => {
+                let stdin = Some(runner.source.clone());
+                environment
+                    .execute(&command, None, timeout, stdin, 2 * limit + OUTPUT_HEADROOM, &ctx.cancel)
+                    .await
+            }
+            None => {
+                let opts = ExecOptions {
+                    cwd,
+                    track_key: None,
+                    timeout,
+                    stdin: Some(runner.source.clone()),
+                    max_output_chars: 2 * limit + OUTPUT_HEADROOM,
+                    env: env::child_env(ctx),
+                };
+                env::execute(&command, opts, &ctx.cancel).await
+            }
         };
-        let result = env::execute(&command, opts, &ctx.cancel).await;
 
         let rep = report(&result.output, &runner.report_marker);
         let mut merged: &str = match &rep {

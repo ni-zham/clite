@@ -51,6 +51,7 @@ const CLI_INCLUDES: &[&str] = &[
     "autonomy",
     "browser",
     "messaging",
+    "computer",
 ];
 const CRON_INCLUDES: &[&str] = &[
     "terminal",
@@ -148,6 +149,27 @@ pub const TOOLSETS: &[ToolsetSpec] = &[
         name: "messaging",
         description: "Send messages and files to connected chat platforms, and speak",
         tools: &["send_message", "send_file", "text_to_speech"],
+        includes: &[],
+    },
+    // In the CLI and gateway toolsets, but available only with `tools.computer.enabled: true`.
+    ToolsetSpec {
+        name: "computer",
+        description: "See and control this computer's screen: screenshots, mouse and keyboard",
+        tools: &["computer"],
+        includes: &[],
+    },
+    // Not in any platform toolset: enable it with `toolsets: [..., mikrotik]`.
+    ToolsetSpec {
+        name: "mikrotik",
+        description: "Run RouterOS commands on configured MikroTik routers (API or REST)",
+        tools: &["mikrotik"],
+        includes: &[],
+    },
+    // Not in any platform toolset: enable it with `toolsets: [..., artex]`.
+    ToolsetSpec {
+        name: "artex",
+        description: "Call the ARTEX executor over its HTTP API (health, tasks, retest)",
+        tools: &["artex_health", "artex_list_tasks", "artex_get_task", "artex_create_task", "artex_retest"],
         includes: &[],
     },
     ToolsetSpec {

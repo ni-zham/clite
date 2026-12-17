@@ -12,13 +12,13 @@ use std::sync::{Mutex, MutexGuard};
 static PROCESS_LOCK: Mutex<()> = Mutex::new(());
 
 /// Held for as long as the value lives.
-pub(crate) struct FileLock {
+pub struct FileLock {
     _file: File,
     _process: MutexGuard<'static, ()>,
 }
 
 impl FileLock {
-    pub(crate) fn acquire(path: &Path) -> io::Result<FileLock> {
+    pub fn acquire(path: &Path) -> io::Result<FileLock> {
         // Taken first and held throughout: threads of this process queue here, not on flock.
         let process = PROCESS_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(dir) = path.parent() {

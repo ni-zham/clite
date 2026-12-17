@@ -22,6 +22,7 @@ async fn main() -> anyhow::Result<()> {
         toolsets: None,
         cwd: None,
         yolo: false,
+        mode: None,
         resume: None,
         max_turns: None,
     };

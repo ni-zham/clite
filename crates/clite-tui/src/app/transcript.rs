@@ -94,7 +94,8 @@ pub enum ItemKind {
         text: String,
     },
     Subagent {
-        index: u64,
+        /// The spawn id (unique per subagent; `index` restarts with every delegate_task call).
+        key: String,
         text: String,
         done: bool,
     },
@@ -421,7 +422,7 @@ impl Transcript {
             StatusKind::Title => return,
             StatusKind::Retry | StatusKind::Fallback | StatusKind::Warning => Level::Warn,
             StatusKind::Compressed => Level::Success,
-            StatusKind::Compressing | StatusKind::Review => Level::Info,
+            StatusKind::Compressing | StatusKind::Review | StatusKind::Goal => Level::Info,
         };
         let text = text.trim().to_string();
         if text.is_empty() {
@@ -451,26 +452,31 @@ impl Transcript {
     }
 
     fn subagent(&mut self, event: SubagentEvent, payload: &Value) {
-        let index = payload.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let key = match payload.get("spawn_id").and_then(Value::as_str) {
+            Some(id) if !id.is_empty() => id.to_string(),
+            _ => format!("#{}", payload.get("index").and_then(Value::as_u64).unwrap_or(0)),
+        };
         let name = match event {
             SubagentEvent::Start => "start",
             SubagentEvent::Tool => "tool",
             SubagentEvent::Complete => "complete",
+            // Streaming text belongs to the agent panes, not the transcript line.
+            SubagentEvent::Text => return,
         };
         let text = subagent_line(name, payload);
         let done = event == SubagentEvent::Complete;
         let turn = self.turn_start.min(self.items.len());
         if let Some(at) = self.items[turn..]
             .iter()
-            .rposition(|i| matches!(i.kind, ItemKind::Subagent { index: x, .. } if x == index))
+            .rposition(|i| matches!(&i.kind, ItemKind::Subagent { key: k, .. } if *k == key))
         {
             let item = &mut self.items[turn + at];
-            item.kind = ItemKind::Subagent { index, text, done };
+            item.kind = ItemKind::Subagent { key, text, done };
             item.rev += 1;
             self.version += 1;
             return;
         }
-        self.push_above_answer(ItemKind::Subagent { index, text, done });
+        self.push_above_answer(ItemKind::Subagent { key, text, done });
     }
 
     /// The subagents of the running turn: (running, total).

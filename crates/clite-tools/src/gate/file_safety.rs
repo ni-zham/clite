@@ -28,6 +28,7 @@ pub const PROTECTED_PATHS: &[&str] = &[
     ".env",
     "config.yaml",
     "auth.json",
+    "mcp-auth.json",
     "tokens.json",
     "shell-hooks-allowlist.json",
     "gateway/pairing.json",
@@ -36,7 +37,7 @@ pub const PROTECTED_PATHS: &[&str] = &[
     "cron/autonomy/STOP",
 ];
 /// The subset that holds secrets. config.yaml references secrets by name only.
-const CREDENTIAL_PATHS: &[&str] = &[".env", "auth.json", "tokens.json"];
+const CREDENTIAL_PATHS: &[&str] = &[".env", "auth.json", "mcp-auth.json", "tokens.json"];
 /// Written only by clite-rust itself: the session database (a file tool writing it would
 /// corrupt or forge history). Reading stays open, as in the Python gate.
 const WRITE_ONLY_BY_AGENT: &[&str] = &["state.db", "state.db-wal", "state.db-shm", "state.db-journal"];
@@ -382,6 +383,11 @@ pub fn path_text(path: &str) -> String {
     normpath(&path)
 }
 
+/// Whether the resolved `target` lies inside the working directory `cwd`.
+pub(crate) fn inside_workspace(target: &Path, cwd: &Path) -> bool {
+    is_within(target, cwd)
+}
+
 fn is_within(path: &Path, parent: &Path) -> bool {
     path.starts_with(resolve(parent)) || path.starts_with(lexical(parent))
 }
@@ -398,7 +404,7 @@ fn relative_parts(path: &Path, parent: &Path) -> Option<Vec<String>> {
     )
 }
 
-fn resolve_target(path: &Path, cwd: &Path) -> PathBuf {
+pub(crate) fn resolve_target(path: &Path, cwd: &Path) -> PathBuf {
     let expanded = expand_user(&path.to_string_lossy());
     let absolute = if expanded.is_absolute() { expanded } else { cwd.join(expanded) };
     resolve(&absolute)

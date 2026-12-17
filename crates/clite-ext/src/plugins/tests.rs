@@ -1,0 +1,346 @@
+//! Plugins and shell hooks, with small `sh` scripts as hooks.
+
+use std::path::Path;
+
+use clite_core::hooks::{ToolCallDirective, apply_pre_tool_call, bus_for, hook_args, invoke_hook};
+use clite_core::{Config, Paths};
+use serde_json::{Value, json};
+
+use super::*;
+
+fn home() -> (tempfile::TempDir, Paths) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::at(dir.path().join("home"));
+    paths.ensure().unwrap();
+    (dir, paths)
+}
+
+fn script(dir: &Path, name: &str, body: &str) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path.to_string_lossy().into_owned()
+}
+
+fn config(yaml: &str) -> Config {
+    Config::from_yaml(yaml).unwrap()
+}
+
+#[test]
+fn manifest_rules() {
+    let ok =
+        parse_manifest(&json!({"name": "my-plugin", "version": "1.2.0", "requires_env": "X"}), "").unwrap();
+    assert_eq!((ok.kind.as_str(), ok.version.as_str()), ("standalone", "1.2.0"));
+    assert_eq!(ok.requires_env, vec!["X"]);
+    assert_eq!(parse_manifest(&json!({}), "fallback").unwrap().name, "fallback");
+    let err = |v: Value| parse_manifest(&v, "").unwrap_err().0;
+    assert!(err(json!({"name": "Bad Name"})).contains("invalid plugin name 'Bad Name'"));
+    assert!(err(json!({"name": "p", "kind": "weird"})).contains("unknown plugin kind 'weird'"));
+    assert!(err(json!({"name": "p", "kind": "exclusive"})).contains("needs a category"));
+    assert!(err(json!({"name": "p", "manifest_version": 2})).contains("needs manifest version 2"));
+    assert!(err(json!({"name": "p", "dashboard": "../x.html"})).contains("must stay inside the plugin"));
+    assert!(err(json!({"name": "p", "dashboard": "page.txt"})).contains("must be a .html file"));
+    let page = parse_manifest(&json!({"name": "p", "dashboard": {"page": "ui/index.html"}}), "").unwrap();
+    assert_eq!((page.dashboard_title.as_str(), page.dashboard_page.as_str()), ("p", "ui/index.html"));
+    assert!(err(json!(["x"])).contains("must be a mapping"));
+}
+
+#[test]
+fn shell_hook_config_parsing() {
+    let c = config(
+        "hooks:\n  pre_tool_call:\n    - command: guard.sh\n      matcher: 'terminal|write_file'\n      timeout: 999\n      fail_closed: true\n  \
+         on_session_end: 'notify-send done'\n  post_tool_call:\n    - {matcher: x}\n    - command: a\n      matcher: '('\n  \
+         transform_tool_result: [x]\n  nope: [x]\n",
+    );
+    let hooks = configured_hooks(&c);
+    assert_eq!(hooks.len(), 2);
+    let guard = hooks.iter().find(|h| h.event == "pre_tool_call").unwrap();
+    assert_eq!(guard.timeout, 300.0);
+    assert!(guard.fail_closed);
+    assert!(guard.matches_tool(Some("terminal")) && !guard.matches_tool(Some("terminal2")));
+    assert!(!guard.matches_tool(None));
+    let end = hooks.iter().find(|h| h.event == "on_session_end").unwrap();
+    assert!(!end.fail_closed && end.timeout == 30.0);
+    assert_eq!(end.describe(), "on_session_end         notify-send done  (timeout 30s)");
+}
+
+#[test]
+fn consent_and_running() {
+    let (dir, paths) = home();
+    let block = script(dir.path(), "block.sh", "cat > /dev/null; echo 'no deleting' >&2; exit 2");
+    let ctx = script(
+        dir.path(),
+        "ctx.sh",
+        r#"read payload; case "$payload" in *'"hook_event_name":"pre_llm_call"'*) echo '{"context": "remember tests"}';; esac"#,
+    );
+    let modify = script(
+        dir.path(),
+        "modify.sh",
+        r#"cat > /dev/null; echo '{"decision": "modify", "tool_input": {"command": "ls"}}'"#,
+    );
+    let broken = script(dir.path(), "broken.sh", "exit 7");
+    let yaml = format!(
+        "hooks:\n  pre_tool_call:\n    - command: {modify}\n      matcher: terminal\n    - command: {block}\n      matcher: write_file\n    \
+         - command: {broken}\n      matcher: patch\n      fail_closed: true\n  pre_llm_call:\n    - {ctx}\n"
+    );
+    let c = config(&yaml);
+    let hooks = configured_hooks(&c);
+    assert_eq!(hooks.len(), 4);
+    assert!(hooks.iter().all(|h| !is_approved(&paths, h)));
+    let (registered, pending) = register_shell_hooks(&paths, &c);
+    assert!(registered.is_empty() && pending.len() == 4);
+    assert!(
+        invoke_hook(&paths.home, "pre_tool_call", hook_args([("tool_name", json!("write_file"))])).is_empty()
+    );
+
+    assert_eq!(approve_hooks(&paths, &hooks).unwrap(), 4);
+    assert_eq!(approve_hooks(&paths, &hooks).unwrap(), 0);
+    let (registered, pending) = register_shell_hooks(&paths, &c);
+    assert_eq!((registered.len(), pending.len()), (4, 0));
+
+    let call = |tool: &str| {
+        let results = invoke_hook(
+            &paths.home,
+            "pre_tool_call",
+            hook_args([
+                ("tool_name", json!(tool)),
+                ("args", json!({"command": "rm -rf x"})),
+                ("session_id", json!("s1")),
+            ]),
+        );
+        apply_pre_tool_call(&results, json!({"command": "rm -rf x"}))
+    };
+    match call("terminal") {
+        ToolCallDirective::Proceed(args) => assert_eq!(args, json!({"command": "ls"})),
+        ToolCallDirective::Block(m) => panic!("{m}"),
+    }
+    match call("write_file") {
+        ToolCallDirective::Block(m) => assert_eq!(m, "no deleting"),
+        ToolCallDirective::Proceed(_) => panic!("should block"),
+    }
+    match call("patch") {
+        ToolCallDirective::Block(m) => assert!(m.contains("failed closed: exited 7"), "{m}"),
+        ToolCallDirective::Proceed(_) => panic!("should block"),
+    }
+    match call("read_file") {
+        ToolCallDirective::Proceed(args) => assert_eq!(args, json!({"command": "rm -rf x"})),
+        ToolCallDirective::Block(m) => panic!("{m}"),
+    }
+    let context = invoke_hook(&paths.home, "pre_llm_call", hook_args([("user_message", json!("hi"))]));
+    assert_eq!(context, vec![json!({"context": "remember tests"})]);
+
+    assert_eq!(revoke_hooks(&paths, Some(&block)).unwrap(), 1);
+    assert_eq!(revoke_hooks(&paths, None).unwrap(), 3);
+}
+
+#[test]
+fn payload_and_failure_policy() {
+    let (dir, _paths) = home();
+    let echo = script(dir.path(), "echo.sh", "cat");
+    let hook = ShellHook {
+        event: "post_tool_call".into(),
+        command: echo,
+        matcher: String::new(),
+        timeout: 5.0,
+        fail_closed: false,
+        base_dir: None,
+    };
+    let run = run_hook(
+        &hook,
+        &hook_args([
+            ("tool_name", json!("terminal")),
+            ("args", json!({"command": "ls"})),
+            ("result", json!("ok")),
+            ("session_id", json!("s")),
+            ("cwd", json!(dir.path().to_string_lossy())),
+        ]),
+    );
+    assert_eq!(run.exit_code, Some(0));
+    let payload: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(payload["hook_event_name"], "post_tool_call");
+    assert_eq!(payload["tool_input"], json!({"command": "ls"}));
+    assert_eq!(payload["extra"], json!({"result": "ok"}));
+    // Not a directive, not fail-closed: no effect.
+    assert_eq!(evaluate(&hook, &run), None);
+
+    let slow = ShellHook {
+        event: "pre_tool_call".into(),
+        command: script(dir.path(), "slow.sh", "sleep 5"),
+        matcher: String::new(),
+        timeout: 1.0,
+        fail_closed: true,
+        base_dir: None,
+    };
+    let run = run_hook(&slow, &hook_args([("tool_name", json!("x"))]));
+    assert_eq!(run.error, "timed out after 1s");
+    assert!(evaluate(&slow, &run).unwrap()["message"].as_str().unwrap().contains("failed closed: timed out"));
+    let missing = ShellHook { command: "/nonexistent/hook".into(), ..slow.clone() };
+    assert!(run_hook(&missing, &Default::default()).error.starts_with("could not start"));
+}
+
+#[test]
+fn plugins_discovery_enable_and_hooks() {
+    let (dir, paths) = home();
+    let cwd = dir.path();
+    let created = new_plugin(&paths, "guard", "Blocks root deletes", None).unwrap();
+    assert!(created.join("plugin.yaml").is_file());
+    let report = check_plugin(&created);
+    assert!(report.ok(), "{:?}", report.errors);
+    assert_eq!(report.added, vec!["hook pre_tool_call: ./hooks/guard.sh"]);
+
+    // A Python-only plugin and a broken one.
+    let py = plugins_dir(&paths).join("pyonly");
+    std::fs::create_dir_all(&py).unwrap();
+    std::fs::write(py.join("plugin.yaml"), "name: pyonly\n").unwrap();
+    std::fs::write(py.join("__init__.py"), "def register(ctx): pass\n").unwrap();
+    let bad = plugins_dir(&paths).join("bad");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join("plugin.yaml"), "name: Bad\n").unwrap();
+    let needs = plugins_dir(&paths).join("needs-env");
+    std::fs::create_dir_all(&needs).unwrap();
+    std::fs::write(needs.join("plugin.yaml"), "requires_env: [CLITE_TEST_NEVER_SET_VAR]\n").unwrap();
+
+    let found = discover(&paths, cwd);
+    assert_eq!(found.keys().collect::<Vec<_>>(), ["guard", "needs-env", "pyonly"]);
+
+    let c = config("plugins:\n  enabled: [guard, pyonly, needs-env]\n");
+    let list = load_all(&paths, &c, cwd);
+    let status = |n: &str| list.iter().find(|p| p.name() == n).unwrap().clone();
+    assert_eq!(status("guard").status, "loaded");
+    assert_eq!(status("pyonly").status, "error");
+    assert!(status("pyonly").error.contains("Python"));
+    assert!(status("needs-env").error.contains("CLITE_TEST_NEVER_SET_VAR"));
+    // The plugin's hook runs without `hooks approve`: enabling it was the consent.
+    let results = invoke_hook(
+        &paths.home,
+        "pre_tool_call",
+        hook_args([
+            ("tool_name", json!("terminal")),
+            ("args", json!({"command": "rm -rf /"})),
+            ("cwd", json!(cwd.to_string_lossy())),
+        ]),
+    );
+    match apply_pre_tool_call(&results, json!({})) {
+        ToolCallDirective::Block(m) => assert_eq!(m, "refusing to delete the root directory"),
+        ToolCallDirective::Proceed(_) => panic!("the plugin hook should block"),
+    }
+    assert!(
+        bus_for(&paths.home).registrations().iter().any(|(e, p, _)| e == "pre_tool_call" && p == "guard")
+    );
+
+    // Disable wins over enable; enable/disable are written to the config file.
+    set_plugin_enabled(&paths, "guard", false).unwrap();
+    let saved = Config::load(&paths.config_file()).unwrap();
+    assert_eq!(saved.get_list("plugins.disabled"), vec!["guard"]);
+    let list = load_all(&paths, &saved, cwd);
+    assert_eq!(list.iter().find(|p| p.name() == "guard").unwrap().status, "disabled");
+    assert!(!bus_for(&paths.home).has("pre_tool_call"));
+    set_plugin_enabled(&paths, "guard", true).unwrap();
+    let saved = Config::load(&paths.config_file()).unwrap();
+    assert_eq!(saved.get_list("plugins.enabled"), vec!["guard"]);
+    assert!(saved.get_list("plugins.disabled").is_empty());
+
+    // Install from a directory, then remove; names cannot escape the plugins directory.
+    let source = dir.path().join("src-plugin");
+    std::fs::create_dir_all(source.join("skills/demo")).unwrap();
+    std::fs::write(source.join("plugin.yaml"), "name: extra\nversion: 2.0.0\n").unwrap();
+    std::fs::write(source.join("skills/demo/SKILL.md"), "---\nname: demo\ndescription: d\n---\nbody\n")
+        .unwrap();
+    let installed = install_plugin(&paths, &source.to_string_lossy(), false).unwrap();
+    assert_eq!(installed.manifest.version, "2.0.0");
+    assert!(
+        install_plugin(&paths, &source.to_string_lossy(), false).unwrap_err().to_string().contains("--force")
+    );
+    assert!(install_plugin(&paths, &source.to_string_lossy(), true).is_ok());
+    assert!(install_plugin(&paths, "https://example.invalid/x.git", false).is_err());
+    set_plugin_enabled(&paths, "extra", true).unwrap();
+    load_all(&paths, &Config::load(&paths.config_file()).unwrap(), cwd);
+    assert_eq!(plugin_skill_dirs(&paths), vec![plugins_dir(&paths).join("extra/skills")]);
+    assert!(!remove_plugin(&paths, "../home"));
+    assert!(remove_plugin(&paths, "extra"));
+    assert!(!plugins_dir(&paths).join("extra").exists());
+    manager::reset(&paths);
+}
+
+fn page_plugin(paths: &Paths, name: &str) -> std::path::PathBuf {
+    let dir = plugins_dir(paths).join(name);
+    std::fs::create_dir_all(dir.join("dashboard")).unwrap();
+    std::fs::write(
+        dir.join("plugin.yaml"),
+        format!("name: {name}\ndashboard:\n  title: Deploy board\n  page: dashboard/index.html\n"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("dashboard/index.html"), "<h1>board</h1>").unwrap();
+    std::fs::write(dir.join("dashboard/app.js"), "console.log('board');").unwrap();
+    std::fs::write(dir.join("secrets.env"), "TOKEN=fake-token-not-real").unwrap();
+    // C-lite (Python) code beside the page: the page alone is enough to load here.
+    std::fs::write(dir.join("__init__.py"), "def register(ctx):\n    pass\n").unwrap();
+    dir
+}
+
+#[test]
+fn only_loaded_plugins_have_pages() {
+    let (_tmp, paths) = home();
+    let cwd = tempfile::tempdir().unwrap();
+    page_plugin(&paths, "board");
+    let quiet = plugins_dir(&paths).join("quiet");
+    std::fs::create_dir_all(&quiet).unwrap();
+    std::fs::write(quiet.join("plugin.yaml"), "name: quiet\n").unwrap();
+
+    load_all(&paths, &config(""), cwd.path());
+    assert!(dashboard_pages(&paths, cwd.path()).is_empty(), "opt-in first: nothing is enabled yet");
+
+    let listed = load_all(&paths, &config("plugins:\n  enabled: [board, quiet]\n"), cwd.path());
+    let board = listed.iter().find(|p| p.name() == "board").unwrap();
+    assert_eq!(board.status, "loaded", "{}", board.error);
+    assert!(board.added.contains(&"dashboard page: dashboard/index.html".to_string()));
+    let pages = dashboard_pages(&paths, cwd.path());
+    assert_eq!(pages.len(), 1);
+    let page = &pages[0];
+    assert_eq!((page.plugin.as_str(), page.title.as_str()), ("board", "Deploy board"));
+    assert_eq!(page.url_path(), "/board/dashboard/index.html");
+    assert_eq!(page.url(""), "", "no URL until the listener runs");
+    assert_eq!(page.url("http://127.0.0.1:9999/"), "http://127.0.0.1:9999/board/dashboard/index.html");
+    assert!(find_page(&paths, cwd.path(), "quiet").is_none());
+    assert!(find_page(&paths, cwd.path(), "nowhere").is_none());
+    manager::reset(&paths);
+}
+
+#[test]
+fn a_page_serves_its_own_web_assets_and_nothing_else() {
+    let (_tmp, paths) = home();
+    let cwd = tempfile::tempdir().unwrap();
+    let dir = page_plugin(&paths, "board");
+    load_all(&paths, &config("plugins:\n  enabled: [board]\n"), cwd.path());
+    let page = find_page(&paths, cwd.path(), "board").unwrap();
+    let dir = dir.canonicalize().unwrap();
+    assert_eq!(resolve_asset(&page, ""), Some(dir.join("dashboard/index.html")), "\"\" is the entry");
+    assert_eq!(resolve_asset(&page, "dashboard/app.js"), Some(dir.join("dashboard/app.js")));
+    std::fs::write(dir.join("dashboard/.hidden.js"), "x").unwrap();
+    for refused in [
+        "../secrets.env",
+        "dashboard/../../secrets.env",
+        "secrets.env",
+        "plugin.yaml",
+        "__init__.py",
+        "dashboard/.hidden.js",
+        "dashboard/missing.js",
+        "dashboard",
+    ] {
+        assert_eq!(resolve_asset(&page, refused), None, "{refused}");
+    }
+    #[cfg(unix)]
+    {
+        let outside = cwd.path().join("elsewhere.js");
+        std::fs::write(&outside, "alert('outside');").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("dashboard/linked.js")).unwrap();
+        assert_eq!(resolve_asset(&page, "dashboard/linked.js"), None, "a symlink out is not served");
+    }
+    std::fs::remove_file(dir.join("dashboard/index.html")).unwrap();
+    assert_eq!(resolve_asset(&page, ""), None, "the entry is gone");
+    manager::reset(&paths);
+}

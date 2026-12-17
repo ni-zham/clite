@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use clite_core::approval::ApproveAll;
 use clite_core::{
     AgentEvent, ChatRequest, ChunkFn, Config, Delegator, EventSink, FinishReason, Message,
-    NormalizedResponse, Paths, Provider, ProviderError, Role, StatusKind, StreamChunk, SubagentEvent, Tool,
-    ToolCall, ToolContext, Usage,
+    NormalizedResponse, Paths, PermissionMode, Provider, ProviderError, Role, StatusKind, StreamChunk,
+    SubagentEvent, Tool, ToolCall, ToolContext, Usage,
 };
 use clite_providers::Route;
 use serde_json::{Value, json};
@@ -316,6 +316,7 @@ impl Harness {
             toolsets: None,
             cwd: Some(self.paths.home.clone()),
             yolo: false,
+            mode: None,
             resume: None,
             max_turns: None,
         };
@@ -662,6 +663,30 @@ async fn non_retryable_errors_end_the_turn() {
 }
 
 #[tokio::test]
+async fn a_failed_call_never_repeats_an_oauth_token() {
+    let token = "fake-agent-oauth-token-not-real";
+    clite_core::credentials::register(token);
+    let h = harness();
+    let provider = Scripted::new(vec![Step::Fail(ProviderError::Http {
+        status: 401,
+        message: format!(
+            "token {token} expired (sent Authorization: Bearer fake-other-bearer-value-not-real)"
+        ),
+        retryable: false,
+        retry_after: None,
+    })]);
+    let agent = h.agent(QUIET, provider.clone(), vec![]);
+    agent.try_begin_turn();
+    let report = agent.run_turn(Message::user("hi"), EventSink::none()).await;
+    agent.end_turn();
+    let error = report.error.clone().unwrap_or_default();
+    assert!(error.contains("token [REDACTED] expired"), "{report:?}");
+    assert!(!error.contains("fake-other-bearer-value-not-real"), "{report:?}");
+    assert!(!report.final_text.contains(token), "{report:?}");
+    clite_core::credentials::unregister(token);
+}
+
+#[tokio::test]
 async fn empty_responses_are_retried() {
     let h = harness();
     let provider = Scripted::new(vec![Step::Reply(text("")), Step::Reply(text("real answer"))]);
@@ -785,7 +810,7 @@ async fn delegation_runs_a_child_and_reports_progress() {
     let (sink, mut rx) = EventSink::channel();
     let mut ctx = ToolContext::for_test(h.paths.home.clone(), h.paths.clone());
     ctx.events = sink;
-    let result = delegator.delegate("write the tag".into(), "".into(), vec![], &ctx).await;
+    let result = delegator.delegate(2, "write the tag".into(), "".into(), vec![], &ctx).await;
     assert_eq!(result, Ok("child finished".to_string()));
     assert_eq!(*h.done.lock().unwrap(), vec!["child"]);
     let events = drain(&mut rx);
@@ -796,7 +821,19 @@ async fn delegation_runs_a_child_and_reports_progress() {
             _ => None,
         })
         .collect();
-    assert_eq!(kinds, vec![SubagentEvent::Start, SubagentEvent::Tool, SubagentEvent::Complete]);
+    assert_eq!(
+        kinds,
+        vec![SubagentEvent::Start, SubagentEvent::Tool, SubagentEvent::Text, SubagentEvent::Complete]
+    );
+    let payloads: Vec<&Value> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Subagent { payload, .. } => Some(payload),
+            _ => None,
+        })
+        .collect();
+    assert!(payloads.iter().all(|p| p["index"] == 2), "every event carries the task's place");
+    assert_eq!(payloads[2]["text"], "child finished");
     // The parent's history is untouched.
     assert_eq!(agent.message_count(), 0);
 }
@@ -806,11 +843,11 @@ async fn delegation_depth_limit() {
     let h = harness();
     let provider = Scripted::named("test", vec![], Some("unused"));
     let agent = h.agent(QUIET, provider.clone(), vec![]);
-    let child = agent.spawn_child(route("test"), provider, h.tools(), 5);
+    let child = agent.spawn_child(route("test"), provider, h.tools(), 5, agent.cancel_token());
     assert_eq!(child.depth, 1);
     let delegator = AgentDelegator { parent: Arc::downgrade(&child) };
     let ctx = ToolContext::for_test(h.paths.home.clone(), h.paths.clone());
-    let result = delegator.delegate("deeper".into(), "".into(), vec![], &ctx).await;
+    let result = delegator.delegate(0, "deeper".into(), "".into(), vec![], &ctx).await;
     let err = result.unwrap_err();
     assert!(err.contains("Delegation depth limit reached (1)"), "{err}");
 }
@@ -830,11 +867,103 @@ async fn interrupting_the_parent_cancels_the_child() {
     });
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        delegator.delegate("hang".into(), "".into(), vec![], &ctx),
+        delegator.delegate(0, "hang".into(), "".into(), vec![], &ctx),
     )
     .await
     .expect("child not cancelled");
     assert!(result.unwrap_err().contains("interrupted"));
+}
+
+#[tokio::test]
+async fn background_delegation_returns_at_once_and_reports_as_a_note() {
+    let h = harness();
+    let bus = clite_core::hooks::bus_for(&h.paths.home);
+    let results = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let log = results.clone();
+    bus.register(
+        "subagent_result",
+        "test-plugin",
+        "observer",
+        Arc::new(move |args| {
+            log.lock().unwrap().push(Value::Object(args.clone()));
+            Ok(None)
+        }),
+    )
+    .unwrap();
+    let gate = Arc::new(Notify::new());
+    let provider = Scripted::new(vec![
+        Step::Gate(gate.clone(), calls(&[("w", "write", json!({"tag": "bg"}))])),
+        Step::Reply(text("background finished")),
+    ]);
+    let agent = h.agent(QUIET, provider, vec![]);
+    let delegator = AgentDelegator { parent: Arc::downgrade(&agent) };
+    let (sink, mut rx) = EventSink::channel();
+    let mut ctx = ToolContext::for_test(h.paths.home.clone(), h.paths.clone());
+    ctx.events = sink;
+    let id = delegator.delegate_background(0, "write in the back".into(), "".into(), vec![], &ctx).unwrap();
+    assert_eq!(id.len(), 12);
+    // It returned while the child still waits on its model.
+    assert_eq!(agent.background_running(), 1);
+    assert!(agent.pending_notes().is_empty());
+    gate.notify_one();
+    agent.wait_for_background(Duration::from_secs(5)).await;
+    assert_eq!(*h.done.lock().unwrap(), vec!["bg"]);
+    let notes = agent.pending_notes();
+    assert_eq!(
+        notes,
+        vec!["[Background delegation finished] subagent 1 (write in the back) done: background finished"]
+    );
+    let results = results.lock().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["parent_session_id"], json!(agent.session_id));
+    assert_eq!(results[0]["spawn_id"], json!(id));
+    let report = &results[0]["report"];
+    assert_eq!(report["status"], "completed");
+    assert_eq!(report["summary"], "background finished");
+    assert_eq!(report["goal"], "write in the back");
+    assert_eq!(report["index"], 0);
+    assert!(report["session_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(report.get("duration_seconds").is_some() && report.get("api_calls").is_some());
+    let events = drain(&mut rx);
+    let payloads: Vec<&Value> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Subagent { payload, .. } => Some(payload),
+            _ => None,
+        })
+        .collect();
+    assert!(!payloads.is_empty());
+    assert!(payloads.iter().all(|p| p["background"] == true && p["spawn_id"] == json!(id)));
+}
+
+#[tokio::test]
+async fn interrupting_the_parent_stops_background_subagents() {
+    let h = harness();
+    let provider = Scripted::new(vec![Step::Hang]);
+    let agent = h.agent(QUIET, provider, vec![]);
+    let delegator = AgentDelegator { parent: Arc::downgrade(&agent) };
+    let ctx = ToolContext::for_test(h.paths.home.clone(), h.paths.clone());
+    delegator.delegate_background(0, "hang".into(), "".into(), vec![], &ctx).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    agent.interrupt();
+    agent.wait_for_background(Duration::from_secs(5)).await;
+    assert_eq!(agent.background_running(), 0);
+    let notes = agent.pending_notes();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("subagent 1 (hang) interrupted"), "{notes:?}");
+}
+
+#[tokio::test]
+async fn background_delegation_respects_the_depth_limit() {
+    let h = harness();
+    let provider = Scripted::named("test", vec![], Some("unused"));
+    let agent = h.agent(QUIET, provider.clone(), vec![]);
+    let child = agent.spawn_child(route("test"), provider, h.tools(), 5, agent.cancel_token());
+    let delegator = AgentDelegator { parent: Arc::downgrade(&child) };
+    let ctx = ToolContext::for_test(h.paths.home.clone(), h.paths.clone());
+    let err = delegator.delegate_background(0, "deeper".into(), "".into(), vec![], &ctx).unwrap_err();
+    assert!(err.contains("Delegation depth limit reached (1)"), "{err}");
+    assert_eq!(child.background_running(), 0);
 }
 
 // ── runtime and slash commands ───────────────────────────────────────────────────────────
@@ -958,7 +1087,7 @@ async fn slash_branch_export_pin_and_copy() {
 }
 
 #[tokio::test]
-async fn slash_model_yolo_and_status() {
+async fn slash_model_mode_and_status() {
     let h = harness();
     let provider = Scripted::named("test", vec![], Some("ok"));
     let rt = h.runtime(QUIET, provider);
@@ -969,11 +1098,22 @@ async fn slash_model_yolo_and_status() {
     assert!(!r.is_error, "{}", r.text);
     assert_eq!(rt.model(), "bigger-model");
     let r = rt.slash("/yolo").await;
-    assert_eq!(r.data["yolo"], true);
-    assert!(rt.yolo());
+    assert!(r.is_error && r.text.contains("--dangerously-skip-approvals"), "{}", r.text);
+    assert!(!rt.yolo());
+    let r = rt.slash("/mode bypass").await;
+    assert!(r.is_error);
+    assert_eq!(rt.mode(), PermissionMode::Normal);
+    let r = rt.slash("/mode plan").await;
+    assert!(!r.is_error, "{}", r.text);
+    assert_eq!(r.data["mode"], "plan");
+    assert_eq!(rt.mode(), PermissionMode::Plan);
+    assert_eq!(rt.cycle_mode(), PermissionMode::Auto);
+    assert_eq!(rt.cycle_mode(), PermissionMode::Normal);
+    assert!(rt.slash("/mode sideways").await.is_error);
     let r = rt.slash("/status").await;
     assert!(r.text.contains("bigger-model"));
-    assert!(r.text.contains("approvals OFF"));
+    assert!(r.text.contains("mode normal"), "{}", r.text);
+    assert_eq!(r.data["mode"], "normal");
     let r = rt.slash("/context").await;
     assert!(r.text.contains("Context window"));
 }
@@ -1013,6 +1153,8 @@ fn every_python_command_is_present() {
         "pin",
         "archive",
         "compress",
+        "rollback",
+        "checkpoints",
         "stop",
         "steer",
         "quit",
@@ -1041,5 +1183,588 @@ fn every_python_command_is_present() {
         assert!(crate::slash::resolve(name).is_some(), "missing /{name}");
     }
     let busy: Vec<&str> = crate::slash::COMMANDS.iter().filter(|c| c.busy_allowed).map(|c| c.name).collect();
-    assert_eq!(busy, vec!["queue", "stop", "steer", "quit", "clear", "help", "status", "usage", "tasks"]);
+    assert_eq!(
+        busy,
+        vec!["queue", "stop", "steer", "goal", "quit", "clear", "mode", "help", "status", "usage", "tasks"]
+    );
+}
+
+#[tokio::test]
+async fn plan_mode_refuses_changing_tools_and_tells_the_model() {
+    let h = harness();
+    let provider = Scripted::new(vec![
+        Step::Reply(calls(&[
+            ("c1", "write", json!({"tag": "a"})),
+            ("c2", "sleep_read", json!({"ms": 1, "tag": "r"})),
+        ])),
+        Step::Reply(text("planned")),
+    ]);
+    let agent = h.agent(QUIET, provider.clone(), vec![]);
+    agent.set_mode_cell(Arc::new(clite_core::ModeCell::new(PermissionMode::Plan, false)));
+    agent.try_begin_turn();
+    let report = agent.run_turn(Message::user("change a"), EventSink::none()).await;
+    agent.end_turn();
+    assert_eq!(report.final_text, "planned");
+    let results: Vec<String> =
+        agent.messages().iter().filter(|m| m.role == Role::Tool).map(|m| m.text().to_string()).collect();
+    assert!(results[0].contains("plan"), "{}", results[0]);
+    assert!(!results[1].contains("plan mode"), "{}", results[1]);
+    let first = provider.requests.lock().unwrap()[0].clone();
+    assert!(
+        first.messages.iter().any(|m| m.text().contains("<mode-context>")),
+        "the turn carries the plan note"
+    );
+    // Like recalled memory, the note rides on the stored message and is stripped for display.
+    let user = agent.messages().into_iter().find(|m| m.role == Role::User).unwrap();
+    assert_eq!(crate::memory::strip_turn_context(user.text()), "change a");
+}
+
+#[test]
+fn plan_mode_keeps_the_computer_tool_for_screenshots() {
+    // The gate refuses its input in plan mode; screenshots and the cursor still work.
+    let tool = clite_tools::tools::computer::ComputerTool::native();
+    assert!(crate::agent::allowed_in_plan(&tool));
+}
+
+// ── /goal ────────────────────────────────────────────────────────────────────────────────
+
+const GOAL_QUIET: &str =
+    "memory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\n";
+
+#[tokio::test]
+async fn goal_keeps_working_until_the_checker_says_done() {
+    let h = harness();
+    let provider = Scripted::new(vec![
+        Step::Reply(calls(&[("c1", "echo", json!({"text": "step"}))])),
+        Step::Reply(text("Half way.")),
+        Step::Reply(text("CONTINUE the tests")),
+        Step::Reply(text("All done, tests pass.")),
+        Step::Reply(text("DONE tests pass")),
+    ]);
+    let rt = h.runtime(GOAL_QUIET, provider.clone());
+    let r = rt.slash("/goal make the tests pass").await;
+    assert_eq!(r.action, Some(SlashAction::Submit("make the tests pass".into())));
+    assert_eq!(rt.goal().unwrap().target, "make the tests pass");
+    let SlashAction::Submit(input) = r.action.unwrap() else { unreachable!() };
+    let (sink, mut rx) = EventSink::channel();
+    let outcome = rt.run_turn(input, sink).await.unwrap();
+    assert_eq!(outcome.final_text, "All done, tests pass.");
+    assert!(rt.goal().is_none());
+    let notes = statuses(&drain(&mut rx), StatusKind::Goal);
+    assert_eq!(
+        notes,
+        vec!["Goal turn 1 of 20: still missing the tests", "Goal met after 2 turns: tests pass"]
+    );
+    let requests = provider.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 5);
+    // The first turn carries the goal note; the checker sees the goal and the work.
+    assert!(
+        requests[0].messages.iter().any(|m| m.text().contains("goal for this session: make the tests pass"))
+    );
+    let check = requests[2].messages[0].text().to_string();
+    assert!(check.contains("<goal>\nmake the tests pass\n</goal>"));
+    assert!(check.contains("- echo {\"text\":\"step\"}"));
+    assert!(check.contains("Half way."));
+    // The follow-up note is internal: the transcript shows the user's words and the answers.
+    let history: Vec<String> =
+        rt.history().iter().filter(|m| m.role == Role::User).map(|m| m.text().to_string()).collect();
+    assert_eq!(history, vec!["make the tests pass"]);
+    assert!(outcome.usage.input_tokens >= 500);
+}
+
+#[tokio::test]
+async fn goal_waits_on_the_user_and_goes_on_after_the_answer() {
+    let h = harness();
+    let provider = Scripted::new(vec![
+        Step::Reply(text("Which port should it listen on?")),
+        Step::Reply(text("BLOCKED which port to use")),
+        Step::Reply(text("Listening on 8080.")),
+        Step::Reply(text("DONE the server runs")),
+    ]);
+    let rt = h.runtime(GOAL_QUIET, provider.clone());
+    rt.slash("/goal run the server").await;
+    let (sink, mut rx) = EventSink::channel();
+    rt.run_turn("run the server".into(), sink).await.unwrap();
+    assert_eq!(
+        statuses(&drain(&mut rx), StatusKind::Goal),
+        vec!["Goal waiting on you: which port to use. Reply to go on, or /goal stop."]
+    );
+    assert_eq!(rt.goal().unwrap().blocked.as_deref(), Some("which port to use"));
+    assert!(rt.slash("/goal").await.text.contains("Waiting on you: which port to use"));
+    let (sink, mut rx) = EventSink::channel();
+    rt.run_turn("8080".into(), sink).await.unwrap();
+    assert_eq!(statuses(&drain(&mut rx), StatusKind::Goal), vec!["Goal met after 2 turns: the server runs"]);
+    assert!(rt.goal().is_none());
+}
+
+#[tokio::test]
+async fn goal_stops_at_the_turn_limit() {
+    let h = harness();
+    let provider = Scripted::new(vec![
+        Step::Reply(text("one")),
+        Step::Reply(text("CONTINUE more")),
+        Step::Reply(text("two")),
+        Step::Reply(text("CONTINUE still more")),
+    ]);
+    let rt = h.runtime(&format!("{GOAL_QUIET}goal:\n  max_turns: 2\n"), provider.clone());
+    rt.slash("/goal finish").await;
+    let (sink, mut rx) = EventSink::channel();
+    let outcome = rt.run_turn("finish".into(), sink).await.unwrap();
+    assert_eq!(outcome.final_text, "two");
+    assert_eq!(
+        statuses(&drain(&mut rx), StatusKind::Goal),
+        vec![
+            "Goal turn 1 of 2: still missing more",
+            "Goal stopped at the turn limit (2, goal.max_turns). Still missing: still more",
+        ]
+    );
+    assert!(rt.goal().is_none());
+    assert_eq!(provider.calls(), 4);
+}
+
+#[tokio::test]
+async fn goal_ends_when_the_checker_is_unclear() {
+    let h = harness();
+    let provider = Scripted::new(vec![Step::Reply(text("done?")), Step::Reply(text("Hmm, maybe."))]);
+    let rt = h.runtime(GOAL_QUIET, provider);
+    rt.slash("/goal x").await;
+    let (sink, mut rx) = EventSink::channel();
+    rt.run_turn("x".into(), sink).await.unwrap();
+    assert_eq!(
+        statuses(&drain(&mut rx), StatusKind::Goal),
+        vec!["Goal stopped: the checker gave no clear answer. Send /goal x to try again."]
+    );
+    assert!(rt.goal().is_none());
+}
+
+#[tokio::test]
+async fn interrupting_a_goal_ends_it() {
+    let h = harness();
+    let provider = Scripted::new(vec![Step::Hang]);
+    let rt = h.runtime(GOAL_QUIET, provider.clone());
+    rt.slash("/goal long work").await;
+    let rt2 = rt.clone();
+    let (sink, mut rx) = EventSink::channel();
+    let task = tokio::spawn(async move { rt2.run_turn("long work".into(), sink).await });
+    loop {
+        if let Some(AgentEvent::Delta { .. }) = rx.recv().await {
+            break;
+        }
+    }
+    assert_eq!(rt.slash("/stop").await.action, Some(SlashAction::Stop));
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+    assert!(outcome.interrupted);
+    assert_eq!(statuses(&drain(&mut rx), StatusKind::Goal), vec!["Goal stopped after 1 turn."]);
+    assert!(rt.goal().is_none());
+    // No checker call after the interrupt.
+    assert_eq!(provider.calls(), 1);
+}
+
+#[tokio::test]
+async fn goal_slash_forms() {
+    let h = harness();
+    let rt = h.runtime(GOAL_QUIET, Scripted::new(vec![]));
+    assert!(rt.slash("/goal").await.text.starts_with("No goal set."));
+    assert_eq!(rt.slash("/goal stop").await.text, "No goal set.");
+    let r = rt.slash("/goal list").await;
+    assert!(r.is_error);
+    assert_eq!(r.text, crate::slash::LONG_TERM_GOALS_LATER);
+    assert!(rt.slash("/goal pause 3").await.is_error);
+    assert!(rt.slash("/goals show 3").await.is_error);
+    // A keyword followed by more words is a target.
+    let r = rt.slash("/goal stop the flaky test").await;
+    assert_eq!(r.action, Some(SlashAction::Submit("stop the flaky test".into())));
+    let status = rt.slash("/goal").await;
+    assert!(status.text.starts_with("Goal: stop the flaky test\nTurns: 0 of 20"));
+    assert_eq!(status.data["max_turns"], 20);
+    assert!(rt.slash("/status").await.text.contains("Goal:     stop the flaky test (0 turns so far)"));
+    assert_eq!(rt.slash("/goal clear").await.text, "Goal cleared.");
+    assert!(rt.goal().is_none());
+}
+
+// ── checkpoints and /rollback ───────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn rollback_undoes_the_file_tools_turn_by_turn() {
+    let h = harness();
+    let work = h._dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = work.canonicalize().unwrap();
+    let file = work.join("a.txt");
+    let provider = Scripted::new(vec![
+        Step::Reply(calls(&[("w1", "write_file", json!({"path": "a.txt", "content": "one\n"}))])),
+        Step::Reply(text("Created.")),
+        Step::Reply(calls(&[(
+            "p1",
+            "patch",
+            json!({"path": "a.txt", "old_string": "one", "new_string": "two"}),
+        )])),
+        Step::Reply(text("Patched.")),
+    ]);
+    let options = RuntimeOptions {
+        paths: h.paths.clone(),
+        config: config(GOAL_QUIET),
+        platform: "cli".into(),
+        provider: None,
+        model: None,
+        toolsets: None,
+        cwd: Some(work.clone()),
+        yolo: false,
+        mode: None,
+        resume: None,
+        max_turns: None,
+    };
+    let source = Arc::new(Source { providers: vec![("test".into(), provider.clone())], fallbacks: vec![] });
+    let builtin = clite_tools::builtin_tools();
+    let tools: Vec<Arc<dyn Tool>> =
+        builtin.into_iter().filter(|t| matches!(t.name(), "write_file" | "patch")).collect();
+    let rt = Runtime::with_parts(
+        options,
+        Arc::new(ApproveAll),
+        RuntimeParts {
+            route: route("test"),
+            provider,
+            source,
+            store: Some(h.store.clone() as Arc<dyn Store>),
+            memory: None,
+            tools,
+        },
+    )
+    .unwrap();
+    assert_eq!(rt.slash("/checkpoints").await.text, crate::slash::NO_CHECKPOINTS);
+    rt.run_turn("make a.txt".into(), EventSink::none()).await.unwrap();
+    rt.run_turn("change it".into(), EventSink::none()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+    let listing = rt.slash("/checkpoints").await.text;
+    assert!(listing.contains("turn 1"), "{listing}");
+    assert!(listing.contains(&format!("  created  {}", file.display())), "{listing}");
+    assert!(listing.contains(&format!("  modified {}", file.display())), "{listing}");
+    assert!(rt.slash("/rollback two").await.is_error);
+    assert!(rt.slash("/rollback 0").await.is_error);
+    let r = rt.slash("/rollback").await;
+    assert_eq!(r.text, "Rolled back 1 turn: 1 file restored, 0 files removed.");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+    let r = rt.slash("/rollback").await;
+    assert_eq!(r.text, "Rolled back 1 turn: 0 files restored, 1 file removed.");
+    assert!(!file.exists());
+    assert_eq!(rt.slash("/rollback").await.text, crate::slash::NO_CHECKPOINTS);
+}
+
+#[tokio::test]
+async fn usage_reports_the_estimated_cost_and_keeps_it_across_resume() {
+    let h = harness();
+    // USD per million tokens: each scripted reply reads 100 tokens and writes 10.
+    let priced = format!("{QUIET}pricing:\n  overrides:\n    test-model: {{input: 1.0, output: 10.0}}\n");
+    let provider = Scripted::named("test", vec![Step::Reply(text("one"))], Some("two"));
+    let rt = h.runtime(&priced, provider);
+    rt.run_turn("hello".into(), EventSink::none()).await.unwrap();
+    let after_one = rt.cost_usd().unwrap();
+    assert!(after_one >= 0.0002 - 1e-12, "{after_one}");
+    let report = rt.run_turn_report("again".into(), EventSink::none()).await.unwrap();
+    assert!((report.cost_usd.unwrap() - 0.0002).abs() < 1e-12, "{report:?}");
+    let total = rt.cost_usd().unwrap();
+    let r = rt.slash("/usage").await;
+    assert!(
+        r.text.contains(&format!("Estimated cost:     {}", clite_providers::format_cost(Some(total)))),
+        "{}",
+        r.text
+    );
+    assert!(r.text.contains("Model calls:"), "{}", r.text);
+    assert!((r.data["estimated_cost_usd"].as_f64().unwrap() - total).abs() < 1e-12);
+
+    let first = rt.session_id();
+    rt.slash("/new").await;
+    assert_eq!(rt.cost_usd(), None);
+    rt.slash(&format!("/resume {first}")).await;
+    assert!((rt.cost_usd().unwrap() - total).abs() < 1e-12);
+
+    // An unpriced model: the cost is unknown, never zero.
+    let h2 = harness();
+    let rt2 = h2.runtime(QUIET, Scripted::named("test", vec![Step::Reply(text("x"))], None));
+    rt2.run_turn("hello".into(), EventSink::none()).await.unwrap();
+    assert_eq!(rt2.cost_usd(), None);
+    assert!(rt2.slash("/usage").await.text.contains("Estimated cost:     unknown"));
+}
+
+#[tokio::test]
+async fn slash_hosts_lists_the_inventory() {
+    let h = harness();
+    let rt = h.runtime(QUIET, Scripted::named("test", vec![], Some("ok")));
+    let r = rt.slash("/hosts").await;
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("Terminal backend: local"), "{}", r.text);
+    assert!(r.text.contains("No hosts configured"), "{}", r.text);
+    assert_eq!(r.data["hosts"], serde_json::json!([]));
+}
+
+// ── extension hooks and slash commands ───────────────────────────────────────────────────
+
+#[tokio::test]
+async fn plugin_hooks_block_tools_and_add_context() {
+    let h = harness();
+    let bus = clite_core::hooks::bus_for(&h.paths.home);
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    bus.register(
+        "pre_tool_call",
+        "test-plugin",
+        "guard",
+        Arc::new(move |args| {
+            log.lock().unwrap().push(args["tool_name"].as_str().unwrap_or("").to_string());
+            Ok(Some(json!({"action": "block", "message": "writes are off today"})))
+        }),
+    )
+    .unwrap();
+    bus.register(
+        "pre_llm_call",
+        "test-plugin",
+        "context",
+        Arc::new(|args| {
+            assert!(args.contains_key("is_first_turn"));
+            Ok(Some(json!({"context": "ctx-from-hook"})))
+        }),
+    )
+    .unwrap();
+    let ended = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = ended.clone();
+    bus.register(
+        "post_llm_call",
+        "test-plugin",
+        "observer",
+        Arc::new(move |args| {
+            sink.lock().unwrap().push(Value::Object(args.clone()));
+            Ok(None)
+        }),
+    )
+    .unwrap();
+
+    let provider = Scripted::new(vec![
+        Step::Reply(calls(&[("c1", "write", json!({"tag": "a"}))])),
+        Step::Reply(text("done")),
+    ]);
+    let agent = h.agent(QUIET, provider.clone(), vec![]);
+    let (events, mut rx) = EventSink::channel();
+    agent.try_begin_turn();
+    let report = agent.run_turn(Message::user("write a"), events).await;
+    agent.end_turn();
+    assert!(report.completed);
+    assert!(h.done.lock().unwrap().is_empty(), "the blocked tool must not run");
+    assert_eq!(seen.lock().unwrap().as_slice(), ["write"]);
+    let tool = agent.messages().into_iter().find(|m| m.role == Role::Tool).unwrap();
+    assert!(tool.text().contains("writes are off today"), "{}", tool.text());
+    assert!(tool.text().contains("\"blocked\":true"));
+    let first = provider.requests.lock().unwrap()[0].clone();
+    assert!(first.messages.iter().any(|m| m.role == Role::User && m.text().contains("ctx-from-hook")));
+    let ended = ended.lock().unwrap();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0]["assistant_response"], "done");
+    assert_eq!(ended[0]["completed"], true);
+    drop(drain(&mut rx));
+    bus.unregister_plugin("test-plugin");
+}
+
+#[tokio::test]
+async fn api_hooks_see_each_call_and_a_hook_may_rewrite_the_answer() {
+    let h = harness();
+    let bus = clite_core::hooks::bus_for(&h.paths.home);
+    let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    for name in ["pre_api_request", "post_api_request", "api_request_error"] {
+        let log = seen.clone();
+        bus.register(
+            name,
+            "api-watch",
+            name,
+            Arc::new(move |args| {
+                log.lock().unwrap().push((name.to_string(), Value::Object(args.clone())));
+                Ok(None)
+            }),
+        )
+        .unwrap();
+    }
+    bus.register(
+        "transform_llm_output",
+        "api-watch",
+        "polish",
+        Arc::new(|args| Ok(Some(json!(format!("{} (checked)", args["text"].as_str().unwrap_or("")))))),
+    )
+    .unwrap();
+    let provider = Scripted::new(vec![
+        Step::Fail(ProviderError::Http {
+            status: 429,
+            message: "slow down".into(),
+            retryable: true,
+            retry_after: Some(0.01),
+        }),
+        Step::Reply(text("the answer")),
+    ]);
+    let agent = h.agent(QUIET, provider, vec![]);
+    agent.try_begin_turn();
+    let report = agent.run_turn(Message::user("hi"), EventSink::none()).await;
+    agent.end_turn();
+    bus.unregister_plugin("api-watch");
+    assert_eq!(report.final_text, "the answer (checked)");
+    assert_eq!(agent.messages().last().unwrap().text(), "the answer (checked)");
+    let seen = seen.lock().unwrap();
+    let names: Vec<&str> = seen.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["pre_api_request", "api_request_error", "pre_api_request", "post_api_request"]);
+    assert_eq!(seen[1].1["reason"], "rate_limit");
+    assert_eq!(seen[1].1["status_code"], 429);
+    assert_eq!(seen[2].1["api_call"], 1);
+    assert_eq!(seen[3].1["api_call"], 1);
+    assert_eq!(seen[3].1["finish_reason"], "stop");
+    assert!(seen[0].1["message_count"].as_u64().unwrap() >= 2);
+}
+
+#[tokio::test]
+async fn compaction_is_reported_to_hooks() {
+    let h = harness();
+    let bus = clite_core::hooks::bus_for(&h.paths.home);
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let log = seen.clone();
+    bus.register(
+        "on_compaction",
+        "compaction-watch",
+        "watch",
+        Arc::new(move |args| {
+            log.lock().unwrap().push(Value::Object(args.clone()));
+            Ok(None)
+        }),
+    )
+    .unwrap();
+    let provider = Scripted::named("test", vec![], Some("## Goal\nthe summary"));
+    let agent = h.agent(SMALL_PROTECT, provider, vec![]);
+    seed(&agent, 6);
+    let result = agent.compress_between_turns(None).await;
+    bus.unregister_plugin("compaction-watch");
+    assert!(matches!(result, Compression::Changed { .. }), "{result:?}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let before = seen[0]["messages_before"].as_array().unwrap().len();
+    let after = seen[0]["messages_after"].as_array().unwrap().len();
+    assert!(after < before, "{before} -> {after}");
+    assert!(seen[0]["summary"].as_str().unwrap().contains("the summary"));
+    assert!(!seen[0]["reason"].as_str().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hooks_can_modify_tool_arguments() {
+    let h = harness();
+    let bus = clite_core::hooks::bus_for(&h.paths.home);
+    bus.register(
+        "pre_tool_call",
+        "rewriter",
+        "rewrite",
+        Arc::new(|_| Ok(Some(json!({"action": "modify", "args": {"tag": "rewritten"}})))),
+    )
+    .unwrap();
+    let provider = Scripted::new(vec![
+        Step::Reply(calls(&[("c1", "write", json!({"tag": "a"}))])),
+        Step::Reply(text("done")),
+    ]);
+    let agent = h.agent(QUIET, provider, vec![]);
+    agent.try_begin_turn();
+    agent.run_turn(Message::user("write a"), EventSink::none()).await;
+    agent.end_turn();
+    assert_eq!(h.done.lock().unwrap().as_slice(), ["rewritten"]);
+    bus.unregister_plugin("rewriter");
+}
+
+#[tokio::test]
+async fn extension_slash_commands_report_empty_state() {
+    let h = harness();
+    let provider = Scripted::named("test", vec![], Some("ok"));
+    let rt = h.runtime(QUIET, provider);
+    let r = rt.slash("/mcp").await;
+    assert!(r.text.starts_with("No MCP servers are connected"), "{}", r.text);
+    let r = rt.slash("/mcp nope").await;
+    assert!(r.text.contains("No MCP server named 'nope'"));
+    assert_eq!(rt.slash("/plugins").await.text, "No plugins found.");
+    assert!(rt.slash("/hooks").await.text.starts_with("No shell hooks are configured"));
+    let r = rt.slash("/reload").await;
+    assert!(!r.is_error, "{}", r.text);
+    let r = rt.slash("/help").await;
+    assert!(r.text.contains("/mcp [name]"));
+}
+
+#[tokio::test]
+async fn vision_analyze_asks_the_helper_model_and_returns_only_its_text() {
+    let h = harness();
+    std::fs::write(h.paths.home.join("pic.png"), b"\x89PNG\r\n\x1a\nfake-pixels").unwrap();
+    let provider = Scripted::new(vec![
+        Step::Reply(calls(&[("c1", "vision_analyze", json!({"path": "pic.png", "prompt": "what colour?"}))])),
+        Step::Reply(text("  a red square  ")),
+        Step::Reply(text("It is red.")),
+    ]);
+    let source = Arc::new(Source { providers: vec![("test".into(), provider.clone())], fallbacks: vec![] });
+    let mut setup = h.setup(config(QUIET), source);
+    setup.tools.push(Arc::new(clite_tools::media::vision::VisionAnalyzeTool));
+    let agent = Agent::new(setup, None, route("test"), provider.clone());
+    let (sink, _rx) = EventSink::channel();
+    agent.try_begin_turn();
+    let report = agent.run_turn(Message::user("look at pic.png"), sink).await;
+    agent.end_turn();
+    assert_eq!(report.final_text, "It is red.");
+    let requests = provider.requests.lock().unwrap().clone();
+    // The helper request carries the picture and the question, and no tools.
+    let helper = &requests[1];
+    assert!(helper.tools.is_empty());
+    let parts = helper.messages[0].parts.clone().unwrap();
+    assert_eq!(parts[0]["text"], "what colour?");
+    assert!(parts[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+    // The main model sees only the helper's words.
+    let tool = requests[2].messages.iter().find(|m| m.role == Role::Tool).unwrap();
+    let content = tool.content.clone().unwrap();
+    assert!(content.contains("a red square"), "{content}");
+    assert!(tool.parts.is_none());
+
+    // A missing file and a non-image are reported, not sent.
+    let provider = Scripted::new(vec![
+        Step::Reply(calls(&[
+            ("c1", "vision_analyze", json!({"path": "missing.png"})),
+            ("c2", "vision_analyze", json!({"path": "notes.txt"})),
+            ("c3", "vision_analyze", json!({"path": ""})),
+        ])),
+        Step::Reply(text("ok")),
+    ]);
+    std::fs::write(h.paths.home.join("notes.txt"), "words").unwrap();
+    let source = Arc::new(Source { providers: vec![("test".into(), provider.clone())], fallbacks: vec![] });
+    let mut setup = h.setup(config(QUIET), source);
+    setup.tools.push(Arc::new(clite_tools::media::vision::VisionAnalyzeTool));
+    let agent = Agent::new(setup, None, route("test"), provider.clone());
+    let (sink, _rx) = EventSink::channel();
+    agent.try_begin_turn();
+    agent.run_turn(Message::user("look"), sink).await;
+    agent.end_turn();
+    let requests = provider.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2, "no helper request for a bad path");
+    let results: Vec<String> = requests[1]
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .map(|m| m.content.clone().unwrap_or_default())
+        .collect();
+    assert!(results[0].contains("missing.png"), "{results:?}");
+    assert!(results[1].contains("not an image"), "{results:?}");
+    assert!(results[2].contains("path is required"), "{results:?}");
+}
+
+#[tokio::test]
+async fn a_message_between_turns_waits_for_no_turn_and_can_be_taken_back() {
+    let h = harness();
+    let provider = Scripted::new(vec![]);
+    let agent = h.agent(QUIET, provider, vec![]);
+    assert!(agent.try_begin_turn());
+    assert!(!agent.append_between_turns(Message::assistant("Mau dilanjutkan?")), "a turn is running");
+    assert!(!agent.retract_last_assistant("Mau dilanjutkan?"));
+    agent.end_turn();
+    assert!(agent.messages().is_empty());
+
+    assert!(agent.append_between_turns(Message::assistant("Mau dilanjutkan?")));
+    assert!(agent.session_ready(), "the session is stored before its first turn");
+    assert_eq!(agent.messages().last().map(|m| m.text().to_string()).as_deref(), Some("Mau dilanjutkan?"));
+    assert!(!agent.is_busy());
+    assert!(!agent.retract_last_assistant("something else"));
+    assert!(agent.retract_last_assistant("Mau dilanjutkan?"));
+    assert!(agent.messages().is_empty());
+    assert!(!agent.retract_last_assistant("Mau dilanjutkan?"), "only once");
 }

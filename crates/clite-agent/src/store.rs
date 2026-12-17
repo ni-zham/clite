@@ -29,6 +29,16 @@ pub trait Store: Send + Sync {
     fn set_pinned(&self, session_id: &str, pinned: bool) -> anyhow::Result<()>;
     fn set_archived(&self, session_id: &str, archived: bool) -> anyhow::Result<()>;
     fn add_usage(&self, session_id: &str, usage: &Usage) -> anyhow::Result<()>;
+    /// One model call's tokens and, when the model is priced, its estimated cost.
+    fn add_usage_cost(&self, session_id: &str, usage: &Usage, cost_usd: Option<f64>) -> anyhow::Result<()> {
+        let _ = cost_usd;
+        self.add_usage(session_id, usage)
+    }
+    /// `(model calls, estimated cost)` over the life of a session. Default: unknown.
+    fn session_cost(&self, session_id: &str) -> anyhow::Result<(u64, Option<f64>)> {
+        let _ = session_id;
+        Ok((0, None))
+    }
     fn delete_session(&self, session_id: &str) -> anyhow::Result<bool>;
     fn search(
         &self,
@@ -89,6 +99,12 @@ impl Store for SessionDb {
     fn add_usage(&self, session_id: &str, usage: &Usage) -> anyhow::Result<()> {
         SessionDb::add_usage(self, session_id, usage)
     }
+    fn add_usage_cost(&self, session_id: &str, usage: &Usage, cost_usd: Option<f64>) -> anyhow::Result<()> {
+        SessionDb::add_usage_with(self, session_id, usage, 1, cost_usd)
+    }
+    fn session_cost(&self, session_id: &str) -> anyhow::Result<(u64, Option<f64>)> {
+        SessionDb::session_cost(self, session_id)
+    }
     fn delete_session(&self, session_id: &str) -> anyhow::Result<bool> {
         SessionDb::delete_session(self, session_id)
     }
@@ -112,6 +128,8 @@ pub struct MemStore {
 struct MemInner {
     sessions: HashMap<String, SessionInfo>,
     messages: HashMap<String, Vec<(Message, f64)>>,
+    /// Model calls and estimated cost per session.
+    costs: HashMap<String, (u64, Option<f64>)>,
     clock: f64,
 }
 
@@ -236,6 +254,19 @@ impl Store for MemStore {
         let mut g = self.inner.lock().unwrap();
         g.sessions.get_mut(session_id).ok_or_else(|| missing(session_id))?.usage.add(usage);
         Ok(())
+    }
+    fn add_usage_cost(&self, session_id: &str, usage: &Usage, cost_usd: Option<f64>) -> anyhow::Result<()> {
+        self.add_usage(session_id, usage)?;
+        let mut g = self.inner.lock().unwrap();
+        let entry = g.costs.entry(session_id.to_string()).or_default();
+        entry.0 += 1;
+        if let Some(c) = cost_usd {
+            entry.1 = Some(entry.1.unwrap_or(0.0) + c);
+        }
+        Ok(())
+    }
+    fn session_cost(&self, session_id: &str) -> anyhow::Result<(u64, Option<f64>)> {
+        Ok(self.inner.lock().unwrap().costs.get(session_id).copied().unwrap_or_default())
     }
     fn delete_session(&self, session_id: &str) -> anyhow::Result<bool> {
         let mut g = self.inner.lock().unwrap();

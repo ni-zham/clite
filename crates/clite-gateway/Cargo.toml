@@ -1,0 +1,37 @@
+[package]
+name = "clite-gateway"
+description = "Messaging gateway for clite-rust: chat platforms (Telegram first) in front of the agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clite-core.workspace = true
+clite-state.workspace = true
+clite-agent.workspace = true
+clite-providers.workspace = true
+clite-rpc.workspace = true
+clite-tools.workspace = true
+clite-cron.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+regex.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+subtle.workspace = true
+getrandom.workspace = true
+libc = "0.2"
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+axum.workspace = true

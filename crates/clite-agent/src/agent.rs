@@ -17,9 +17,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use clite_core::{
-    AgentEvent, Approver, ChatRequest, Config, Delegator, EventSink, FinishReason, Message,
-    NormalizedResponse, Paths, Provider, ProviderError, RequestParams, Role, SessionState, StatusKind,
-    StreamChunk, Tool, ToolCall, ToolContext, ToolSchema, Usage, tool_error,
+    ActionReviewer, AgentEvent, Approver, ChatRequest, Config, Delegator, EventSink, FinishReason, Message,
+    ModeCell, NormalizedResponse, Paths, PermissionMode, Provider, ProviderError, RequestParams, Role,
+    SessionState, StatusKind, StreamChunk, Tool, ToolCall, ToolContext, ToolSchema, Usage, tool_error,
 };
 use clite_providers::Route;
 use futures::StreamExt;
@@ -93,6 +93,8 @@ pub struct TurnReport {
     pub usage: Usage,
     pub iterations: u32,
     pub api_calls: u32,
+    /// Estimated cost of the turn's priced model calls; None when none was priced.
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Default)]
@@ -106,6 +108,10 @@ struct AgentState {
     title_requested: bool,
     session_ready: bool,
     usage: Usage,
+    /// Estimated cost over the life of the session; None while nothing was priced.
+    cost_usd: Option<f64>,
+    /// Model calls over the life of the session.
+    api_calls: u64,
     last_prompt_tokens: u64,
     anchor_count: usize,
     compression_count: u32,
@@ -132,12 +138,16 @@ pub struct Agent {
     events: Mutex<EventSink>,
     pub session_state: Arc<SessionState>,
     pub memory: Arc<MemoryManager>,
-    yolo: AtomicBool,
+    mode: Mutex<Arc<ModeCell>>,
     reasoning_effort: Mutex<String>,
     max_turns: Option<u32>,
     running: AtomicBool,
     compression_lock: tokio::sync::Mutex<()>,
+    /// Sees every tool call before and after it runs (an unattended task's effect ledger).
+    tool_gate: Mutex<Option<Arc<dyn clite_core::approval::ToolGate>>>,
     iterations_used: AtomicU32,
+    /// Background subagents this agent started: each one's stop token and task.
+    background: Mutex<Vec<(CancellationToken, tokio::task::JoinHandle<()>)>>,
     weak_self: Weak<Agent>,
 }
 
@@ -146,6 +156,7 @@ struct TurnState {
     iteration: u32,
     api_calls: u32,
     usage: Usage,
+    cost_usd: Option<f64>,
     response: Option<NormalizedResponse>,
     final_response: Option<String>,
     partial_text: String,
@@ -211,15 +222,18 @@ fn should_fallback(error: &ProviderError) -> bool {
     }
 }
 
+/// A model call's failure as the user (and the stored transcript) sees it: credentials, OAuth
+/// tokens and bearer headers an error body may echo are masked.
 fn user_message_text(error: &ProviderError) -> String {
-    match error {
+    let text = match error {
         ProviderError::Http { status, message, .. } => {
             let m = message.trim();
             let m: String = m.chars().take(300).collect();
             format!("HTTP {status}: {m}")
         }
         other => other.to_string(),
-    }
+    };
+    clite_tools::gate::redact(&text)
 }
 
 impl Agent {
@@ -253,10 +267,24 @@ impl Agent {
         let reasoning = setup.config.get_str("agent.reasoning_effort");
         Arc::new_cyclic(|weak: &Weak<Agent>| {
             let mut tools = setup.tools.clone();
+            // `vision_analyze` needs this agent's model routes: the enabled stand-in is swapped
+            // for the working tool.
+            for tool in tools.iter_mut() {
+                if tool.name() == clite_tools::media::vision::NAME {
+                    *tool = Arc::new(crate::vision::AgentVisionTool { agent: weak.clone() });
+                }
+            }
             if setup.agent_tools {
                 let existing: HashSet<String> = tools.iter().map(|t| t.name().to_string()).collect();
                 if memory.active() && !existing.contains("memory") {
                     tools.push(Arc::new(crate::tools::MemoryTool { manager: memory.clone() }));
+                }
+                if memory.vault_enabled() && !existing.contains("recall") {
+                    tools.push(Arc::new(crate::tools::RecallTool::new(
+                        memory.clone(),
+                        &setup.paths,
+                        &setup.config,
+                    )));
                 }
                 if let Some(store) = &setup.store
                     && !existing.contains("session_search")
@@ -280,12 +308,14 @@ impl Agent {
                 events: Mutex::new(EventSink::none()),
                 session_state: Arc::new(SessionState::default()),
                 memory,
-                yolo: AtomicBool::new(false),
+                mode: Mutex::new(Arc::new(ModeCell::default())),
                 reasoning_effort: Mutex::new(reasoning),
                 max_turns,
                 running: AtomicBool::new(false),
                 compression_lock: tokio::sync::Mutex::new(()),
+                tool_gate: Mutex::new(None),
                 iterations_used: AtomicU32::new(0),
+                background: Mutex::new(Vec::new()),
                 weak_self: weak.clone(),
                 setup,
             };
@@ -304,6 +334,10 @@ impl Agent {
         s.title_requested = !info.title.is_empty();
         s.session_ready = true;
         s.usage = info.usage;
+        if let Ok((calls, cost)) = store.session_cost(&self.session_id) {
+            s.api_calls = calls;
+            s.cost_usd = cost;
+        }
         drop(s);
         self.memory.initialize(&self.session_id);
     }
@@ -337,7 +371,7 @@ impl Agent {
             .map(|t| ToolSchema {
                 name: t.name().into(),
                 description: t.description().into(),
-                parameters: t.parameters(),
+                parameters: t.parameters_for(&self.setup.config),
             })
             .collect()
     }
@@ -353,6 +387,14 @@ impl Agent {
     pub fn usage(&self) -> Usage {
         self.state.lock().unwrap().usage
     }
+    /// Estimated cost of the session so far (None: nothing could be priced).
+    pub fn cost_usd(&self) -> Option<f64> {
+        self.state.lock().unwrap().cost_usd
+    }
+    /// Model calls over the life of the session.
+    pub fn api_call_total(&self) -> u64 {
+        self.state.lock().unwrap().api_calls
+    }
     pub fn compression_count(&self) -> u32 {
         self.state.lock().unwrap().compression_count
     }
@@ -362,11 +404,16 @@ impl Agent {
     pub fn is_busy(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
-    pub fn yolo(&self) -> bool {
-        self.yolo.load(Ordering::SeqCst)
+    /// The permission mode in force (shared with subagents and the UI).
+    pub fn mode(&self) -> PermissionMode {
+        self.mode.lock().unwrap().get()
     }
-    pub fn set_yolo(&self, on: bool) {
-        self.yolo.store(on, Ordering::SeqCst)
+    pub fn mode_cell(&self) -> Arc<ModeCell> {
+        self.mode.lock().unwrap().clone()
+    }
+    /// Share `cell` as this agent's mode (the runtime's, or a parent's).
+    pub fn set_mode_cell(&self, cell: Arc<ModeCell>) {
+        *self.mode.lock().unwrap() = cell;
     }
     pub fn reasoning_effort(&self) -> String {
         self.reasoning_effort.lock().unwrap().clone()
@@ -458,6 +505,15 @@ impl Agent {
                 }
             }
             self.memory.initialize(&self.session_id);
+            crate::ext::fire_detached(
+                &self.setup.paths.home,
+                "on_session_start",
+                vec![
+                    ("session_id", json!(self.session_id)),
+                    ("platform", json!(self.setup.platform)),
+                    ("model", json!(self.route().model)),
+                ],
+            );
         }
     }
 
@@ -473,6 +529,34 @@ impl Agent {
         {
             tracing::warn!("could not store a message of {}: {e}", self.session_id);
         }
+    }
+
+    /// Add a message only while no turn runs (`false` otherwise): a message added during a
+    /// turn would land in the middle of it. Used for a conversation the agent starts itself.
+    pub fn append_between_turns(&self, message: Message) -> bool {
+        if !self.try_begin_turn() {
+            return false;
+        }
+        self.ensure_session(); // a session that never had a turn is not stored yet
+        self.append_message(message);
+        self.end_turn();
+        true
+    }
+
+    /// Take back an assistant message added between turns that could not be delivered: only
+    /// when it is still the last message and no turn runs.
+    pub fn retract_last_assistant(&self, content: &str) -> bool {
+        if !self.try_begin_turn() {
+            return false;
+        }
+        let mut messages = self.messages();
+        let last = messages.last().is_some_and(|m| m.role == Role::Assistant && m.text() == content);
+        if last {
+            messages.pop();
+            self.replace_messages(messages);
+        }
+        self.end_turn();
+        last
     }
 
     fn append_and_emit(&self, message: Message) {
@@ -506,6 +590,11 @@ impl Agent {
         let text = messages::user_visible_text(&messages[index]);
         self.replace_messages(messages[..index].to_vec());
         Some(text)
+    }
+
+    /// Let `gate` see (and maybe skip) every tool call this agent makes from now on.
+    pub fn set_tool_gate(&self, gate: Option<Arc<dyn clite_core::approval::ToolGate>>) {
+        *self.tool_gate.lock().unwrap() = gate;
     }
 
     pub fn set_title(&self, title: &str) -> String {
@@ -570,8 +659,43 @@ impl Agent {
 
     // ── interrupt ────────────────────────────────────────────────────────────────────────
 
+    /// Stop the running turn, and the background subagents this agent started.
     pub fn interrupt(&self) {
         self.cancel.lock().unwrap().cancel();
+        self.stop_background();
+    }
+
+    /// Stop the background subagents this agent started (their reports still come back,
+    /// marked interrupted).
+    pub fn stop_background(&self) {
+        for (token, _) in self.background.lock().unwrap().iter() {
+            token.cancel();
+        }
+    }
+
+    /// Track a background subagent, so `interrupt` stops it and `wait_for_background` can
+    /// wait for it.
+    pub(crate) fn register_background(&self, token: CancellationToken, task: tokio::task::JoinHandle<()>) {
+        let mut background = self.background.lock().unwrap();
+        background.retain(|(_, task)| !task.is_finished());
+        background.push((token, task));
+    }
+
+    /// How many background subagents are still running.
+    pub fn background_running(&self) -> usize {
+        self.background.lock().unwrap().iter().filter(|(_, task)| !task.is_finished()).count()
+    }
+
+    /// Wait (up to `timeout`) for the background subagents this agent started to finish.
+    pub async fn wait_for_background(&self, timeout: Duration) {
+        let tasks: Vec<tokio::task::JoinHandle<()>> =
+            std::mem::take(&mut *self.background.lock().unwrap()).into_iter().map(|(_, t)| t).collect();
+        let _ = tokio::time::timeout(timeout, futures::future::join_all(tasks)).await;
+    }
+
+    /// Notes queued for the next model call that it has not read yet.
+    pub fn pending_notes(&self) -> Vec<String> {
+        self.state.lock().unwrap().notes.clone()
     }
 
     pub fn cancel_token(&self) -> CancellationToken {
@@ -625,12 +749,32 @@ impl Agent {
                 }
             }
         }
+        if self.depth == 0 && self.mode() == PermissionMode::Plan {
+            extra.push(crate::memory::wrap_mode_context(PLAN_MODE_NOTE));
+        }
+        let first_turn = !self.state.lock().unwrap().messages.iter().any(|m| m.role == Role::User);
+        extra.extend(
+            crate::ext::pre_llm_call(
+                &self.setup.paths.home,
+                &self.session_id,
+                &user_text,
+                &self.setup.platform,
+                &self.route().model,
+                first_turn,
+            )
+            .await,
+        );
         if !extra.is_empty() {
             let addition = extra.join("\n\n");
             user.content = Some(messages::append_text(user.text(), &addition));
             if let Some(parts) = user.parts.as_mut() {
                 parts.push(json!({"type": "text", "text": addition}));
             }
+        }
+        if self.depth == 0 && !messages::is_internal(&user) {
+            // Edits from here on are one checkpoint turn for /rollback (goal follow-ups and
+            // subagents included).
+            clite_tools::checkpoints::begin_turn(&self.session_state, &self.setup.paths, &self.session_id);
         }
         self.append_message(user);
 
@@ -641,6 +785,7 @@ impl Agent {
             iteration: 0,
             api_calls: 0,
             usage: Usage::default(),
+            cost_usd: None,
             response: None,
             final_response: None,
             partial_text: String::new(),
@@ -687,9 +832,16 @@ impl Agent {
     }
 
     fn refund_iteration(&self) {
-        let _ = self
-            .iterations_used
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)));
+        // A compare-and-swap loop: works on the minimum Rust (1.88) and on newer releases, where
+        // fetch_update is deprecated in favour of try_update.
+        let mut current = self.iterations_used.load(Ordering::SeqCst);
+        loop {
+            let next = current.saturating_sub(1);
+            match self.iterations_used.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(seen) => current = seen,
+            }
+        }
     }
 
     async fn begin_iteration(&self, st: &mut TurnState) -> Flow {
@@ -797,16 +949,31 @@ impl Agent {
     fn record_usage(&self, st: &mut TurnState, usage: Option<&Usage>, model: &str) {
         let Some(usage) = usage else { return };
         st.usage.add(usage);
+        // Priced at the route's model: a response may name a dated variant of it.
+        let cost = clite_providers::estimate_cost(
+            &self.setup.paths,
+            &self.setup.config,
+            &st.route.provider,
+            &st.route.model,
+            usage,
+        );
+        if let Some(c) = cost {
+            st.cost_usd = Some(st.cost_usd.unwrap_or(0.0) + c);
+        }
         {
             let mut s = self.state.lock().unwrap();
             s.usage.add(usage);
+            s.api_calls += 1;
+            if let Some(c) = cost {
+                s.cost_usd = Some(s.cost_usd.unwrap_or(0.0) + c);
+            }
             if usage.prompt_tokens() > 0 {
                 s.last_prompt_tokens = usage.prompt_tokens();
                 s.anchor_count = s.messages.len();
             }
         }
         if let Some(store) = &self.setup.store
-            && let Err(e) = store.add_usage(&self.session_id, usage)
+            && let Err(e) = store.add_usage_cost(&self.session_id, usage, cost)
         {
             tracing::warn!("could not store usage: {e}");
         }
@@ -824,6 +991,22 @@ impl Agent {
                 StreamChunk::ResponseStart => sink.emit(AgentEvent::ResponseStart),
                 StreamChunk::ToolCallStart { .. } => {}
             };
+            let home = self.setup.paths.home.clone();
+            let (model, provider_name) = (st.route.model.clone(), st.route.provider.clone());
+            let call = |pairs: Vec<(&'static str, Value)>| {
+                let mut all = vec![
+                    ("session_id", json!(self.session_id)),
+                    ("model", json!(model)),
+                    ("provider", json!(provider_name)),
+                ];
+                all.extend(pairs);
+                all
+            };
+            let pre = call(vec![
+                ("message_count", json!(request.messages.len())),
+                ("api_call", json!(st.api_calls + 1)),
+            ]);
+            crate::ext::fire(&home, "pre_api_request", pre).await;
             let provider = st.provider.clone();
             let result = tokio::select! {
                 r = provider.complete(&request, &on_chunk, &st.cancel) => r,
@@ -834,6 +1017,12 @@ impl Agent {
                     st.api_calls += 1;
                     st.api_retries = 0;
                     self.record_usage(st, response.usage.as_ref(), &response.model.clone());
+                    let post = call(vec![
+                        ("usage", json!(response.usage)),
+                        ("finish_reason", json!(response.finish_reason)),
+                        ("api_call", json!(st.api_calls)),
+                    ]);
+                    crate::ext::fire(&home, "post_api_request", post).await;
                     st.response = Some(response);
                     return Flow::Proceed;
                 }
@@ -843,7 +1032,19 @@ impl Agent {
                         st.exit_reason = "interrupted".into();
                         return Flow::Break;
                     }
-                    tracing::warn!("model call failed: {error}");
+                    tracing::warn!("model call failed: {}", clite_tools::gate::redact(&error.to_string()));
+                    let failed = call(vec![
+                        ("reason", json!(crate::ext::error_reason(&error))),
+                        (
+                            "status_code",
+                            json!(match &error {
+                                ProviderError::Http { status, .. } => Some(*status),
+                                _ => None,
+                            }),
+                        ),
+                        ("message", json!(clite_tools::gate::redact(&error.to_string()))),
+                    ]);
+                    crate::ext::fire(&home, "api_request_error", failed).await;
                     match self.recover(st, &error).await {
                         Recovery::Retry => continue,
                         Recovery::Restart => return Flow::Continue,
@@ -1010,8 +1211,21 @@ impl Agent {
             }
             return Flow::Continue;
         }
-        let text = response.content.clone().unwrap_or_default();
-        self.append_and_emit(response.to_assistant_message());
+        let mut text = response.content.clone().unwrap_or_default();
+        let mut message = response.to_assistant_message();
+        if let Some(replacement) = crate::ext::transform_llm_output(
+            &self.setup.paths.home,
+            &self.session_id,
+            &text,
+            &self.setup.platform,
+            &st.route.model,
+        )
+        .await
+        {
+            text = replacement;
+            message.content = Some(text.clone());
+        }
+        self.append_and_emit(message);
         st.final_response = Some(format!("{}{}", st.partial_text, text));
         st.completed = true;
         st.exit_reason = "completed".into();
@@ -1039,15 +1253,14 @@ impl Agent {
         self.tools.iter().find(|t| t.name() == name).cloned()
     }
 
-    fn approval_mode(&self) -> String {
-        if self.yolo() || self.setup.config.get_str("approvals.mode") == "off" {
-            "off".into()
-        } else {
-            "on".into()
-        }
+    fn reviewer(&self, mode: PermissionMode) -> Option<Arc<dyn ActionReviewer>> {
+        (mode == PermissionMode::Auto).then(|| {
+            Arc::new(crate::reviewer::AgentReviewer::new(self.weak_self.clone())) as Arc<dyn ActionReviewer>
+        })
     }
 
-    fn tool_context(&self, call_id: &str, cancel: &CancellationToken) -> ToolContext {
+    pub(crate) fn tool_context(&self, call_id: &str, cancel: &CancellationToken) -> ToolContext {
+        let mode = self.mode();
         let max_depth =
             self.setup.config.get_u64("delegation.max_spawn_depth").filter(|v| *v > 0).unwrap_or(1) as u32;
         let delegator: Option<Arc<dyn Delegator>> = if self.depth < max_depth {
@@ -1066,11 +1279,17 @@ impl Agent {
             approver: self.setup.approver.clone(),
             events: self.events(),
             cancel: cancel.clone(),
-            approval_mode: self.approval_mode(),
+            mode,
+            reviewer: self.reviewer(mode),
             delegator,
             depth: self.depth,
             session_state: self.session_state.clone(),
         }
+    }
+
+    fn gate_before(&self, name: &str, args: &Value) -> Option<String> {
+        let gate = self.tool_gate.lock().unwrap().clone();
+        gate.and_then(|g| g.before(name, args))
     }
 
     async fn run_one(
@@ -1095,15 +1314,40 @@ impl Agent {
         let started = Instant::now();
         let result = match self.find_tool(&call.name) {
             None => tool_error(format!("Unknown tool: {}", call.name)),
+            Some(tool) if self.mode() == PermissionMode::Plan && !allowed_in_plan(tool.as_ref()) => {
+                tool_error(clite_tools::gate::PLAN_REFUSAL)
+            }
+            Some(_) if let Some(skipped) = self.gate_before(&call.name, &args) => skipped,
             Some(tool) => {
                 let ctx = self.tool_context(&call.id, cancel);
-                tokio::select! {
-                    r = tool.call(args.clone(), &ctx) => r,
-                    _ = cancel.cancelled() => tool_error(TOOL_INTERRUPTED),
+                let hook = crate::ext::ToolHookCall {
+                    home: &self.setup.paths.home,
+                    tool_name: &call.name,
+                    session_id: &self.session_id,
+                    platform: &self.setup.platform,
+                    tool_call_id: &call.id,
+                    cwd: &self.setup.cwd,
+                };
+                match hook.before(args.clone()).await {
+                    Err(blocked) => blocked,
+                    Ok(hook_args) => {
+                        let started = Instant::now();
+                        let result = tokio::select! {
+                            r = tool.call(hook_args.clone(), &ctx) => r,
+                            _ = cancel.cancelled() => tool_error(TOOL_INTERRUPTED),
+                        };
+                        let result = hook.transform(&hook_args, result).await;
+                        let result = crate::deps::truncate_output(&result, &self.setup.config);
+                        hook.after(&hook_args, &result, started.elapsed().as_secs_f64()).await;
+                        let gate = self.tool_gate.lock().unwrap().clone();
+                        if let Some(gate) = gate {
+                            gate.after(&call.name, &hook_args, &result);
+                        }
+                        result
+                    }
                 }
             }
         };
-        let result = crate::deps::truncate_output(&result, &self.setup.config);
         events.emit(AgentEvent::ToolComplete {
             call_id: call.id.clone(),
             name: call.name.clone(),
@@ -1183,6 +1427,22 @@ impl Agent {
             }
             None => st.partial_text.clone(),
         };
+        self.memory.after_turn(user_text, &final_text);
+        crate::ext::fire(
+            &self.setup.paths.home,
+            "post_llm_call",
+            vec![
+                ("session_id", json!(self.session_id)),
+                ("user_message", json!(user_text)),
+                ("assistant_response", json!(final_text)),
+                ("platform", json!(self.setup.platform)),
+                ("model", json!(st.route.model)),
+                ("completed", json!(st.completed)),
+                ("interrupted", json!(st.interrupted)),
+                ("api_calls", json!(st.api_calls)),
+            ],
+        )
+        .await;
         if st.completed {
             self.maybe_generate_title(user_text).await;
         }
@@ -1199,6 +1459,7 @@ impl Agent {
             usage: st.usage,
             iterations: st.iteration,
             api_calls: st.api_calls,
+            cost_usd: st.cost_usd,
         }
     }
 
@@ -1353,6 +1614,27 @@ impl Agent {
             tracing::warn!("could not store the compressed transcript: {e}");
         }
         self.rebuild_system_prompt();
+        // Observers only: the transcript is already rewritten. A memory plugin keeps what just
+        // left the window; a metrics plugin counts compressions.
+        let summary = rewritten
+            .iter()
+            .map(|m| m.text())
+            .find(|t| t.contains(crate::compress::SUMMARY_PREFIX))
+            .unwrap_or_default()
+            .to_string();
+        crate::ext::fire(
+            &self.setup.paths.home,
+            "on_compaction",
+            vec![
+                ("session_id", json!(self.session_id)),
+                ("platform", json!(self.setup.platform)),
+                ("reason", json!(reason)),
+                ("messages_before", json!(before)),
+                ("messages_after", json!(rewritten)),
+                ("summary", json!(summary)),
+            ],
+        )
+        .await;
         events.status(
             StatusKind::Compressed,
             format!("context compressed: {} messages -> {}", before.len(), after.len()),
@@ -1373,6 +1655,7 @@ impl Agent {
         provider: Arc<dyn Provider>,
         tools: Vec<Arc<dyn Tool>>,
         max_iterations: u32,
+        cancel: CancellationToken,
     ) -> Arc<Agent> {
         let mut setup = self.setup.clone();
         setup.tools = tools;
@@ -1386,11 +1669,40 @@ impl Agent {
             provider,
             self.depth + 1,
             Some(self.session_id.clone()),
-            Some(self.cancel_token()),
+            Some(cancel),
         );
-        child.set_yolo(self.yolo());
+        child.set_mode_cell(self.mode_cell());
+        // A subagent's edits belong to the parent's checkpoint turn.
+        if let Some(turn) = self.session_state.get(clite_tools::checkpoints::STATE_KEY) {
+            child.session_state.set(clite_tools::checkpoints::STATE_KEY, turn);
+        }
         child
     }
+}
+
+/// What the model reads at the start of every turn while plan mode is on.
+pub const PLAN_MODE_NOTE: &str = "Plan mode is on. Do not change anything: no file edits, no commands \
+that write, install, delete or push. Read and investigate as much as you need, then answer with a \
+concrete step-by-step plan for the user to approve. The user switches the mode when they want the \
+plan carried out.";
+
+/// The tools plan mode keeps: those that only read, plus the ones that plan (todo), ask
+/// (clarify), hand reading work to subagents (which inherit plan mode), the terminal, whose
+/// commands the gate limits to reading ones, and the browser and the computer, whose clicks and
+/// typing the gate refuses in plan mode (screenshots still work).
+pub fn allowed_in_plan(tool: &dyn Tool) -> bool {
+    tool.read_only()
+        || matches!(
+            tool.name(),
+            "terminal"
+                | "todo"
+                | "clarify"
+                | "delegate_task"
+                | "session_search"
+                | "memory"
+                | "browser"
+                | "computer"
+        )
 }
 
 pub fn new_session_id() -> String {

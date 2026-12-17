@@ -42,12 +42,12 @@ pub const SKIP_DIRS: &[&str] = &[
     ".cache",
     "_cacache",
 ];
-const MAX_SEARCH_FILE_BYTES: u64 = 2_000_000;
+pub(crate) const MAX_SEARCH_FILE_BYTES: u64 = 2_000_000;
 const SEARCH_DEADLINE: Duration = Duration::from_secs(30);
-const SEARCH_DEADLINE_SECS: u64 = 30;
-const SEARCH_MAX_FILES: usize = 20_000;
-const WALK_MAX_DEPTH: usize = 40;
-const LINE_CHECK_INTERVAL: usize = 256;
+pub(crate) const SEARCH_DEADLINE_SECS: u64 = 30;
+pub(crate) const SEARCH_MAX_FILES: usize = 20_000;
+pub(crate) const WALK_MAX_DEPTH: usize = 40;
+pub(crate) const LINE_CHECK_INTERVAL: usize = 256;
 const BATCH: usize = 64;
 
 pub struct SearchFilesTool;
@@ -91,7 +91,17 @@ impl Tool for SearchFilesTool {
             _ => return error("pattern is required"),
         };
         let target = arg_nonempty(&args, "target").unwrap_or_else(|| "content".into());
+        match crate::tools::remote_files::ssh_files(ctx) {
+            Err(message) => return error(message),
+            Ok(Some(environment)) => {
+                return crate::tools::remote_files::search(&environment, &args, &pattern, &target, ctx).await;
+            }
+            Ok(None) => {}
+        }
         let root = resolve_path(ctx, &arg_nonempty(&args, "path").unwrap_or_else(|| ".".into()));
+        if let Err(message) = crate::environments::confine(ctx, &root) {
+            return error(message);
+        }
         let Ok(meta) = std::fs::metadata(&root) else {
             return error(format!("Path not found: {}", display(&root)));
         };

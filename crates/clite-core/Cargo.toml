@@ -16,9 +16,9 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 dirs.workspace = true
 uuid.workspace = true
-chrono.workspace = true
 regex.workspace = true
 once_cell.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -132,3 +132,30 @@ fn encoded_forms_are_long_enough_to_mean_something() {
     let hex: String = SECRET.bytes().map(|b| format!("{b:02x}")).collect();
     assert!(forms.contains(&hex));
 }
+
+#[test]
+fn oauth_tokens_from_the_store_are_redacted_in_every_form() {
+    let access = "fake-gate-oauth-access-not-real";
+    let refresh = "fake-gate-oauth-refresh-not-real";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let store = serde_json::json!({"version": 1, "providers": {"lab": {
+        "access_token": access, "refresh_token": refresh, "token_type": "Bearer"}}});
+    std::fs::write(&path, store.to_string()).unwrap();
+    clite_core::credentials::register_oauth_file(&path);
+    let log = format!(
+        "POST /token refresh_token={refresh}\nAuthorization: Bearer {access}\nb64 {}\n",
+        STANDARD.encode(access)
+    );
+    let redacted = redact(&log);
+    assert!(!redacted.contains(access) && !redacted.contains(refresh), "{redacted}");
+    assert!(!redacted.contains(&STANDARD.encode(access)[..16]), "{redacted}");
+    assert!(redacted.contains(&format!("refresh_token={REDACTED}")), "{redacted}");
+    // A bearer header carrying a token nobody registered is caught by its shape.
+    assert_eq!(
+        redact("authorization: bearer fake-unknown-oauth-token-not-real"),
+        format!("authorization: bearer {REDACTED}")
+    );
+    unregister_credential_value(access);
+    unregister_credential_value(refresh);
+}

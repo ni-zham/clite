@@ -8,12 +8,16 @@
 //!    a hardline pattern, a write into C-lite's own code (or its `update`/`uninstall`), an
 //!    `approvals.deny` glob, and a Python program that writes C-lite's code or hands a shell a
 //!    command refused on its own.
-//! 2. `approvals.mode: off` (or `--yolo`) lets everything else through.
-//! 3. A command matching no dangerous pattern runs.
+//! 2. Bypass mode (only from the start flag) lets everything else through. Plan mode refuses
+//!    anything that is not a plain reading command.
+//! 3. A command matching no dangerous pattern runs (in auto mode, unless it names a protected
+//!    path: `.git` or a shell startup file, which the reviewer sees first).
 //! 4. A dangerous command runs if every matched pattern was approved for this session or sits
 //!    on the permanent allowlist.
-//! 5. Otherwise the user is asked: once / session / always / deny. A request that gets no
-//!    answer within `approvals.timeout` seconds, or is interrupted, is denied.
+//! 5. In auto mode a reviewer model decides; when it is unsure or unreachable, and in normal
+//!    and accept-edits mode, the user is asked: once / session / always / deny. A request that
+//!    gets no answer within `approvals.timeout` seconds, or is interrupted, is denied.
+//!    A command that touches C-lite's own settings is asked about in auto mode too.
 //!
 //! Unattended runs (`batch`, `cron`, `api`, `webhook`) are fixed in code: steps 2 and 4 do not
 //! apply, no answer is remembered, and a refusal says there is no one to ask.
@@ -25,8 +29,10 @@
 //! and with the spellings a shell ignores undone. What it cannot read before the run is asked
 //! about rather than waved through.
 
+mod actions;
 mod env;
-mod file_safety;
+pub(crate) mod file_safety;
+mod modes;
 mod patterns;
 mod python;
 mod redact;
@@ -40,7 +46,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
-use clite_core::{ApprovalChoice, ApprovalRequest, Config, ToolContext};
+use clite_core::{
+    ApprovalChoice, ApprovalRequest, Config, PermissionMode, ReviewRequest, ReviewVerdict, ToolContext,
+};
 use futures::FutureExt;
 
 use file_safety::{Scope, path_text};
@@ -49,6 +57,8 @@ use python::{PythonReading, read_python};
 use self_access::{NEVER_REMEMBERED, detect_self_access, runs_core_changing_cli};
 use shell::{fnmatchcase, guard_parse_limits, readings};
 
+pub use actions::{check_input_action, check_tool_action};
+pub use modes::{command_touches_protected, parse_review, plan_allows_command, protected_path};
 pub use redact::{register_credential_value, unregister_credential_value};
 
 /// One dangerous pattern that matched.
@@ -83,25 +93,33 @@ const DEFAULT_TIMEOUT_SECONDS: u64 = 300;
 /// The answers a prompt offers for a command that matched `keys`: only once/deny when every
 /// key is never remembered, since nothing could be kept.
 pub fn offered_choices<S: AsRef<str>>(keys: &[S]) -> Vec<ApprovalChoice> {
-    if !keys.is_empty() && keys.iter().all(|k| NEVER_REMEMBERED.contains(&k.as_ref())) {
+    if !keys.is_empty() && keys.iter().all(|k| asked_each_time(k.as_ref())) {
         vec![ApprovalChoice::Once, ApprovalChoice::Deny]
     } else {
         ApprovalChoice::ALL.to_vec()
     }
 }
 
-/// The approval mode in force: `off` or `manual` (`smart` counts as manual here).
-fn mode(ctx: &ToolContext) -> &'static str {
+/// Keys a yes is never remembered for: C-lite's own settings and the protected paths.
+const PROTECTED_KEY: &str = "protected_path";
+
+fn asked_each_time(key: &str) -> bool {
+    NEVER_REMEMBERED.contains(&key) || key == PROTECTED_KEY
+}
+
+/// What plan mode tells the model when it reaches for something that changes anything.
+pub const PLAN_REFUSAL: &str = "Refused: plan mode is on, so nothing may be changed. Only read and \
+investigate, then present your plan to the user. They switch the mode (Shift+Tab) when they want it \
+carried out.";
+
+/// The mode the gate applies. An unattended run (`batch`, `cron`, `api`, `webhook`) has no one
+/// at the keyboard: bypass, accept-edits and auto are a person's choices, so it runs as normal
+/// (asking means refusing), unless it was put in plan mode, which only takes away.
+fn effective_mode(ctx: &ToolContext) -> PermissionMode {
     if ctx.unattended() {
-        return "manual"; // `off` is for a person at the keyboard
+        return if ctx.mode == PermissionMode::Plan { PermissionMode::Plan } else { PermissionMode::Normal };
     }
-    if ctx.approval_mode.trim().eq_ignore_ascii_case("off") {
-        return "off";
-    }
-    match ctx.config.get_str("approvals.mode").trim().to_ascii_lowercase().as_str() {
-        "off" | "yolo" | "false" => "off",
-        _ => "manual",
-    }
+    ctx.mode
 }
 
 /// Decide whether a shell `command` may run in `cwd`. May ask the user through
@@ -120,25 +138,88 @@ async fn decide(command: &str, cwd: &Path, python: bool, ctx: &ToolContext, scop
     if let Some(refusal) = program.as_ref().and_then(|p| program_refusal(p, &cwd_text, scope)) {
         return refusal;
     }
-    if mode(ctx) == "off" {
+    let mode = effective_mode(ctx);
+    if mode == PermissionMode::Bypass {
         return GateDecision::new(true, "approvals are off", "auto", Vec::new());
     }
+    if mode == PermissionMode::Plan && (python || !plan_allows_command(command)) {
+        return GateDecision::new(false, PLAN_REFUSAL, "plan", Vec::new());
+    }
+    let tool_name = if python { "execute_code" } else { "terminal" };
 
     let matches = dangerous_matches(command, &cwd_text, program.as_ref(), scope);
     if matches.is_empty() {
+        // Auto mode never waves a protected path through unreviewed.
+        if mode == PermissionMode::Auto
+            && let Some(reason) = command_touches_protected(command)
+        {
+            let matches = vec![DangerMatch { key: PROTECTED_KEY.into(), description: reason }];
+            return review_then_ask(command, tool_name, matches, ctx).await;
+        }
         return GateDecision::new(true, "no dangerous pattern", "auto", Vec::new());
     }
     let keys: BTreeSet<String> = matches.iter().map(|m| m.key.clone()).collect();
     let unattended = ctx.unattended();
     // Remembered approvals are a person's shortcut; an unattended run asks about each command.
-    let ask_every_time = unattended || keys.iter().any(|k| NEVER_REMEMBERED.contains(&k.as_str()));
+    // C-lite's own settings are asked about every time, in every mode a person can pick but
+    // bypass, auto included.
+    let ask_every_time = unattended || keys.iter().any(|k| asked_each_time(k));
     if !ask_every_time {
         let remembered = remembered_keys(ctx);
         if keys.iter().all(|k| remembered.contains(k)) {
             return GateDecision::new(true, "previously approved", "auto", matches);
         }
     }
-    ask(command, python, matches, keys, ctx).await
+    if mode == PermissionMode::Auto && !keys.iter().any(|k| NEVER_REMEMBERED.contains(&k.as_str())) {
+        return review_then_ask(command, tool_name, matches, ctx).await;
+    }
+    ask(command, tool_name, matches, keys, ctx).await
+}
+
+/// Auto mode: the reviewer decides; when it is unsure, unreachable or missing, the user does.
+async fn review_then_ask(
+    command: &str,
+    tool_name: &str,
+    matches: Vec<DangerMatch>,
+    ctx: &ToolContext,
+) -> GateDecision {
+    let keys: BTreeSet<String> = matches.iter().map(|m| m.key.clone()).collect();
+    let Some(reviewer) = ctx.reviewer.clone() else {
+        return ask(command, tool_name, matches, keys, ctx).await;
+    };
+    let reason = matches.iter().map(|m| m.description.as_str()).collect::<Vec<_>>().join("; ");
+    let request = ReviewRequest { action: command.to_string(), reason, tool_name: tool_name.to_string() };
+    let reviewing = std::panic::AssertUnwindSafe(reviewer.review(request)).catch_unwind();
+    let verdict = tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => {
+            return GateDecision::new(
+                false,
+                "Refused: the run was interrupted while this action was being reviewed.",
+                "deny",
+                matches,
+            );
+        }
+        verdict = reviewing => verdict.unwrap_or(ReviewVerdict::Unsure),
+    };
+    match verdict {
+        ReviewVerdict::Allow => {
+            GateDecision::new(true, "allowed by the auto-mode reviewer", "reviewed", matches)
+        }
+        ReviewVerdict::Block(why) => {
+            let why = if why.trim().is_empty() { "it looks risky for this task".to_string() } else { why };
+            GateDecision::new(
+                false,
+                format!(
+                    "Blocked by the auto-mode reviewer: {why}. Do not retry it or work around it; tell the user \
+                     what you wanted to do and why, and let them decide."
+                ),
+                "blocked",
+                matches,
+            )
+        }
+        ReviewVerdict::Unsure => ask(command, tool_name, matches, keys, ctx).await,
+    }
 }
 
 /// Every dangerous pattern `command` matches, each key once.
@@ -293,7 +374,39 @@ enum Answer {
     Cancelled,
 }
 
+/// The arguments `pre_approval_request` and `post_approval_response` share (observers only:
+/// a plugin that wants to veto uses `pre_tool_call`).
+fn approval_hook_args(ctx: &ToolContext, request: &ApprovalRequest) -> clite_core::hooks::HookArgs {
+    clite_core::hooks::hook_args([
+        ("command", serde_json::json!(request.command)),
+        ("description", serde_json::json!(request.description)),
+        ("pattern_keys", serde_json::json!(request.pattern_keys)),
+        ("session_key", serde_json::json!(ctx.session_id)),
+        ("surface", serde_json::json!(ctx.platform)),
+    ])
+}
+
 async fn wait_for_answer(ctx: &ToolContext, request: ApprovalRequest) -> Answer {
+    let home = ctx.paths.home.clone();
+    let mut hook_args = approval_hook_args(ctx, &request);
+    clite_core::hooks::invoke_hook_async(&home, "pre_approval_request", hook_args.clone()).await;
+    let offered = request.choices.clone();
+    let answer = ask_approver(ctx, request).await;
+    if clite_core::hooks::has_hook(&home, "post_approval_response") {
+        let choice = match &answer {
+            Answer::Choice(ApprovalChoice::Deny) | Answer::TimedOut(_) | Answer::Cancelled => {
+                ApprovalChoice::Deny
+            }
+            Answer::Choice(choice) if offered.contains(choice) => *choice,
+            Answer::Choice(_) => ApprovalChoice::Once,
+        };
+        hook_args.insert("choice".into(), serde_json::json!(choice.as_str()));
+        clite_core::hooks::invoke_hook_async(&home, "post_approval_response", hook_args).await;
+    }
+    answer
+}
+
+async fn ask_approver(ctx: &ToolContext, request: ApprovalRequest) -> Answer {
     let seconds = ctx.config.get_u64("approvals.timeout").unwrap_or(DEFAULT_TIMEOUT_SECONDS);
     // A panicking prompt must fail closed.
     let asking = std::panic::AssertUnwindSafe(ctx.approver.approve(request)).catch_unwind();
@@ -318,25 +431,38 @@ async fn wait_for_answer(ctx: &ToolContext, request: ApprovalRequest) -> Answer 
 /// Ask once / session / always / deny, and remember a yes where the answer allows it.
 async fn ask(
     command: &str,
-    python: bool,
+    tool_name: &str,
     matches: Vec<DangerMatch>,
     keys: BTreeSet<String>,
+    ctx: &ToolContext,
+) -> GateDecision {
+    let choices = if ctx.unattended() {
+        vec![ApprovalChoice::Once, ApprovalChoice::Deny]
+    } else {
+        let pattern_keys: Vec<String> = keys.iter().cloned().collect();
+        offered_choices(&pattern_keys)
+    };
+    ask_offering(command, tool_name, matches, keys, choices, ctx).await
+}
+
+/// Ask with these `choices` on offer, and remember a yes where the answer allows it.
+async fn ask_offering(
+    command: &str,
+    tool_name: &str,
+    matches: Vec<DangerMatch>,
+    keys: BTreeSet<String>,
+    choices: Vec<ApprovalChoice>,
     ctx: &ToolContext,
 ) -> GateDecision {
     let description = matches.iter().map(|m| m.description.as_str()).collect::<Vec<_>>().join("; ");
     let pattern_keys: Vec<String> = keys.iter().cloned().collect();
     let unattended = ctx.unattended();
-    let choices = if unattended {
-        vec![ApprovalChoice::Once, ApprovalChoice::Deny]
-    } else {
-        offered_choices(&pattern_keys)
-    };
     let request = ApprovalRequest {
         command: command.to_string(),
         description: description.clone(),
         pattern_keys,
         choices: choices.clone(),
-        tool_name: if python { "execute_code" } else { "terminal" }.to_string(),
+        tool_name: tool_name.to_string(),
     };
     let mut choice = match wait_for_answer(ctx, request).await {
         Answer::Choice(choice) => choice,
@@ -383,8 +509,7 @@ async fn ask(
             matches,
         );
     }
-    let remembered: BTreeSet<String> =
-        keys.iter().filter(|k| !NEVER_REMEMBERED.contains(&k.as_str())).cloned().collect();
+    let remembered: BTreeSet<String> = keys.iter().filter(|k| !asked_each_time(k)).cloned().collect();
     if matches!(choice, ApprovalChoice::Session | ApprovalChoice::Always) && !remembered.is_empty() {
         remember_for_session(ctx, &remembered);
         if choice == ApprovalChoice::Always {
@@ -394,12 +519,57 @@ async fn ask(
     GateDecision::new(true, format!("approved ({})", choice.as_str()), choice.as_str(), matches)
 }
 
-/// Decide whether a file tool may write/patch/delete `path` (protected homes, own source,
-/// sensitive system paths). Like C-lite's file tools, a protected path is refused, not asked
-/// about, in every mode.
+/// Decide whether a file tool may write/patch/delete `path`.
+///
+/// Refused in every mode: the agent's homes and credentials, its own code, system paths.
+/// Then by mode: plan refuses; bypass allows; a protected path (`.git`, a shell startup file)
+/// is asked about (auto: reviewed); an edit outside the workspace is asked about in normal and
+/// accept-edits (auto: reviewed); an edit inside it passes, or is asked about in normal and
+/// auto when `approvals.edits: all`.
 pub async fn check_file_write(path: &Path, ctx: &ToolContext) -> GateDecision {
     let scope = Scope::from_ctx(ctx);
-    file_write_decision(path, &ctx.cwd, &scope)
+    let refused = file_write_decision(path, &ctx.cwd, &scope);
+    if !refused.approved {
+        return refused;
+    }
+    let mode = effective_mode(ctx);
+    match mode {
+        PermissionMode::Plan => return GateDecision::new(false, PLAN_REFUSAL, "plan", Vec::new()),
+        PermissionMode::Bypass => return refused,
+        _ => {}
+    }
+    if ctx.unattended() {
+        return refused; // unattended runs keep the file rules above, as before
+    }
+    let target = file_safety::resolve_target(path, &ctx.cwd);
+    let outside = !file_safety::inside_workspace(&target, &ctx.cwd);
+    let ask_all = ctx.config.get_str("approvals.edits").trim().eq_ignore_ascii_case("all");
+    let protected = modes::protected_path(&target);
+    let (key, description) = if let Some(reason) = protected {
+        (PROTECTED_KEY, reason)
+    } else if outside {
+        ("file_edit_outside", "it edits a file outside the workspace".to_string())
+    } else if ask_all && mode != PermissionMode::AcceptEdits {
+        ("file_edit", "it edits a file".to_string())
+    } else {
+        return refused;
+    };
+    let matches = vec![DangerMatch { key: key.into(), description }];
+    if !asked_each_time(key) && remembered_keys(ctx).contains(key) {
+        return GateDecision::new(true, "previously approved", "auto", matches);
+    }
+    let action = format!("edit {}", target.display());
+    if mode == PermissionMode::Auto {
+        return review_then_ask(&action, "file", matches, ctx).await;
+    }
+    let keys: BTreeSet<String> = [key.to_string()].into();
+    ask(&action, "file", matches, keys, ctx).await
+}
+
+/// Why no tool may ever write `path` (the hard line, in every mode), or `None`. For tools that
+/// keep their own files, such as `skill_manage`, where the workspace rules do not apply.
+pub fn write_denied(path: &Path, ctx: &ToolContext) -> Option<String> {
+    file_safety::write_denied_reason(path, &ctx.cwd, &Scope::from_ctx(ctx))
 }
 
 fn file_write_decision(path: &Path, cwd: &Path, scope: &Scope) -> GateDecision {

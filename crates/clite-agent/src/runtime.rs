@@ -6,13 +6,17 @@
 //! `interrupt` may be called from anywhere at any time.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use clite_core::{Approver, Config, EventSink, Message, Paths, Usage};
+use clite_core::{
+    AgentEvent, Approver, Config, EventSink, Message, ModeCell, Paths, PermissionMode, StatusKind, Usage,
+};
 use clite_state::SessionInfo;
 use serde_json::Value;
 
 use crate::agent::{Agent, AgentSetup, DefaultProviderSource, ProviderSource, TurnReport};
+use crate::goal::{self, Goal, GoalLimits, Verdict};
 use crate::memory::{FileMemory, MemoryApi};
 use crate::messages::{is_internal, user_visible_text};
 use crate::store::Store;
@@ -27,8 +31,11 @@ pub struct RuntimeOptions {
     pub model: Option<String>,
     pub toolsets: Option<Vec<String>>,
     pub cwd: Option<PathBuf>,
-    /// --yolo: approval mode "off" (hardline refusals still apply).
+    /// The bypass start flag (`--dangerously-skip-approvals`, alias `--yolo`): start in bypass
+    /// and let Shift+Tab reach it. The only way into bypass; hardline refusals still apply.
     pub yolo: bool,
+    /// The mode to start in (`--permission-mode`); default: `approvals.mode` from the config.
+    pub mode: Option<PermissionMode>,
     /// Resume this session id instead of starting a new one.
     pub resume: Option<String>,
     pub max_turns: Option<u32>,
@@ -123,6 +130,12 @@ pub struct Runtime {
     pub(crate) cwd: PathBuf,
     pub(crate) pending_images: Mutex<Vec<Value>>,
     pub(crate) tool_progress: Mutex<Option<String>>,
+    /// The live permission mode, shared with every agent of this runtime.
+    pub(crate) mode: Arc<ModeCell>,
+    /// The `/goal` in progress, if any.
+    pub(crate) goal: Mutex<Option<Goal>>,
+    /// Set by `interrupt`: a goal run stops between its turns too.
+    pub(crate) goal_stop: AtomicBool,
 }
 
 fn profile_name(paths: &Paths) -> String {
@@ -165,7 +178,16 @@ impl Runtime {
         } else {
             None
         };
-        let tools = clite_tools::enabled_tools(&config, &clite_tools::builtin_tools());
+        clite_tools::checkpoints::prune(
+            &paths,
+            config.get_f64("sessions.retention_days").unwrap_or(90.0),
+            config.get_u64("checkpoints.max_bytes").unwrap_or(100_000_000),
+        );
+        let plugin_cwd = options.cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+        let mut all_tools = clite_tools::builtin_tools();
+        all_tools.extend(clite_ext::skills::manage::tools());
+        all_tools.extend(crate::ext::prepare(&paths, &mut config, &plugin_cwd).await);
+        let tools = clite_tools::enabled_tools(&config, &all_tools);
         let source: Arc<dyn ProviderSource> =
             Arc::new(DefaultProviderSource { paths: paths.clone(), config: Arc::new(config.clone()) });
         let mut options = options;
@@ -202,6 +224,7 @@ impl Runtime {
             }
             None => None,
         };
+        let mode = Arc::new(start_mode(&options, &config));
         let runtime = Runtime {
             approver: approver.clone(),
             config: RwLock::new(config),
@@ -213,12 +236,16 @@ impl Runtime {
             cwd,
             pending_images: Mutex::new(Vec::new()),
             tool_progress: Mutex::new(None),
+            mode,
+            goal: Mutex::new(None),
+            goal_stop: AtomicBool::new(false),
             options,
         };
         let agent = runtime.make_agent(session_id, parts.route, parts.provider);
-        agent.set_yolo(runtime.options.yolo);
         *runtime.agent.write().unwrap() = agent;
-        Ok(Arc::new(runtime))
+        let runtime = Arc::new(runtime);
+        crate::sampling::register(&runtime);
+        Ok(runtime)
     }
 
     pub(crate) fn setup(&self) -> AgentSetup {
@@ -244,14 +271,28 @@ impl Runtime {
         route: clite_providers::Route,
         provider: Arc<dyn clite_core::Provider>,
     ) -> Arc<Agent> {
-        Agent::new(self.setup(), session_id, route, provider)
+        let agent = Agent::new(self.setup(), session_id, route, provider);
+        agent.set_mode_cell(self.mode.clone());
+        agent
     }
 
-    /// Replace the conversation (keeping the model, yolo and reasoning effort).
+    /// Replace the conversation (keeping the model, the mode and the reasoning effort).
     pub(crate) fn replace_agent(&self, session_id: Option<String>) -> Arc<Agent> {
         let old = self.agent();
+        // Background subagents of the old conversation would report into a session that is gone.
+        old.stop_background();
+        let reason = if session_id.is_none() { "new_session" } else { "resumed_other" };
+        crate::ext::fire_detached(
+            &self.options.paths.home,
+            "on_session_end",
+            vec![
+                ("session_id", serde_json::json!(old.session_id)),
+                ("platform", serde_json::json!(self.options.platform)),
+                ("reason", serde_json::json!(reason)),
+                ("message_count", serde_json::json!(old.message_count())),
+            ],
+        );
         let agent = self.make_agent(session_id, old.route(), old.provider());
-        agent.set_yolo(old.yolo());
         agent.set_reasoning_effort(&old.reasoning_effort());
         *self.agent.write().unwrap() = agent.clone();
         agent
@@ -295,8 +336,41 @@ impl Runtime {
     pub fn is_busy(&self) -> bool {
         self.agent().is_busy()
     }
+    /// Whether nothing is asked (bypass mode, from the start flag).
     pub fn yolo(&self) -> bool {
-        self.agent().yolo()
+        self.mode() == PermissionMode::Bypass
+    }
+    /// The permission mode in force.
+    pub fn mode(&self) -> PermissionMode {
+        self.mode.get()
+    }
+    /// Whether the session was started with the bypass flag.
+    pub fn bypass_allowed(&self) -> bool {
+        self.mode.bypass_allowed()
+    }
+    /// Switch to `mode`. Bypass is refused unless the session started with the bypass flag.
+    /// A running turn is told about the change.
+    pub fn set_mode(&self, mode: PermissionMode) -> Result<PermissionMode, String> {
+        let before = self.mode();
+        if !self.mode.set(mode) {
+            return Err(BYPASS_NEEDS_FLAG.to_string());
+        }
+        self.tell_turn_about_mode(before, mode);
+        Ok(mode)
+    }
+    /// Step to the next mode (Shift+Tab) and return it.
+    pub fn cycle_mode(&self) -> PermissionMode {
+        let before = self.mode();
+        let after = self.mode.cycle();
+        self.tell_turn_about_mode(before, after);
+        after
+    }
+    fn tell_turn_about_mode(&self, before: PermissionMode, after: PermissionMode) {
+        let agent = self.agent();
+        if before == after || !agent.is_busy() {
+            return;
+        }
+        agent.queue_note(&mode_change_note(after));
     }
     /// How much tool progress the surface should show (`display.tool_progress`, or `/verbose`).
     pub fn tool_progress(&self) -> String {
@@ -320,18 +394,13 @@ impl Runtime {
         })
     }
 
-    /// `run_turn` with the full report (whether the turn completed, why it ended).
+    /// `run_turn` with the full report (whether the turn completed, why it ended). While a
+    /// `/goal` is set, the turn goes on until the goal is met, needs the user, runs out of budget
+    /// or is stopped; the report then sums every turn and carries the last answer.
     pub async fn run_turn_report(&self, input: String, events: EventSink) -> anyhow::Result<TurnReport> {
         let agent = self.agent();
         if !agent.try_begin_turn() {
             anyhow::bail!("a turn is already running for this session; interrupt it or wait");
-        }
-        let images: Vec<Value> = std::mem::take(&mut *self.pending_images.lock().unwrap());
-        let mut message = Message::user(input.clone());
-        if !images.is_empty() {
-            let mut parts = vec![serde_json::json!({"type": "text", "text": input})];
-            parts.extend(images);
-            message.parts = Some(parts);
         }
         struct EndTurn(Arc<Agent>);
         impl Drop for EndTurn {
@@ -340,15 +409,171 @@ impl Runtime {
             }
         }
         let guard = EndTurn(agent.clone());
-        let report = agent.run_turn(message, events).await;
+        self.goal_stop.store(false, Ordering::SeqCst);
+        let target = {
+            let mut goal = self.goal.lock().unwrap();
+            goal.as_mut().map(|g| {
+                // The user's message answers what the goal was waiting on.
+                g.blocked = None;
+                g.target.clone()
+            })
+        };
+        let images: Vec<Value> = std::mem::take(&mut *self.pending_images.lock().unwrap());
+        let mut message = Message::user(input.clone());
+        if let Some(target) = &target {
+            let note = crate::memory::wrap_mode_context(&goal::goal_note(target));
+            message.content = Some(crate::messages::append_text(&input, &note));
+        }
+        if !images.is_empty() {
+            let mut parts = vec![serde_json::json!({"type": "text", "text": message.text()})];
+            parts.extend(images);
+            message.parts = Some(parts);
+        }
+        let before = agent.message_count();
+        let report = agent.run_turn(message, events.clone()).await;
+        let report = match target {
+            Some(_) => self.drive_goal(&agent, report, before, &events).await,
+            None => report,
+        };
         drop(guard);
         Ok(report)
+    }
+
+    /// The goal loop: check the turn that just ran, and run the next one until the goal ends.
+    async fn drive_goal(
+        &self,
+        agent: &Arc<Agent>,
+        first: TurnReport,
+        mut before: usize,
+        events: &EventSink,
+    ) -> TurnReport {
+        let limits = GoalLimits::from_config(&self.config());
+        let mut total = first.clone();
+        let mut last = first;
+        let say = |text: String| events.emit(AgentEvent::Status { kind: StatusKind::Goal, text });
+        loop {
+            let (target, steps, tokens) = {
+                let mut slot = self.goal.lock().unwrap();
+                let Some(goal) = slot.as_mut() else {
+                    // `/goal stop` while the turn ran: it already told the user.
+                    return total;
+                };
+                goal.steps += 1;
+                goal.usage.add(&last.usage);
+                (goal.target.clone(), goal.steps, goal.usage.total_tokens())
+            };
+            if last.interrupted || self.goal_stop.load(Ordering::SeqCst) {
+                self.end_goal();
+                say(format!("Goal stopped after {steps} turn{}.", plural(steps)));
+                return total;
+            }
+            if let Some(error) = &last.error {
+                self.end_goal();
+                say(format!("Goal stopped: the turn failed ({}).", crate::messages::clip(error, 200)));
+                return total;
+            }
+            let new_messages = agent.messages().get(before..).map(<[Message]>::to_vec).unwrap_or_default();
+            let work = goal::work_summary(&new_messages);
+            let cancel = agent.cancel_token();
+            let verdict = goal::check(agent, &target, &work, &last.final_text, &cancel).await;
+            if self.goal_stop.load(Ordering::SeqCst) || cancel.is_cancelled() {
+                self.end_goal();
+                total.interrupted = true;
+                say(format!("Goal stopped after {steps} turn{}.", plural(steps)));
+                return total;
+            }
+            let missing = match verdict {
+                Err(why) => {
+                    self.end_goal();
+                    say(format!(
+                        "Goal stopped: {why}. Send /goal {} to try again.",
+                        crate::messages::clip(&target, 80)
+                    ));
+                    return total;
+                }
+                Ok((verdict, usage)) => {
+                    total.usage.add(&usage);
+                    if let Some(goal) = self.goal.lock().unwrap().as_mut() {
+                        goal.usage.add(&usage);
+                    }
+                    match verdict {
+                        Verdict::Done(why) => {
+                            self.end_goal();
+                            say(format!("Goal met after {steps} turn{}: {}", plural(steps), reason(&why)));
+                            return total;
+                        }
+                        Verdict::Blocked(question) => {
+                            if let Some(goal) = self.goal.lock().unwrap().as_mut() {
+                                goal.blocked = Some(question.clone());
+                            }
+                            say(format!(
+                                "Goal waiting on you: {}. Reply to go on, or /goal stop.",
+                                reason(&question)
+                            ));
+                            return total;
+                        }
+                        Verdict::Continue(missing) => missing,
+                    }
+                }
+            };
+            if let Some(goal) = self.goal.lock().unwrap().as_mut() {
+                goal.missing = missing.clone();
+            }
+            if steps >= limits.max_turns {
+                self.end_goal();
+                say(format!(
+                    "Goal stopped at the turn limit ({steps}, goal.max_turns). Still missing: {}",
+                    reason(&missing)
+                ));
+                return total;
+            }
+            if limits.max_tokens > 0 && tokens >= limits.max_tokens {
+                self.end_goal();
+                say(format!(
+                    "Goal stopped at the token limit ({tokens} of {}, goal.max_tokens). Still missing: {}",
+                    limits.max_tokens,
+                    reason(&missing)
+                ));
+                return total;
+            }
+            say(format!("Goal turn {steps} of {}: still missing {}", limits.max_turns, reason(&missing)));
+            before = agent.message_count();
+            let note = goal::continue_message(&target, &missing, steps, limits.max_turns);
+            last = agent.run_turn(crate::messages::internal_user_message(note), events.clone()).await;
+            total.final_text = last.final_text.clone();
+            total.completed = last.completed;
+            total.interrupted = last.interrupted;
+            total.error = last.error.clone();
+            total.exit_reason = last.exit_reason.clone();
+            total.usage.add(&last.usage);
+            if let Some(c) = last.cost_usd {
+                total.cost_usd = Some(total.cost_usd.unwrap_or(0.0) + c);
+            }
+            total.iterations += last.iterations;
+            total.api_calls += last.api_calls;
+        }
+    }
+
+    /// Set a goal; the next turn starts working toward it. Replaces any goal in progress.
+    pub fn set_goal(&self, target: &str) {
+        *self.goal.lock().unwrap() = Some(Goal::new(target));
+    }
+
+    /// The goal in progress, if any.
+    pub fn goal(&self) -> Option<Goal> {
+        self.goal.lock().unwrap().clone()
+    }
+
+    /// Drop the goal (a running goal turn finishes, and no more follow).
+    pub fn end_goal(&self) -> Option<Goal> {
+        self.goal.lock().unwrap().take()
     }
 
     /// Interrupt the running turn (no-op when idle).
     pub fn interrupt(&self) {
         let agent = self.agent();
         if agent.is_busy() {
+            self.goal_stop.store(true, Ordering::SeqCst);
             agent.interrupt();
         }
     }
@@ -375,6 +600,14 @@ impl Runtime {
     }
     pub fn usage(&self) -> Usage {
         self.agent().usage()
+    }
+    /// Estimated cost of the session so far (None: nothing could be priced).
+    pub fn cost_usd(&self) -> Option<f64> {
+        self.agent().cost_usd()
+    }
+    /// Model calls over the life of the session.
+    pub fn api_call_total(&self) -> u64 {
+        self.agent().api_call_total()
     }
     pub fn context_usage(&self) -> ContextUsage {
         let agent = self.agent();
@@ -435,6 +668,16 @@ impl Runtime {
     pub fn pending_image_count(&self) -> usize {
         self.pending_images.lock().unwrap().len()
     }
+}
+
+fn plural(n: u32) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+/// A checker's reason for a notice, or a plain word when it gave none.
+fn reason(text: &str) -> String {
+    let text = text.trim().trim_end_matches('.');
+    if text.is_empty() { "no details given".to_string() } else { crate::messages::clip(text, 240) }
 }
 
 fn shell_expand(path: &str) -> String {
@@ -516,4 +759,47 @@ fn placeholder_agent() -> Arc<Agent> {
         api_mode: "mock".into(),
     };
     Agent::new(setup, Some("placeholder".into()), route, Arc::new(Nothing))
+}
+
+/// What `/mode bypass` and `/yolo` answer: bypass is a start flag only.
+pub const BYPASS_NEEDS_FLAG: &str = "Bypass (nothing asked) can only be turned on at start: run clite-rust \
+with --dangerously-skip-approvals. Use Shift+Tab or /mode to switch between normal, accept-edits, plan \
+and auto.";
+
+/// The mode a runtime starts in: the flags first, then `approvals.mode` (old names map on; `off`
+/// no longer turns approvals off).
+fn start_mode(options: &RuntimeOptions, config: &Config) -> ModeCell {
+    if options.yolo {
+        return ModeCell::new(PermissionMode::Bypass, true);
+    }
+    let mode = options.mode.unwrap_or_else(|| {
+        let setting = config.get_str("approvals.mode");
+        let setting = setting.trim();
+        if matches!(setting.to_ascii_lowercase().as_str(), "off" | "yolo" | "false" | "bypass") {
+            tracing::warn!(
+                "approvals.mode: {setting} no longer turns approvals off; starting in normal mode. \
+                 Bypass needs the --dangerously-skip-approvals flag."
+            );
+        }
+        PermissionMode::from_setting(setting)
+    });
+    ModeCell::new(mode, false)
+}
+
+/// The note a running turn gets when the user switches mode mid-turn.
+pub fn mode_change_note(mode: PermissionMode) -> String {
+    let what = match mode {
+        PermissionMode::Plan => crate::agent::PLAN_MODE_NOTE,
+        PermissionMode::Normal => {
+            "The user switched to normal mode: changes are allowed again; risky ones are asked about."
+        }
+        PermissionMode::AcceptEdits => {
+            "The user switched to accept-edits mode: file edits in the workspace go ahead without asking."
+        }
+        PermissionMode::Auto => {
+            "The user switched to auto mode: a reviewer decides on risky actions instead of asking the user."
+        }
+        PermissionMode::Bypass => "The user switched to bypass mode: nothing is asked.",
+    };
+    format!("[{what}]")
 }

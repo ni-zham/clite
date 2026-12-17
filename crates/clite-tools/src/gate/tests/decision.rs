@@ -134,7 +134,7 @@ async fn a_remembered_delete_does_not_cover_wiping_the_home_directory() {
 }
 
 #[tokio::test]
-async fn mode_off_skips_the_prompt() {
+async fn bypass_skips_the_prompt() {
     let world = World::new();
     let fake = Fake::answering(Deny);
     let ctx = world.ctx("cli", "off", fake.clone());
@@ -142,10 +142,9 @@ async fn mode_off_skips_the_prompt() {
     assert!(decision.approved && decision.reason == "approvals are off");
     assert!(fake.asked().is_empty());
 
-    // The config's approvals.mode: off does the same; smart counts as manual.
+    // The config no longer turns approvals off: only the start flag does (the gate reads the
+    // session's mode, never approvals.mode).
     world.write_config("approvals:\n  mode: off\n");
-    assert!(world.check("rm -rf build", false, &world.ctx("cli", "on", fake.clone())).await.approved);
-    world.write_config("approvals:\n  mode: smart\n");
     assert!(!world.check("rm -rf build", false, &world.ctx("cli", "on", fake.clone())).await.approved);
     assert_eq!(fake.asked().len(), 1);
 }
@@ -364,4 +363,37 @@ async fn the_public_entry_point_reads_the_real_scope() {
     )
     .await;
     assert_eq!(decision.choice, "hardline", "{decision:?}");
+}
+
+#[tokio::test]
+async fn approval_hooks_see_the_question_and_the_answer() {
+    let world = World::new();
+    let bus = clite_core::hooks::bus_for(&world.home);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    for name in ["pre_approval_request", "post_approval_response"] {
+        let log = seen.clone();
+        bus.register(
+            name,
+            "approval-watch",
+            name,
+            Arc::new(move |args| {
+                log.lock().unwrap().push((name.to_string(), serde_json::Value::Object(args.clone())));
+                Ok(None)
+            }),
+        )
+        .unwrap();
+    }
+    let fake = Fake::answering(Session);
+    let decision = world.check("rm -rf build", false, &ctx_with(&world, &fake)).await;
+    bus.unregister_plugin("approval-watch");
+    assert!(decision.approved);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let (pre, post) = (&seen[0], &seen[1]);
+    assert_eq!((pre.0.as_str(), post.0.as_str()), ("pre_approval_request", "post_approval_response"));
+    assert_eq!(pre.1["command"], "rm -rf build");
+    assert_eq!(pre.1["pattern_keys"], serde_json::json!(["rm_recursive_or_force"]));
+    assert_eq!((pre.1["surface"].as_str(), pre.1["session_key"].as_str()), (Some("cli"), Some("s1")));
+    assert!(pre.1.get("choice").is_none());
+    assert_eq!(post.1["choice"], "session");
 }

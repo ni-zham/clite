@@ -128,3 +128,246 @@ fn config_model_providers_and_doctor() {
     let version = stdout(&home.run(&["--version"]));
     assert!(version.starts_with("clite-rust "), "{version}");
 }
+
+/// A tiny OAuth server on 127.0.0.1: `/device` hands out a code, `/token` grants a token.
+fn fake_oauth_server() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some(pos) = text.find("\r\n\r\n") {
+                    let len = text[..pos]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let head = String::from_utf8_lossy(&buf).to_string();
+            let body = if head.starts_with("POST /device") {
+                r#"{"device_code": "dev-1", "user_code": "TEST-CODE", "verification_uri": "https://example.invalid/activate", "interval": 0, "expires_in": 30}"#
+            } else {
+                r#"{"access_token": "fake-cli-token", "expires_in": 3600, "refresh_token": "fake-cli-refresh"}"#
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    base
+}
+
+#[test]
+fn auth_login_status_and_logout() {
+    let home = Home::new();
+    let out = home.run(&["auth"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("No OAuth providers authenticated."));
+
+    let out = home.run(&["auth", "login", "nope"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("Unknown provider 'nope'"), "{}", stderr(&out));
+    let out = home.run(&["auth", "login", "deepseek", "--no-browser"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("does not support OAuth"), "{}", stderr(&out));
+
+    let base = fake_oauth_server();
+    let config = format!(
+        "providers:\n  lab:\n    base_url: {base}/v1\n    models: [m-1]\n    oauth:\n      flow: device_code\n      client_id: clite-test\n      token_url: {base}/token\n      device_code_url: {base}/device\n"
+    );
+    std::fs::create_dir_all(home.dir.path().join("home")).unwrap();
+    std::fs::write(home.dir.path().join("home/config.yaml"), config).unwrap();
+    let out = home.run(&["auth", "login", "lab", "--no-browser"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("Enter code: TEST-CODE"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("Successfully authenticated with lab!"));
+    let stored = std::fs::read_to_string(home.dir.path().join("home/auth.json")).unwrap();
+    assert!(stored.contains("fake-cli-token"));
+
+    let out = home.run(&["auth", "status"]);
+    assert!(stdout(&out).contains("lab: logged in (refresh token available)"), "{}", stdout(&out));
+    let out = home.run(&["auth", "status", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["lab"]["expired"], false);
+    // The login is the provider's credential.
+    let out = home.run(&["providers"]);
+    assert!(out.status.success());
+
+    let out = home.run(&["auth", "logout", "lab"]);
+    assert!(stdout(&out).contains("Logged out from lab."));
+    let out = home.run(&["auth", "logout", "lab"]);
+    assert!(stdout(&out).contains("was not logged in"));
+}
+
+#[test]
+fn mcp_serve_over_stdio() {
+    let home = Home::new();
+    let lines = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"clite_chat","arguments":{"prompt":"hi from mcp"}}}"#,
+        "not json",
+    ];
+    let out = home.run_with_input(&["--provider", "mock", "mcp", "serve"], &(lines.join("\n") + "\n"));
+    assert!(out.status.success(), "{}", stderr(&out));
+    let replies: Vec<serde_json::Value> =
+        stdout(&out).lines().map(|l| serde_json::from_str(l).expect("only JSON on stdout")).collect();
+    let by_id = |id: i64| {
+        replies.iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("no reply {id}: {replies:?}"))
+    };
+    assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "c-lite");
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 3);
+    let chat = &by_id(3)["result"];
+    assert_eq!(chat["isError"], false, "{chat}");
+    assert_eq!(chat["structuredContent"]["response"], "You said: hi from mcp");
+    assert!(replies.iter().any(|r| r["error"]["code"] == -32700));
+}
+
+#[test]
+fn skills_list_search_and_view() {
+    let home = Home::new();
+    let out = home.run(&["skills"]);
+    assert!(
+        stdout(&out).lines().any(|l| l.starts_with("spike") && l.contains("bundled")),
+        "{}",
+        stdout(&out)
+    );
+    let skill = home.dir.path().join("home/skills/notes/tidy-notes");
+    std::fs::create_dir_all(skill.join("references")).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: tidy-notes\ndescription: Tidy meeting notes.\n---\n\nKeep it short.\n",
+    )
+    .unwrap();
+    std::fs::write(skill.join("references/style.md"), "Bullets.\n").unwrap();
+    let out = home.run(&["skills", "list"]);
+    assert!(
+        stdout(&out).lines().any(|l| l.starts_with("tidy-notes") && l.contains("local")),
+        "{}",
+        stdout(&out)
+    );
+    let out = home.run(&["skills", "search", "meeting", "--installed"]);
+    assert!(stdout(&out).contains("tidy-notes"));
+    assert_eq!(home.run(&["skills", "search", "zzzz", "--installed"]).status.code(), Some(1));
+    // Without --installed a search reads the index: the bundled skills, not local ones.
+    let out = home.run(&["skills", "search", "meeting"]);
+    assert!(stdout(&out).contains("meeting-action-items") && !stdout(&out).contains("tidy-notes"));
+    assert_eq!(home.run(&["skills", "search", "zzzz"]).status.code(), Some(1));
+    let out = home.run(&["skills", "view", "tidy-notes"]);
+    assert!(stdout(&out).contains("Keep it short.") && stdout(&out).contains("style.md"), "{}", stdout(&out));
+    let out = home.run(&["skills", "view", "tidy-notes", "references/style.md"]);
+    assert!(stdout(&out).contains("Bullets."));
+    assert_eq!(home.run(&["skills", "view", "nope"]).status.code(), Some(1));
+}
+
+#[test]
+fn skills_install_update_tap_and_curate() {
+    let home = Home::new();
+    let src = home.dir.path().join("src/tidy-notes");
+    std::fs::create_dir_all(&src).unwrap();
+    let write = |body: &str| {
+        std::fs::write(
+            src.join("SKILL.md"),
+            format!("---\nname: tidy-notes\ndescription: Tidy meeting notes.\n---\n\n{body}\n"),
+        )
+        .unwrap()
+    };
+    write("Keep it short.");
+    let index = serde_json::json!({"version": 1, "skills": [
+        {"name": "tidy-notes", "description": "Tidy meeting notes.", "source": "local", "identifier": "src/tidy-notes"}]});
+    let index_path = home.dir.path().join("index.json");
+    std::fs::write(&index_path, index.to_string()).unwrap();
+    let out = home.run(&["skills", "tap", "add", index_path.to_str().unwrap()]);
+    assert!(stdout(&out).contains("Added tap index.json"), "{}", stdout(&out));
+    let out = home.run(&["skills", "search", "tidy"]);
+    assert!(stdout(&out).contains("  tidy-notes"), "{}", stdout(&out));
+    let out = home.run(&["skills", "install", "tidy-notes"]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("Scan: nothing to report.") && stdout(&out).contains("Installed tidy-notes")
+    );
+    assert!(stdout(&home.run(&["skills", "search", "tidy"])).contains("* tidy-notes"));
+    write("Keep it shorter.");
+    let out = home.run(&["skills", "update"]);
+    assert!(
+        stdout(&out).contains("tidy-notes: 1 changed") && stdout(&out).contains("updated."),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&home.run(&["skills", "update", "tidy-notes"])).contains("up to date"));
+    assert!(stdout(&home.run(&["skills", "curate"])).contains("No agent-created skill"));
+    let out = home.run(&["skills", "archive", "tidy-notes"]);
+    assert!(stdout(&out).contains("Archived tidy-notes"), "{}", stdout(&out));
+    let archived = stdout(&home.run(&["skills", "restore"])).trim().to_string();
+    assert!(archived.starts_with("tidy-notes-"), "{archived}");
+    assert!(stdout(&home.run(&["skills", "restore", &archived])).contains("Restored tidy-notes"));
+    assert!(stdout(&home.run(&["skills", "remove", "tidy-notes"])).contains("Removed tidy-notes."));
+    assert!(stdout(&home.run(&["skills", "tap", "remove", "index.json"])).contains("Removed tap"));
+    assert_eq!(home.run(&["skills", "tap", "remove", "index.json"]).status.code(), Some(1));
+}
+
+#[test]
+fn cron_and_goals_from_the_command_line() {
+    let home = Home::new();
+    let out = home.run(&["cron"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "No scheduled jobs.");
+
+    let out = home.run(&["cron", "add", "every 1h", "summarise the logs", "--name", "logs", "--repeat", "2"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let line = stdout(&out);
+    assert!(line.starts_with("Scheduled ") && line.contains("(every 1h)"), "{line}");
+    let id = line.split_whitespace().nth(1).unwrap().to_string();
+    let jobs = home.dir.path().join("home").join("cron").join("jobs.json");
+    let stored: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&jobs).unwrap()).unwrap();
+    assert_eq!(stored["jobs"][0]["id"], id.as_str());
+    assert_eq!(stored["jobs"][0]["repeat"], 2);
+
+    let out = home.run(&["cron", "add", "whenever", "x"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).starts_with("Not scheduled: cannot read schedule"), "{}", stdout(&out));
+
+    assert!(stdout(&home.run(&["cron", "pause", &id])).contains("paused"));
+    assert!(stdout(&home.run(&["cron", "list"])).contains("paused"));
+    assert!(stdout(&home.run(&["cron", "run", &id])).contains("due on the next tick"));
+
+    // The tick runs it with the mock provider and keeps the answer.
+    let out = home.run(&["--provider", "mock", "cron", "tick"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(stdout(&out).trim(), format!("{id}: ok"));
+    let history = stdout(&home.run(&["cron", "history", &id[..4]]));
+    assert!(history.contains(&id) && history.contains(" ok "), "{history}");
+    assert_eq!(stdout(&home.run(&["--provider", "mock", "cron", "tick"])).trim(), "Nothing was due.");
+    assert!(stdout(&home.run(&["cron", "remove", &id])).contains("removed"));
+    assert_eq!(home.run(&["cron", "remove", &id]).status.code(), Some(1));
+
+    let out =
+        home.run(&["goals", "add", "Keep backups fresh", "every host backed up today", "--every", "6h"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let goal = stdout(&out).split(':').next().unwrap().to_string();
+    let listed = stdout(&home.run(&["goals"]));
+    assert!(listed.contains("every 6h") && listed.contains("no review yet"), "{listed}");
+    assert!(stdout(&home.run(&["goals", "done", &goal])).contains("done"));
+    assert!(stdout(&home.run(&["goals", "show", &goal])).contains("Keep backups fresh"));
+    assert!(stdout(&home.run(&["goals", "remove", &goal])).contains("removed"));
+}

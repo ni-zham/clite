@@ -1,0 +1,33 @@
+[package]
+name = "clite-cron"
+description = "Scheduled jobs, goals and the unattended scheduler for clite-rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clite-core.workspace = true
+clite-state.workspace = true
+clite-providers.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+chrono-tz = "0.10"
+sha2.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

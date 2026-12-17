@@ -1,0 +1,387 @@
+//! End-to-end tests: the server driven by C-lite's own MCP client over stdio (this test
+//! binary runs itself as the server) and over HTTP (a local listener), with the offline mock
+//! provider. Nothing here touches the network beyond 127.0.0.1.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use clite_core::{Config, Paths};
+use clite_ext::mcp::McpServer;
+use serde_json::{Value, json};
+
+use crate::protocol;
+use crate::service::McpService;
+use crate::settings::{McpSettings, Overrides};
+
+const SERVE_ENV: &str = "CLITE_FAKE_MCP_SERVE_HOME";
+const TOKEN_ENV: &str = "CLITE_TEST_MCP_TOKEN";
+const TOKEN: &str = "fake-test-token-not-real-0123456789abcdef";
+const QUIET: &str = "memory:\n  memory_enabled: false\n  user_profile_enabled: false\n";
+
+fn home() -> (tempfile::TempDir, Paths) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::at(dir.path().join("home"));
+    paths.ensure().unwrap();
+    std::fs::write(paths.config_file(), QUIET).unwrap();
+    let skill = paths.skills_dir().join("tidy-notes");
+    std::fs::create_dir_all(skill.join("references")).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: tidy-notes\ndescription: Tidy meeting notes into a short summary.\n---\n\n# Tidy notes\n\nKeep it short.\n",
+    )
+    .unwrap();
+    std::fs::write(skill.join("references/style.md"), "Use bullet points.\n").unwrap();
+    (dir, paths)
+}
+
+fn service_at(paths: &Paths, settings: McpSettings) -> Arc<McpService> {
+    let config = Config::load(&paths.config_file()).unwrap();
+    McpService::with(paths.clone(), paths.home.clone(), config, settings, None, Some("mock".into()), None)
+}
+
+fn structured(result: &Value) -> Value {
+    result["structuredContent"].clone()
+}
+
+// ── settings ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn settings_defaults_overrides_and_checks() {
+    let s = McpSettings::from_config(&Config::default(), &Overrides::default()).unwrap();
+    assert_eq!(s, McpSettings::default());
+    assert_eq!((s.transport.as_str(), s.port, s.http_path.as_str()), ("stdio", 8766, "/mcp"));
+
+    let config = Config::from_yaml("mcp_server:\n  timeout: 12\n  port: 9000\n  max_sessions: 3\n").unwrap();
+    let overrides = Overrides { transport: Some("http".into()), port: Some(9100), ..Default::default() };
+    let s = McpSettings::from_config(&config, &overrides).unwrap();
+    assert_eq!((s.transport.as_str(), s.timeout, s.port, s.max_sessions), ("http", 12.0, 9100, 3));
+
+    let bad = Config::from_yaml(
+        "mcp_server:\n  http_path: mcp/\n  timeout: 0\n  auth_token_env: 1BAD\n  max_sessions: 0\n  colour: red\n",
+    )
+    .unwrap();
+    let err = McpSettings::from_config(&bad, &Overrides::default()).unwrap_err();
+    assert!(err.starts_with("Invalid MCP server settings: "), "{err}");
+    for part in ["http_path", "timeout", "auth_token_env", "max_sessions", "colour: unknown setting"] {
+        assert!(err.contains(part), "{part} missing in {err}");
+    }
+    let err = McpSettings::from_config(
+        &Config::default(),
+        &Overrides { transport: Some("ws".into()), port: Some(70_000), ..Default::default() },
+    )
+    .unwrap_err();
+    assert!(err.contains("transport") && err.contains("port"), "{err}");
+}
+
+// ── protocol, in process ─────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn chat_sessions_validation_and_timeouts() {
+    let (_dir, paths) = home();
+    let settings = McpSettings { max_sessions: 1, timeout: 0.5, cancel_grace: 2.0, ..Default::default() };
+    let service = service_at(&paths, settings);
+
+    let first = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "hello"})).await;
+    assert_eq!(first["isError"], false, "{first}");
+    let chat = structured(&first);
+    assert_eq!(chat["response"], "You said: hello");
+    assert_eq!(chat["completed"], true);
+    assert_eq!(chat["interrupted"], false);
+    assert!(chat["error"].is_null());
+    let session = chat["session_id"].as_str().unwrap().to_string();
+    // The text content is the same JSON.
+    let text: Value = serde_json::from_str(first["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, chat);
+
+    // Continue the session: the agent sees the earlier turn.
+    let again =
+        protocol::call_tool(&service, "clite_chat", &json!({"prompt": "again", "session_id": session})).await;
+    assert_eq!(structured(&again)["session_id"], json!(session), "{again}");
+
+    // A session this server never issued.
+    let r = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "x", "session_id": "nope"})).await;
+    assert_eq!(r["isError"], true);
+    assert_eq!(structured(&r)["error"], "Unknown session_id; use one returned by this MCP server");
+
+    // max_sessions 1: a new session pushes the old one out.
+    let other = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "fresh"})).await;
+    assert_ne!(structured(&other)["session_id"], json!(session));
+    let r = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "x", "session_id": session})).await;
+    assert_eq!(r["isError"], true, "{r}");
+
+    // Argument checks.
+    for (args, needle) in [
+        (json!({"prompt": "   "}), "prompt must not be blank"),
+        (json!({"prompt": ""}), "at least 1"),
+        (json!({}), "prompt: field required"),
+        (json!({"prompt": "x", "colour": "red"}), "colour: extra inputs are not permitted"),
+        (json!({"prompt": 5}), "valid string"),
+    ] {
+        let r = protocol::call_tool(&service, "clite_chat", &args).await;
+        assert_eq!(r["isError"], true);
+        let error = structured(&r)["error"].as_str().unwrap().to_string();
+        assert!(error.contains(needle), "{needle} not in {error}");
+    }
+    let r = protocol::call_tool(&service, "nope", &json!({})).await;
+    assert_eq!(structured(&r)["error"], "Unknown tool: nope");
+
+    // A chat past its timeout is interrupted and reported as such.
+    let started = std::time::Instant::now();
+    let r = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "!sleep 20"})).await;
+    assert_eq!(structured(&r)["error"], "C-lite chat exceeded its configured timeout", "{r}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // The next chat runs normally.
+    let r = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "after"})).await;
+    assert_eq!(structured(&r)["response"], "You said: after");
+
+    // A background process a chat started does not outlive the chat.
+    let work = tempfile::tempdir().unwrap();
+    let config = Config::load(&paths.config_file()).unwrap();
+    let service = McpService::with(
+        paths.clone(),
+        work.path().to_path_buf(),
+        config,
+        McpSettings::default(),
+        None,
+        Some("mock".into()),
+        None,
+    );
+    let r = protocol::call_tool(
+        &service,
+        "clite_chat",
+        &json!({"prompt": r#"!terminal {"command": "sleep 30", "background": true}"#}),
+    )
+    .await;
+    let chat = structured(&r);
+    assert!(chat["response"].as_str().unwrap().contains("process_id"), "{chat}");
+    let session = chat["session_id"].as_str().unwrap();
+    let started = clite_tools::tools::process::list(Some(session));
+    assert_eq!(started.len(), 1, "the chat started one process");
+    assert!(started.iter().all(|p| p.exit_code().is_some()), "the background process outlived the chat");
+}
+
+#[tokio::test]
+async fn skills_resources_and_prompts() {
+    let (_dir, paths) = home();
+    let service = service_at(&paths, McpSettings::default());
+
+    let r = protocol::call_tool(&service, "clite_skills_search", &json!({"query": "meeting notes"})).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(structured(&r)["skills"][0]["name"], "tidy-notes");
+    let r = protocol::call_tool(&service, "clite_skills_search", &json!({"limit": 99})).await;
+    assert!(structured(&r)["error"].as_str().unwrap().contains("limit"));
+
+    let r = protocol::call_tool(&service, "clite_skill_read", &json!({"name": "tidy-notes"})).await;
+    assert!(structured(&r)["content"].as_str().unwrap().contains("Keep it short."), "{r}");
+    let r = protocol::call_tool(
+        &service,
+        "clite_skill_read",
+        &json!({"name": "tidy-notes", "file_path": "references/style.md"}),
+    )
+    .await;
+    assert_eq!(structured(&r)["content"], "Use bullet points.\n");
+    let r = protocol::call_tool(&service, "clite_skill_read", &json!({"name": "missing"})).await;
+    assert_eq!(structured(&r)["error"], "Skill 'missing' is not available to this MCP server");
+
+    let catalog = protocol::read_resource(&service, "clite://skills/catalog").await.unwrap();
+    let text: Value = serde_json::from_str(catalog["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text["skills"][0]["name"], "tidy-notes");
+    let file =
+        protocol::read_resource(&service, "clite://skills/tidy-notes/references%2Fstyle.md").await.unwrap();
+    assert!(file["contents"][0]["text"].as_str().unwrap().contains("bullet points"));
+    let skill = protocol::read_resource(&service, "clite://skills/tidy-notes/SKILL.md").await.unwrap();
+    assert!(skill["contents"][0]["text"].as_str().unwrap().contains("skill_dir"));
+    assert_eq!(
+        protocol::read_resource(&service, "clite://skills/tidy-notes").await.unwrap_err(),
+        "Skill URI requires a name and file path"
+    );
+    assert_eq!(
+        protocol::read_resource(&service, "https://example.invalid/x").await.unwrap_err(),
+        "Unknown C-lite resource URI"
+    );
+
+    let prompt =
+        protocol::get_prompt(&service, "clite_task", &json!({"task": "Tidy these", "skill": "tidy-notes"}))
+            .await
+            .unwrap();
+    let text = prompt["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(text.starts_with("Use C-lite's clite_chat tool to perform this task:\n\nTidy these"));
+    assert!(text.contains("Skill instructions:\n"));
+    assert!(protocol::get_prompt(&service, "clite_task", &json!({})).await.unwrap_err().contains("task"));
+    assert_eq!(
+        protocol::get_prompt(&service, "other", &json!({})).await.unwrap_err(),
+        "Unknown C-lite prompt"
+    );
+
+    let reply =
+        protocol::handle(&service, json!({"jsonrpc": "2.0", "id": 7, "method": "nope"})).await.unwrap();
+    assert_eq!(reply["error"]["code"], protocol::METHOD_NOT_FOUND);
+    assert!(
+        protocol::handle(&service, json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .await
+            .is_none()
+    );
+    let init = protocol::handle(
+        &service,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(init["result"]["serverInfo"]["name"], "c-lite");
+}
+
+// ── stdio, end to end ────────────────────────────────────────────────────────────────────
+
+/// Not a test of its own: the stdio test runs this binary with only this entry selected and
+/// `CLITE_FAKE_MCP_SERVE_HOME` set, making it the server.
+#[test]
+fn stdio_server_entry() {
+    let Ok(home) = std::env::var(SERVE_ENV) else { return };
+    let paths = Paths::at(std::path::PathBuf::from(home));
+    let service = service_at(&paths, McpSettings::default());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(crate::stdio::serve_stdio(service)).unwrap();
+}
+
+fn client_config() -> Config {
+    Config::default()
+}
+
+#[tokio::test]
+async fn stdio_end_to_end_with_the_clite_client() {
+    let (_dir, paths) = home();
+    let (_client_dir, client_paths) = {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::at(dir.path().join("client"));
+        p.ensure().unwrap();
+        (dir, p)
+    };
+    let exe = std::env::current_exe().unwrap();
+    let spec = json!({
+        "command": exe.to_string_lossy(),
+        "args": ["--exact", "tests::stdio_server_entry", "--nocapture", "--test-threads=1", "-q"],
+        "env": {SERVE_ENV: paths.home.to_string_lossy()},
+        "timeout": 30,
+    });
+    let client = McpServer::new("clite", spec, &client_paths, &client_config());
+    client.start().await.unwrap();
+    assert_eq!(client.server_info()["name"], "c-lite");
+    let names: Vec<String> = client.tools().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names, ["clite_chat", "clite_skills_search", "clite_skill_read"]);
+    assert_eq!(client.resources().len(), 1);
+    assert_eq!(client.prompts()[0].name, "clite_task");
+
+    let out = client.call_tool("clite_chat", json!({"prompt": "hello over stdio"})).await;
+    let chat: Value = serde_json::from_str(&out).unwrap();
+    let result = if chat.get("result").is_some() { chat["result"].clone() } else { chat.clone() };
+    let text = result.to_string();
+    assert!(text.contains("You said: hello over stdio"), "{out}");
+
+    let out = client.call_tool("clite_chat", json!({"prompt": "x", "session_id": "nope"})).await;
+    assert!(out.contains("Unknown session_id"), "{out}");
+
+    let out = client.read_resource("clite://skills/catalog").await;
+    assert!(out.contains("tidy-notes"), "{out}");
+    let out =
+        client.read_prompt("clite_task", serde_json::Map::from_iter([("task".into(), json!("Do it"))])).await;
+    assert!(out.contains("Do it"), "{out}");
+    client.stop();
+}
+
+// ── HTTP, end to end ─────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn http_end_to_end_auth_and_sessions() {
+    let (_dir, paths) = home();
+    std::fs::write(paths.env_file(), format!("{TOKEN_ENV}={TOKEN}\n")).unwrap();
+    let settings = McpSettings { auth_token_env: TOKEN_ENV.into(), ..Default::default() };
+    let service = service_at(&paths, settings.clone());
+
+    // A short token is refused before anything listens.
+    let short =
+        service_at(&paths, McpSettings { auth_token_env: "CLITE_TEST_MCP_NO_TOKEN".into(), ..settings });
+    assert!(crate::http::load_token(&short).unwrap_err().contains("at least 32 characters"));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(crate::http::serve_http(service, listener));
+    let url = format!("http://127.0.0.1:{port}/mcp");
+
+    let client_dir = tempfile::tempdir().unwrap();
+    let client_paths = Paths::at(client_dir.path().join("client"));
+    client_paths.ensure().unwrap();
+    let spec = json!({"url": url, "headers": {"Authorization": format!("Bearer {TOKEN}")}, "timeout": 30});
+    let client = McpServer::new("clite", spec, &client_paths, &client_config());
+    client.start().await.unwrap();
+    assert_eq!(client.tools().len(), 3);
+    let out = client.call_tool("clite_chat", json!({"prompt": "hello over http"})).await;
+    assert!(out.contains("You said: hello over http"), "{out}");
+    let out = client.call_tool("clite_skills_search", json!({"query": "notes"})).await;
+    assert!(out.contains("tidy-notes"), "{out}");
+
+    let http = reqwest::Client::new();
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+    let post = |auth: Option<&str>| {
+        let mut request = http
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream");
+        if let Some(auth) = auth {
+            request = request.header("Authorization", auth);
+        }
+        request
+    };
+    let bearer = format!("Bearer {TOKEN}");
+
+    // Authentication.
+    let r = post(None).json(&init).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(r.headers()["www-authenticate"], "Bearer");
+    let r = post(Some("Bearer fake-test-token-not-real-but-wrong-000000")).json(&init).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+
+    // DNS rebinding protection.
+    let r = post(Some(&bearer)).header("Host", "evil.example:80").json(&init).send().await.unwrap();
+    assert_eq!(r.status(), 421);
+    let r = post(Some(&bearer)).header("Origin", "http://evil.example").json(&init).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+
+    // Sessions.
+    let r = post(Some(&bearer)).json(&init).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let session = r.headers()["mcp-session-id"].to_str().unwrap().to_string();
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["result"]["serverInfo"]["name"], "c-lite");
+    let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+    assert_eq!(post(Some(&bearer)).json(&ping).send().await.unwrap().status(), 400);
+    let r = post(Some(&bearer)).header("Mcp-Session-Id", "unknown").json(&ping).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    let r = post(Some(&bearer)).header("Mcp-Session-Id", &session).json(&ping).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    let r = post(Some(&bearer)).header("Mcp-Session-Id", &session).json(&note).send().await.unwrap();
+    assert_eq!(r.status(), 202);
+    let r = http.get(&url).header("Authorization", &bearer).send().await.unwrap();
+    assert_eq!(r.status(), 405);
+    let r = http.post(&url).header("Authorization", &bearer).body("{}").send().await.unwrap();
+    assert_eq!(r.status(), 415);
+    let r = http
+        .delete(&url)
+        .header("Authorization", &bearer)
+        .header("Mcp-Session-Id", &session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let r = post(Some(&bearer)).header("Mcp-Session-Id", &session).json(&ping).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    let r = http
+        .post(format!("http://127.0.0.1:{port}/other"))
+        .header("Authorization", &bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    client.stop();
+}

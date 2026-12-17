@@ -92,7 +92,7 @@ pub fn runtime_info(rt: &Runtime) -> RuntimeInfo {
         title: rt.title(),
         cwd: rt.cwd().display().to_string(),
         home: std::env::var("HOME").unwrap_or_default(),
-        yolo: rt.yolo(),
+        mode: rt.mode().as_str().to_string(),
         context_used: ctx.used_tokens,
         context_total: ctx.window_tokens,
         usage: rt.usage(),
@@ -522,6 +522,10 @@ impl Driver {
                         Effect::SetMouse(on) => {
                             mouse = on;
                             set_mouse(on);
+                        }
+                        Effect::CycleMode => {
+                            self.runtime.cycle_mode();
+                            let _ = self.tx.send(AppInput::Info(runtime_info(&self.runtime)));
                         }
                         Effect::Redraw => {
                             term.clear()?;

@@ -12,7 +12,9 @@ use clite_core::Usage;
 
 mod db;
 mod export;
+pub mod insights;
 mod lock;
+pub use lock::FileLock;
 pub mod memory;
 pub mod schema;
 pub mod search;
@@ -21,7 +23,7 @@ pub mod threats;
 pub use db::{ListFilter, PruneOptions, SearchOptions, SessionDb, StoredMessage, UsageTotals};
 pub use memory::{
     DEFAULT_MEMORY_CHAR_LIMIT, DEFAULT_USER_CHAR_LIMIT, ENTRY_DELIMITER, MemoryOutcome, MemoryStore,
-    MemoryTarget,
+    MemoryTarget, memory_write_guard,
 };
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

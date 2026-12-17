@@ -15,6 +15,14 @@ clite-tools = { path = "crates/clite-tools" }
 clite-state = { path = "crates/clite-state" }
 clite-agent = { path = "crates/clite-agent" }
 clite-tui = { path = "crates/clite-tui" }
+clite-rpc = { path = "crates/clite-rpc" }
+clite-server = { path = "crates/clite-server" }
+clite-gateway = { path = "crates/clite-gateway" }
+clite-ext = { path = "crates/clite-ext" }
+clite-mcp-server = { path = "crates/clite-mcp-server" }
+clite-cron = { path = "crates/clite-cron" }
+clite-memory = { path = "crates/clite-memory" }
+clite-computer = { path = "crates/clite-computer" }
 
 anyhow = "1"
 thiserror = "2"
@@ -47,6 +55,15 @@ textwrap = "0.16"
 shell-words = "1"
 pulldown-cmark = "0.12"
 similar = "2"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query", "ws"] }
+tower = { version = "0.5", features = ["util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+hmac = "0.12"
+subtle = "2"
+getrandom = "0.2"
+tokio-tungstenite = "0.29"
+include_dir = "0.7"
 
 [profile.release]
 opt-level = 3

@@ -5,6 +5,7 @@
 //! (start a turn, run a slash command, interrupt, answer a card, copy, quit). Nothing here
 //! touches the terminal or the runtime, so every behaviour is testable with plain values.
 
+pub mod agents;
 pub mod completion;
 pub mod composer;
 pub mod dialogs;
@@ -82,7 +83,8 @@ pub struct RuntimeInfo {
     pub title: String,
     pub cwd: String,
     pub home: String,
-    pub yolo: bool,
+    /// The permission mode (`PermissionMode::as_str`).
+    pub mode: String,
     pub context_used: u64,
     pub context_total: u64,
     pub usage: Usage,
@@ -159,6 +161,8 @@ pub enum Effect {
     SetMouse(bool),
     /// Repaint the whole screen (Ctrl+L).
     Redraw,
+    /// Step to the next permission mode (Shift+Tab).
+    CycleMode,
 }
 
 /// What the last frame measured: the renderer's report, so scrolling works in lines.
@@ -193,6 +197,8 @@ pub struct App {
     pub ui: UiConfig,
     pub catalog: Vec<CommandEntry>,
     pub transcript: Transcript,
+    /// The subagents of the running turn, for the agent panes.
+    pub agents: agents::Agents,
     pub composer: Composer,
     pub history: InputHistory,
     pub status: StatusState,
@@ -230,6 +236,7 @@ impl App {
         let mouse = ui.mouse;
         App {
             transcript: Transcript::new(ui.tool_progress),
+            agents: agents::Agents::default(),
             ui,
             catalog,
             composer: Composer::new(),
@@ -406,6 +413,9 @@ impl App {
     }
 
     fn set_info(&mut self, info: RuntimeInfo) {
+        if !self.info.mode.is_empty() && info.mode != self.info.mode {
+            self.flash(format!("Mode: {} (Shift+Tab to change)", mode_label(&info.mode)), Level::Info);
+        }
         let s = &mut self.status;
         s.model = info.model.clone();
         s.provider = info.provider.clone();
@@ -413,7 +423,7 @@ impl App {
         s.title = info.title.clone();
         s.cwd = info.cwd.clone();
         s.home = info.home.clone();
-        s.yolo = info.yolo;
+        s.mode = info.mode.clone();
         s.context_used = info.context_used;
         s.context_total = info.context_total;
         self.info = info;
@@ -471,6 +481,11 @@ impl App {
                 self.flash(format!("Reasoning {state} (Ctrl+T)"), Level::Info);
             }
             _ if key.is_ctrl('y') => self.copy_last(fx),
+            _ if key.is_ctrl('g') => {
+                self.agents.hidden = !self.agents.hidden;
+                let state = if self.agents.hidden { "hidden" } else { "shown" };
+                self.flash(format!("Agent panes {state} (Ctrl+G)"), Level::Info);
+            }
             _ if key.is_ctrl('l') => fx.push(Effect::Redraw),
             _ if key.is_ctrl('x') => {
                 if let Some(dropped) = self.queue.pop_front() {
@@ -495,6 +510,7 @@ impl App {
             KeyCode::Enter if m.shift || m.alt => self.newline(),
             KeyCode::Enter => self.enter(m.ctrl, fx),
             KeyCode::Tab => self.tab(),
+            KeyCode::BackTab => fx.push(Effect::CycleMode),
             KeyCode::Up | KeyCode::Down if !self.popup().is_empty() => {
                 let n = self.popup().len();
                 self.popup_selected = if key.code == KeyCode::Up {
@@ -767,6 +783,7 @@ impl App {
         self.turn_id += 1;
         self.transcript.push_user(&text);
         self.transcript.begin_turn();
+        self.agents.clear();
         self.turn = Some(Turn {
             turn_id: self.turn_id,
             started: self.now,
@@ -856,6 +873,13 @@ impl App {
             return;
         }
         if turn_id != self.turn_id {
+            // A background subagent started in an earlier turn still feeds its pane.
+            if turn_id >= self.title_floor
+                && let AgentEvent::Subagent { event: sub, payload } = &event
+                && payload.get("background").and_then(serde_json::Value::as_bool) == Some(true)
+            {
+                self.agents.apply(*sub, payload, self.now);
+            }
             return;
         }
         let now = self.now;
@@ -892,6 +916,9 @@ impl App {
                 _ => {}
             }
         }
+        if let AgentEvent::Subagent { event: sub, payload } = &event {
+            self.agents.apply(*sub, payload, now);
+        }
         self.transcript.apply(&event);
     }
 
@@ -900,6 +927,7 @@ impl App {
             return;
         }
         let Some(turn) = self.turn.take() else { return };
+        self.agents.end_turn(self.now);
         match outcome {
             Ok(o) => {
                 self.transcript.end_turn(&o.final_text, o.interrupted, o.error.as_deref());
@@ -1088,3 +1116,14 @@ pub fn default_catalog() -> Vec<CommandEntry> {
 
 #[cfg(test)]
 mod tests;
+
+/// How a permission mode reads in a flash message.
+fn mode_label(mode: &str) -> &str {
+    match mode {
+        "accept-edits" => "accept edits",
+        "plan" => "plan (read only)",
+        "auto" => "auto (reviewed)",
+        "bypass" => "bypass (nothing asked)",
+        other => other,
+    }
+}

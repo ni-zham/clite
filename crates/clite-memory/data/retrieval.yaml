@@ -1,0 +1,69 @@
+# Memory retrieval benchmark (clite eval retrieval). Documents are the kind of thing memory
+# holds: facts, preferences, decisions, past exchanges, in Indonesian and English. Each query
+# names the documents that answer it and the kind of difficulty it tests.
+documents:
+  - {id: d01, text: "Server staging memakai PostgreSQL 16 di port 6543."}
+  - {id: d02, text: "Deploys to production go through ArgoCD; never kubectl apply by hand."}
+  - {id: d03, text: "Pengguna lebih suka jawaban dalam bahasa Indonesia yang singkat."}
+  - {id: d04, text: "The invoice generator lives in services/billing/invoice.py and renders PDFs with WeasyPrint."}
+  - {id: d05, text: "Mobil kantor diparkir di basement B2, kuncinya dititipkan di resepsionis."}
+  - {id: d06, text: "Nginx ingress on the staging cluster uses the class nginx-internal and a 60 second timeout."}
+  - {id: d07, text: "Laporan keuangan bulanan dikirim ke direktur setiap tanggal 5."}
+  - {id: d08, text: "The user's daughter is allergic to peanuts; avoid recipes with nuts."}
+  - {id: d09, text: "Backup database dijalankan setiap malam pukul 02.00 ke bucket cadangan."}
+  - {id: d10, text: "Meeting with the design team moved to Thursdays at 10am."}
+  - {id: d11, text: "Kata sandi Wi-Fi tamu diganti setiap awal bulan oleh tim IT."}
+  - {id: d12, text: "The mobile app crashes on Android 14 when the camera permission is denied."}
+  - {id: d13, text: "Pengguna tinggal di Bandung dan bekerja dari rumah pada hari Senin dan Jumat."}
+  - {id: d14, text: "Prefer pnpm over npm in every JavaScript project."}
+  - {id: d15, text: "Konfigurasi Redis cache: maxmemory 512mb dengan kebijakan allkeys-lru."}
+  - {id: d16, text: "The quarterly sales report must include a chart per region."}
+  - {id: d17, text: "Anjing peliharaan pengguna bernama Bento, jadwal vaksin bulan Maret."}
+  - {id: d18, text: "Customer support tickets are triaged in Linear, not by email."}
+  - {id: d19, text: "Pembayaran listrik kantor jatuh tempo tanggal 20 setiap bulan."}
+  - {id: d20, text: "Use Celsius, metric units and 24-hour time in every answer."}
+  - {id: d21, text: "Rapat evaluasi proyek diadakan setiap Rabu sore di ruang Melati."}
+  - {id: d22, text: "The CI pipeline fails when the lockfile is out of date; run the install first."}
+  - {id: d23, text: "Pengguna sedang belajar bahasa Jepang, level JLPT N4."}
+  - {id: d24, text: "Monitoring alerts go to the #ops-alerts channel; paging is for sev1 only."}
+
+queries:
+  # exact: shares the important words
+  - {query: "port postgresql staging", relevant: [d01], kind: exact}
+  - {query: "how do we deploy to production with argocd", relevant: [d02], kind: exact}
+  - {query: "where is the invoice generator", relevant: [d04], kind: exact}
+  - {query: "jadwal backup database", relevant: [d09], kind: exact}
+  - {query: "redis maxmemory", relevant: [d15], kind: exact}
+  # affix: same root, different Indonesian/English affixes
+  - {query: "kapan laporannya dikirimkan ke direktur", relevant: [d07], kind: affix}
+  - {query: "dimana mobilnya diparkirkan", relevant: [d05], kind: affix}
+  - {query: "penggantian kata sandi wifi tamu", relevant: [d11], kind: affix}
+  - {query: "pembayarannya listrik kapan", relevant: [d19], kind: affix}
+  - {query: "deploying production manually", relevant: [d02], kind: affix}
+  - {query: "crashing camera permissions android", relevant: [d12], kind: affix}
+  # typo: misspelled words
+  - {query: "postgress stagng port", relevant: [d01], kind: typo}
+  - {query: "nginx ingres timout staging", relevant: [d06], kind: typo}
+  - {query: "konfigurasi rediss cahce", relevant: [d15], kind: typo}
+  - {query: "pnmp or npm", relevant: [d14], kind: typo}
+  - {query: "bakcup databse malam", relevant: [d09], kind: typo}
+  # synonym: different words, same meaning
+  - {query: "where is the company car parked", relevant: [d05], kind: synonym}
+  - {query: "kendaraan kantor ditaruh di mana", relevant: [d05], kind: synonym}
+  - {query: "does anyone have a nut allergy", relevant: [d08], kind: synonym}
+  - {query: "which package manager should I use for node projects", relevant: [d14], kind: synonym}
+  - {query: "when is the design sync", relevant: [d10], kind: synonym}
+  - {query: "how are support requests handled", relevant: [d18], kind: synonym}
+  - {query: "what temperature scale should answers use", relevant: [d20], kind: synonym}
+  - {query: "where do on-call notifications go", relevant: [d24], kind: synonym}
+  # crosslang: the document is in the other language
+  - {query: "which language does the user prefer for answers", relevant: [d03], kind: crosslang}
+  - {query: "monthly financial report deadline", relevant: [d07], kind: crosslang}
+  - {query: "where does the user live", relevant: [d13], kind: crosslang}
+  - {query: "what is the dog's name", relevant: [d17], kind: crosslang}
+  - {query: "when is the electricity bill due", relevant: [d19], kind: crosslang}
+  - {query: "user learning Japanese level", relevant: [d23], kind: crosslang}
+  - {query: "anak pengguna alergi apa", relevant: [d08], kind: crosslang}
+  - {query: "kapan rapat dengan tim desain", relevant: [d10], kind: crosslang}
+  - {query: "aplikasi mobile crash di android", relevant: [d12], kind: crosslang}
+  - {query: "laporan penjualan kuartalan harus berisi apa", relevant: [d16], kind: crosslang}

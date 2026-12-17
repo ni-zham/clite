@@ -9,7 +9,9 @@ license.workspace = true
 clite-core.workspace = true
 clite-providers.workspace = true
 clite-tools.workspace = true
+clite-ext.workspace = true
 clite-state.workspace = true
+clite-memory.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
@@ -25,6 +27,7 @@ uuid.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 base64.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

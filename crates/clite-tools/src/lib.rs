@@ -2,12 +2,18 @@
 //!
 //! Built-in tools (port of C-lite's `tools/builtin/*`): `read_file`, `write_file`, `patch`,
 //! `search_files`, `terminal`, `process`, `execute_code`, `todo`, `clarify`, `delegate_task`,
-//! `web_fetch`, `web_search`, `skills_list`, `skill_view`. Each one reaches the approval gate
-//! (`gate`) through `guard`.
+//! `web_fetch`, `web_search`, `skills_list`, `skill_view`, `mikrotik` (off until its toolset
+//! is enabled), the `artex_*` tools (off until the `artex` toolset is enabled), and `computer`
+//! (off until `tools.computer.enabled`). Each one reaches the approval gate (`gate`) through `guard`.
 
+pub mod artex;
+pub mod checkpoints;
 pub mod env;
+pub mod environments;
 pub mod gate;
 mod guard;
+pub mod media;
+pub mod mikrotik;
 pub mod patching;
 pub mod tools;
 pub mod toolsets;
@@ -27,7 +33,7 @@ pub use toolsets::{READ_ONLY_TOOLS, resolve_enabled, resolve_toolset, resolve_to
 /// by clite-agent.
 pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
     use tools::*;
-    vec![
+    let mut tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(file::ReadFileTool),
         Arc::new(file::WriteFileTool),
         Arc::new(file::PatchTool),
@@ -42,7 +48,19 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(web_search::WebSearchTool),
         Arc::new(skills::SkillsListTool),
         Arc::new(skills::SkillViewTool),
-    ]
+        Arc::new(messaging::SendMessageTool),
+        Arc::new(messaging::SendFileTool),
+        Arc::new(crate::media::speech::TextToSpeechTool),
+        Arc::new(crate::media::image::ImageGenerateTool),
+        Arc::new(crate::media::vision::VisionAnalyzeTool),
+        Arc::new(crate::media::browser::BrowserTool),
+        Arc::new(crate::mikrotik::MikrotikTool),
+        Arc::new(computer::ComputerTool::native()),
+        Arc::new(clite_cron::tool::CronjobTool),
+        Arc::new(clite_cron::tool::AgentTaskTool),
+    ];
+    tools.extend(crate::artex::artex_tools());
+    tools
 }
 
 /// The tools enabled by `toolsets` / `disabled_toolsets` in `config`, plus availability.
@@ -109,6 +127,7 @@ pub fn coerce_args(parameters: &Value, args: Value) -> Value {
 /// Kill every background process the tools started (call at shutdown).
 pub fn shutdown() {
     tools::process::clear();
+    environments::cleanup_all();
 }
 
 #[cfg(test)]

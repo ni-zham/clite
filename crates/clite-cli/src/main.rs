@@ -1,8 +1,16 @@
 //! `clite-rust`: the command line of C-lite (Rust).
 
+mod auth;
 mod cli;
 mod commands;
+mod cron;
+mod evals;
+mod ext;
+mod gateway;
+mod hosts;
+mod memory;
 mod repl;
+mod skills;
 
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -15,6 +23,10 @@ use cli::{ChatArgs, Cli, Command, GlobalArgs};
 
 fn main() {
     let cli = Cli::parse();
+    // The autonomous loop reaches the memory vault through clite-cron's opener.
+    clite_cron::memory::install_memory(clite_memory::cron_link::cron_memory_opener(Some(
+        std::sync::Arc::new(clite_tools::gate::redact),
+    )));
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -29,6 +41,7 @@ fn main() {
     });
     // Background tool processes (terminal sessions) die with us.
     clite_tools::shutdown();
+    clite_ext::mcp::shutdown_mcp_servers();
     runtime.shutdown_timeout(std::time::Duration::from_millis(200));
     std::process::exit(code);
 }
@@ -76,16 +89,215 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         _ => {}
     }
     let config = config?;
+    skills::sync_bundled(&paths);
+    let session = matches!(
+        cli.command,
+        None | Some(Command::Chat(_))
+            | Some(Command::Rpc { .. })
+            | Some(Command::Serve { action: None, .. })
+            | Some(Command::Gateway { .. })
+            | Some(Command::Dashboard { .. })
+    );
+    if session {
+        let cwd = global.cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+        clite_ext::skills::curator::run_maintenance(&paths, &config, &cwd, None);
+    }
     match cli.command {
         Some(Command::Sessions(action)) => commands::sessions(&paths, action),
         Some(Command::Model { name }) => commands::model(&paths, &config, &global, name),
         Some(Command::Providers) => Ok(commands::providers(&paths, &config)),
+        Some(Command::Auth { action }) => auth::command(&paths, &config, action).await,
         Some(Command::Chat(args)) => chat(paths, config, &global, args, false).await,
+        Some(Command::Rpc { platform }) => {
+            let mut factory = clite_rpc::hub::DefaultFactory::new(paths.clone());
+            factory.provider = global.provider.clone();
+            factory.max_turns = global.max_turns;
+            let hub = clite_rpc::Hub::new(
+                std::sync::Arc::new(factory),
+                clite_rpc::HubOptions::from_config(&config),
+            );
+            let platform = platform
+                .or_else(|| std::env::var("CLITE_RPC_PLATFORM").ok().filter(|p| !p.is_empty()))
+                .unwrap_or_else(|| "tui".into());
+            clite_rpc::stdio::serve(hub, &platform, tokio::io::stdin(), tokio::io::stdout()).await?;
+            Ok(0)
+        }
+        Some(Command::Acp) => {
+            let mut factory = clite_rpc::hub::DefaultFactory::new(paths.clone());
+            factory.provider = global.provider.clone();
+            factory.max_turns = global.max_turns;
+            clite_rpc::acp::serve(std::sync::Arc::new(factory), tokio::io::stdin(), tokio::io::stdout())
+                .await?;
+            Ok(0)
+        }
+        Some(Command::Serve { action: Some(cli::ServeAction::Token { action }), .. }) => {
+            Ok(serve_tokens(&paths, action))
+        }
+        Some(Command::Serve { options, action: None }) => serve(paths, config, &global, options, false).await,
+        Some(Command::Gateway { action }) => {
+            gateway::command(paths, config, &global, action.unwrap_or(cli::GatewayAction::Run { drain: 60 }))
+                .await
+        }
+        Some(Command::Hosts { action }) => Ok(hosts::command(&paths, &config, action).await),
+        Some(Command::Cron { action }) => {
+            cron::command(paths, config, &global, action.unwrap_or(cli::CronCommand::List)).await
+        }
+        Some(Command::Goals { action }) => {
+            Ok(cron::goals(&paths, &config, action.unwrap_or(cli::GoalsCommand::List)))
+        }
+        Some(Command::Dashboard { options, no_open }) => {
+            serve(paths, config, &global, options, !no_open).await
+        }
+        Some(Command::Mikrotik { action }) => Ok(mikrotik(&paths, &config, action).await),
         None => {
             let args = ChatArgs { query: cli.query, ..ChatArgs::default() };
             chat(paths, config, &global, args, true).await
         }
+        Some(Command::Mcp { action }) => ext::mcp(&paths, config, &global, action).await,
+        Some(Command::Plugins { action }) => ext::plugins(&paths, &config, &global, action).await,
+        Some(Command::Hooks { action }) => ext::hooks(&paths, &config, action),
+        Some(Command::Skills { action }) => Ok(skills::skills(&paths, &config, &global, action).await),
+        Some(Command::Memory { action }) => Ok(memory::command(&paths, &config, action).await),
+        Some(Command::Insights { days, json }) => Ok(memory::insights(&paths, days, json)),
+        Some(Command::Eval { action }) => Ok(evals::eval(&paths, &global, action).await),
+        Some(Command::Evolve { action }) => Ok(evals::evolve(&paths, &config, &global, action).await),
         Some(Command::Doctor) | Some(Command::Config { .. }) => unreachable!("handled above"),
+    }
+}
+
+/// `clite-rust mikrotik list|test`.
+async fn mikrotik(paths: &Paths, config: &Config, action: Option<cli::MikrotikAction>) -> i32 {
+    match action.unwrap_or(cli::MikrotikAction::List) {
+        cli::MikrotikAction::List => {
+            let lines = clite_tools::mikrotik::describe_routers(paths, config);
+            if lines.is_empty() {
+                println!(
+                    "No routers are configured (mikrotik.routers in {}).",
+                    paths.config_file().display()
+                );
+            }
+            for line in lines {
+                println!("{line}");
+            }
+            if !config.get_list("toolsets").iter().any(|t| t == "mikrotik" || t == "all" || t == "*") {
+                println!(
+                    "The mikrotik toolset is not enabled; add it to `toolsets` to let the agent use it."
+                );
+            }
+            0
+        }
+        cli::MikrotikAction::Test { router } => {
+            match clite_tools::mikrotik::test_router(paths, config, router.as_deref()).await {
+                Ok(report) => {
+                    println!("{report}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("clite-rust: {e}");
+                    1
+                }
+            }
+        }
+    }
+}
+
+/// `clite-rust serve` and `clite-rust dashboard`.
+async fn serve(
+    paths: Paths,
+    config: Config,
+    global: &cli::GlobalArgs,
+    args: cli::ServeArgs,
+    open_browser: bool,
+) -> anyhow::Result<i32> {
+    let args_gateway = args.gateway;
+    let mut factory = clite_rpc::hub::DefaultFactory::new(paths.clone());
+    factory.provider = global.provider.clone();
+    factory.max_turns = global.max_turns;
+    let hub = clite_rpc::Hub::new(std::sync::Arc::new(factory), clite_rpc::HubOptions::from_config(&config));
+    let configured_host = config.get_str("server.host");
+    let options = clite_server::ServeOptions {
+        host: args.host.unwrap_or(if configured_host.is_empty() {
+            "127.0.0.1".into()
+        } else {
+            configured_host
+        }),
+        port: args.port.unwrap_or_else(|| config.get_u64("server.port").unwrap_or(0) as u16),
+        tls_cert: args.tls_cert,
+        tls_key: args.tls_key,
+        insecure: args.insecure,
+        open_browser,
+        ..clite_server::ServeOptions::default()
+    };
+    if !args_gateway {
+        return clite_server::serve(hub, options).await;
+    }
+    let stop = tokio_util::sync::CancellationToken::new();
+    let gateway = tokio::spawn(gateway::run_in_process(paths.clone(), global.clone(), stop.clone()));
+    let code = clite_server::serve(hub, options).await;
+    stop.cancel();
+    if let Ok(Err(e)) = gateway.await {
+        eprintln!("clite-rust: gateway: {e:#}");
+    }
+    code
+}
+
+/// `clite-rust serve token create|list|revoke`.
+fn serve_tokens(paths: &Paths, action: cli::TokenAction) -> i32 {
+    let store = clite_server::TokenStore::for_home(&paths.home);
+    let when = |t: f64| {
+        chrono::DateTime::from_timestamp(t as i64, 0)
+            .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_default()
+    };
+    match action {
+        cli::TokenAction::Create { name, days } => match store.create(&name, days) {
+            Ok((record, secret)) => {
+                // The only time the value is shown: it is stored as a hash.
+                println!(
+                    "Token '{}' created. Copy it now; it is not stored and cannot be shown again.",
+                    record.name
+                );
+                println!("{secret}");
+                if let Some(at) = record.expires_at {
+                    println!("It expires {}.", when(at));
+                }
+                0
+            }
+            Err(e) => {
+                println!("{e}");
+                1
+            }
+        },
+        cli::TokenAction::List => {
+            let records = store.list();
+            if records.is_empty() {
+                println!("No named tokens. Create one with `clite-rust serve token create <name>`.");
+            }
+            for r in records {
+                let expires = r.expires_at.map(when).unwrap_or_else(|| "never".into());
+                let used = r.last_used_at.map(when).unwrap_or_else(|| "never".into());
+                let state = if r.expired() { "expired" } else { "active" };
+                println!("{:<24} {state:<8} expires: {expires:<20} last used: {used}", r.name);
+            }
+            0
+        }
+        cli::TokenAction::Revoke { name } => match store.revoke(&name) {
+            Ok(true) => {
+                println!(
+                    "Revoked '{}'. A client already connected with it is cut off on its next message.",
+                    name.trim()
+                );
+                0
+            }
+            Ok(false) => {
+                println!("No token named '{}'.", name.trim());
+                1
+            }
+            Err(e) => {
+                println!("{e}");
+                1
+            }
+        },
     }
 }
 
@@ -124,6 +336,7 @@ fn runtime_options(
         toolsets: global.toolset_list(),
         cwd,
         yolo: global.yolo,
+        mode: global.permission_mode,
         resume,
         max_turns: global.max_turns,
     })
@@ -201,6 +414,15 @@ mod tests {
     }
 
     #[test]
+    fn permission_flags() {
+        let cli = parse(&["--dangerously-skip-approvals"]);
+        assert!(cli.global.yolo);
+        let cli = parse(&["chat", "--permission-mode", "plan"]);
+        assert_eq!(cli.global.permission_mode, Some(clite_core::PermissionMode::Plan));
+        assert!(Cli::try_parse_from(["clite-rust", "--permission-mode", "bypass"]).is_err());
+    }
+
+    #[test]
     fn default_command_takes_a_query_and_continue() {
         let cli = parse(&["-q", "what time is it"]);
         assert!(cli.command.is_none());
@@ -271,6 +493,21 @@ mod tests {
     }
 
     #[test]
+    fn mikrotik_commands() {
+        assert!(matches!(parse(&["mikrotik"]).command, Some(Command::Mikrotik { action: None })));
+        assert!(matches!(
+            parse(&["mikrotik", "list"]).command,
+            Some(Command::Mikrotik { action: Some(cli::MikrotikAction::List) })
+        ));
+        match parse(&["mikrotik", "test", "office"]).command {
+            Some(Command::Mikrotik { action: Some(cli::MikrotikAction::Test { router }) }) => {
+                assert_eq!(router.as_deref(), Some("office"))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn provider_model_shorthand() {
         let g = GlobalArgs { model: Some("anthropic:claude-x".into()), ..GlobalArgs::default() };
         assert_eq!(
@@ -301,5 +538,79 @@ mod tests {
     fn version_flag() {
         let err = Cli::try_parse_from(["clite-rust", "--version"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+    }
+
+    #[test]
+    fn extension_commands_parse() {
+        use crate::ext::{HooksAction, McpAction, PluginsAction};
+        assert!(matches!(parse(&["mcp"]).command, Some(Command::Mcp { action: None })));
+        match parse(&[
+            "mcp",
+            "add",
+            "files",
+            "--command",
+            "npx",
+            "--args",
+            "-y server /notes",
+            "--header",
+            "A=b",
+            "--env",
+            "TOKEN=${TOKEN}",
+        ])
+        .command
+        {
+            Some(Command::Mcp { action: Some(McpAction::Add { name, command, args, header, env, .. }) }) => {
+                assert_eq!(name, "files");
+                assert_eq!(command.as_deref(), Some("npx"));
+                assert_eq!(crate::ext::split_args(&args), ["-y", "server", "/notes"]);
+                assert_eq!(crate::ext::parse_headers(&header).unwrap()["A"], "b");
+                assert_eq!(crate::ext::parse_env(&env).unwrap()["TOKEN"], "${TOKEN}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(crate::ext::parse_headers(&["novalue".into()]).is_err());
+        assert!(crate::ext::parse_env(&["novalue".into()]).is_err());
+        match parse(&["--cwd", "/tmp", "mcp", "serve", "--transport", "http", "--port", "9000"]) {
+            Cli {
+                command: Some(Command::Mcp { action: Some(McpAction::Serve { transport, port, .. }) }),
+                global,
+                ..
+            } => {
+                assert_eq!((transport.as_deref(), port), (Some("http"), Some(9000)));
+                assert_eq!(global.cwd.as_deref(), Some(std::path::Path::new("/tmp")));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(Cli::try_parse_from(["clite-rust", "mcp", "serve", "--transport", "ws"]).is_err());
+        assert!(matches!(
+            parse(&["mcp", "test", "x", "--json"]).command,
+            Some(Command::Mcp { action: Some(McpAction::Test { json: true, .. }) })
+        ));
+        assert!(matches!(
+            parse(&["plugins", "enable", "demo"]).command,
+            Some(Command::Plugins { action: Some(PluginsAction::Enable { .. }) })
+        ));
+        assert!(matches!(
+            parse(&["plugins", "new", "demo", "--dir", "/tmp"]).command,
+            Some(Command::Plugins { action: Some(PluginsAction::New { .. }) })
+        ));
+        assert!(matches!(
+            parse(&["hooks", "approve", "--yes"]).command,
+            Some(Command::Hooks { action: Some(HooksAction::Approve { yes: true }) })
+        ));
+        assert!(matches!(
+            parse(&["hooks", "revoke", "--all"]).command,
+            Some(Command::Hooks { action: Some(HooksAction::Revoke { all: true, hook_command: None }) })
+        ));
+        match parse(&["hooks", "test", "pre_tool_call"]).command {
+            Some(Command::Hooks { action: Some(HooksAction::Test { tool, input, .. }) }) => {
+                assert_eq!(tool, "terminal");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&input).unwrap()["command"],
+                    "echo hello"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

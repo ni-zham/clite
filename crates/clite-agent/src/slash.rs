@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use clite_core::{Message, Role};
+use clite_core::{Message, PermissionMode, Role};
 use clite_state::MemoryTarget;
 use serde_json::{Value, json};
 
@@ -41,8 +41,11 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
     cmd("pin", &[], "", "Mark this session so it is never pruned", false),
     cmd("archive", &[], "", "Hide this session from the session list", false),
     cmd("compress", &[], "[focus]", "Summarise older turns to free context", false),
+    cmd("rollback", &[], "[turns]", "Undo the files the agent changed in the last turn(s)", false),
+    cmd("checkpoints", &[], "", "List the file checkpoints kept for this session", false),
     cmd("stop", &[], "", "Interrupt the running turn", true),
     cmd("steer", &[], "<text>", "Guide the running turn without interrupting it", true),
+    cmd("goal", &["goals"], "[target | stop]", "Keep working until a target is met", true),
     cmd("quit", &["exit", "q"], "", "Exit", true),
     cmd("clear", &[], "", "Clear the screen", true),
     // Configuration
@@ -55,9 +58,17 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
         "Show or set the reasoning effort",
         false,
     ),
-    cmd("yolo", &[], "", "Toggle command approval for this session", false),
+    cmd("yolo", &[], "", "Bypass needs the start flag; see /mode", false),
+    cmd(
+        "mode",
+        &["permissions"],
+        "[normal|accept-edits|plan|auto]",
+        "Show or switch the permission mode (Shift+Tab cycles)",
+        true,
+    ),
     cmd("config", &[], "[key]", "Show a setting or the config file path", false),
     cmd("profile", &[], "", "Show the active profile and list the others", false),
+    cmd("reload", &[], "", "Reload config and plugins", false),
     cmd(
         "verbose",
         &["tool_progress"],
@@ -68,11 +79,16 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
     // Tools & Skills
     cmd("skills", &[], "[filter]", "List skills", false),
     cmd("memory", &[], "", "Show what is in persistent memory", false),
+    cmd("hosts", &[], "", "List the machines the terminal can reach over SSH", false),
+    cmd("plugins", &[], "", "List plugins and their status", false),
+    cmd("hooks", &[], "", "List shell hooks and which await approval", false),
+    cmd("mcp", &[], "[name]", "Show the status of the MCP servers", false),
     // Info
     cmd("help", &["?"], "", "List commands", true),
     cmd("status", &[], "", "Show model, session and context usage", true),
     cmd("context", &[], "", "Break down the context window: prompt tiers, tools, history", false),
     cmd("usage", &[], "", "Show token usage for this session", true),
+    cmd("insights", &[], "[days]", "Show usage insights, tokens and costs", false),
     cmd("tasks", &[], "", "Show this session's todo list", true),
     cmd("copy", &[], "", "Copy the last answer to the clipboard", false),
     cmd("debug", &[], "", "Show prompt and context internals", false),
@@ -80,9 +96,11 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
 
 fn category(name: &str) -> &'static str {
     match name {
-        "model" | "provider" | "reasoning" | "yolo" | "config" | "profile" | "verbose" => "Configuration",
-        "skills" | "memory" => "Tools & Skills",
-        "help" | "status" | "context" | "usage" | "tasks" | "copy" | "debug" => "Info",
+        "model" | "provider" | "reasoning" | "mode" | "config" | "profile" | "verbose" | "reload" => {
+            "Configuration"
+        }
+        "skills" | "memory" | "plugins" | "hooks" | "mcp" | "hosts" => "Tools & Skills",
+        "help" | "status" | "context" | "usage" | "insights" | "tasks" | "copy" | "debug" => "Info",
         _ => "Session",
     }
 }
@@ -149,6 +167,11 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
         return err("Not a command.");
     }
     let Some(command) = resolve(&name) else {
+        if !rt.is_busy()
+            && let Some(result) = crate::ext::run_mcp_prompt(rt, &name, &args).await
+        {
+            return result;
+        }
         return err(format!("Unknown command: /{name}. Type /help to list commands."));
     };
     if rt.is_busy() && !command.busy_allowed {
@@ -175,24 +198,34 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
         "archive" => handle_flag(rt, false),
         "compress" => handle_compress(rt, args).await,
         "stop" => handle_stop(rt),
+        "rollback" => handle_rollback(rt, args),
+        "checkpoints" => handle_checkpoints(rt),
+        "goal" => handle_goal(rt, args),
         "quit" => with_action("Goodbye.", SlashAction::Quit),
         "clear" => with_action("", SlashAction::Clear),
         "model" => handle_model(rt, args),
         "provider" => handle_provider(rt),
         "reasoning" => handle_reasoning(rt, args),
-        "yolo" => handle_yolo(rt),
+        "mode" => handle_mode(rt, args),
         "config" => handle_config(rt, args),
         "profile" => handle_profile(rt),
         "verbose" => handle_verbose(rt, args),
         "skills" => handle_skills(rt, args),
         "memory" => handle_memory(rt),
+        "hosts" => handle_hosts(rt),
+        "plugins" => crate::ext::handle_plugins(rt),
+        "hooks" => crate::ext::handle_hooks(rt),
+        "mcp" => crate::ext::handle_mcp(rt, args),
+        "reload" => crate::ext::handle_reload(rt),
         "help" => handle_help(),
         "status" => handle_status(rt),
         "context" => handle_context(rt),
         "usage" => handle_usage(rt),
+        "insights" => handle_insights(rt, args),
         "tasks" => handle_tasks(rt),
         "copy" => handle_copy(rt),
         "debug" => handle_debug(rt),
+        "yolo" => err(crate::runtime::BYPASS_NEEDS_FLAG),
         other => err(format!("Unknown command: /{other}. Type /help to list commands.")),
     }
 }
@@ -201,6 +234,11 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
 
 fn handle_new(rt: &Runtime) -> SlashResult {
     rt.pending_images.lock().unwrap().clear();
+    crate::ext::fire_detached(
+        &rt.paths().home,
+        "on_session_reset",
+        vec![("session_id", json!(rt.session_id())), ("platform", json!(rt.platform()))],
+    );
     let agent = rt.replace_agent(None);
     SlashResult {
         text: "Started a new session.".into(),
@@ -559,6 +597,141 @@ fn handle_stop(rt: &Runtime) -> SlashResult {
     with_action("Stopping…", SlashAction::Stop)
 }
 
+/// What `/rollback` and `/checkpoints` answer when nothing is stored.
+pub const NO_CHECKPOINTS: &str = "No file checkpoints for this session. Only write_file and patch are \
+recorded; a file changed by a terminal command is not.";
+
+fn handle_rollback(rt: &Runtime, args: &str) -> SlashResult {
+    let args = args.trim();
+    let turns = if args.is_empty() {
+        1
+    } else {
+        match args.parse::<usize>() {
+            Ok(0) => return err("turns must be 1 or more."),
+            Ok(n) => n,
+            Err(_) => {
+                return err(
+                    "Usage: /rollback [turns]. /rollback undoes the last turn; /rollback 3 undoes the \
+                            last three. /checkpoints lists them.",
+                );
+            }
+        }
+    };
+    let result = clite_tools::checkpoints::rollback(&rt.paths(), &rt.session_id(), turns, &rt.config());
+    if result.is_empty() {
+        return ok(NO_CHECKPOINTS);
+    }
+    SlashResult {
+        text: result.summary(),
+        data: json!({
+            "turns": result.restored_groups, "restored": result.restored, "removed": result.removed,
+            "skipped": result.skipped.iter().map(|(p, r)| json!({"path": p, "reason": r})).collect::<Vec<_>>(),
+        }),
+        ..Default::default()
+    }
+}
+
+fn handle_checkpoints(rt: &Runtime) -> SlashResult {
+    let groups = clite_tools::checkpoints::list(&rt.paths(), &rt.session_id());
+    if groups.is_empty() {
+        return ok(NO_CHECKPOINTS);
+    }
+    let mut lines = Vec::new();
+    for group in &groups {
+        let n = group.changes.len();
+        lines.push(format!(
+            "turn {}  {}  {n} file{}",
+            group.turn,
+            when(group.created_at),
+            if n == 1 { "" } else { "s" }
+        ));
+        lines.extend(group.changes.iter().map(|c| format!("  {:<8} {}", c.kind, c.shown())));
+    }
+    lines.push("Undo the last turn with /rollback, or the last N with /rollback N.".into());
+    SlashResult {
+        text: lines.join("\n"),
+        data: serde_json::to_value(&groups).unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+/// What `/goal add|list|pause ...` answers: Python's long-term goals are a cron feature.
+pub const LONG_TERM_GOALS_LATER: &str = "Long-term goals that are reviewed on a schedule come with \
+the autonomy port. In this session, /goal <target> keeps working until the target is met.";
+
+fn handle_goal(rt: &Runtime, args: &str) -> SlashResult {
+    let args = args.trim();
+    // Keywords count only on their own, so "/goal stop the flaky test" is a target. Python's
+    // long-term goal commands take at most an id after the word.
+    let words: Vec<String> = args.split_whitespace().map(str::to_ascii_lowercase).collect();
+    let keyword = match words.as_slice() {
+        [] => "",
+        [word] => word.as_str(),
+        [word, _id] if matches!(word.as_str(), "show" | "pause" | "resume" | "done" | "remove") => {
+            if word == "show" { "list" } else { word.as_str() }
+        }
+        _ => "\u{0}",
+    };
+    match keyword {
+        "" | "status" | "show" => {
+            let Some(goal) = rt.goal() else {
+                return ok("No goal set. /goal <target> keeps working until the target is met; \
+                           Esc or /goal stop ends it.");
+            };
+            let limits = crate::goal::GoalLimits::from_config(&rt.config());
+            let mut text = format!("Goal: {}\nTurns: {} of {}", goal.target, goal.steps, limits.max_turns);
+            let tokens = goal.usage.total_tokens();
+            if limits.max_tokens > 0 {
+                text.push_str(&format!(
+                    "\nTokens: {} of {}",
+                    thousands(tokens),
+                    thousands(limits.max_tokens)
+                ));
+            } else {
+                text.push_str(&format!("\nTokens: {}", thousands(tokens)));
+            }
+            if let Some(question) = &goal.blocked {
+                text.push_str(&format!("\nWaiting on you: {question}"));
+            } else if !goal.missing.is_empty() {
+                text.push_str(&format!("\nStill missing: {}", goal.missing));
+            }
+            SlashResult {
+                text,
+                data: json!({
+                    "target": goal.target, "turns": goal.steps, "max_turns": limits.max_turns,
+                    "tokens": tokens, "max_tokens": limits.max_tokens,
+                    "blocked": goal.blocked, "missing": goal.missing,
+                }),
+                ..Default::default()
+            }
+        }
+        "stop" | "clear" | "cancel" | "off" => match rt.end_goal() {
+            Some(goal) if rt.is_busy() => ok(format!(
+                "Goal cleared after {} turn{}. The turn that is running finishes; no more follow.",
+                goal.steps,
+                if goal.steps == 1 { "" } else { "s" }
+            )),
+            Some(_) => ok("Goal cleared."),
+            None => ok("No goal set."),
+        },
+        "list" | "pause" | "resume" | "done" | "remove" => err(LONG_TERM_GOALS_LATER),
+        _ => {
+            if rt.is_busy() {
+                return err("A turn is running. Wait for it, or /stop it, then set the goal.");
+            }
+            rt.set_goal(args);
+            let limits = crate::goal::GoalLimits::from_config(&rt.config());
+            with_action(
+                format!(
+                    "Goal set. I'll keep working until it is met (at most {} turns); Esc or /goal stop ends it.",
+                    limits.max_turns
+                ),
+                SlashAction::Submit(args.to_string()),
+            )
+        }
+    }
+}
+
 // ── configuration ────────────────────────────────────────────────────────────────────────
 
 fn handle_model(rt: &Runtime, args: &str) -> SlashResult {
@@ -720,16 +893,37 @@ fn handle_reasoning(rt: &Runtime, args: &str) -> SlashResult {
     ))
 }
 
-fn handle_yolo(rt: &Runtime) -> SlashResult {
-    let agent = rt.agent();
-    let on = !agent.yolo();
-    agent.set_yolo(on);
-    let text = if on {
-        "Approvals are OFF for this session: commands run without asking. /yolo turns them back on."
-    } else {
-        "Approvals are back on."
+fn handle_mode(rt: &Runtime, args: &str) -> SlashResult {
+    let wanted = args.trim();
+    if wanted.is_empty() {
+        let mode = rt.mode();
+        let mut text = format!("Permission mode: {}.", mode.label());
+        text.push_str(" Modes: normal, accept-edits, plan, auto");
+        if rt.bypass_allowed() {
+            text.push_str(", bypass");
+        }
+        text.push_str(". Shift+Tab cycles them; /mode <name> picks one.");
+        return SlashResult {
+            text,
+            data: json!({"mode": mode.as_str(), "bypass_allowed": rt.bypass_allowed()}),
+            ..Default::default()
+        };
+    }
+    let parsed = match wanted.to_ascii_lowercase().as_str() {
+        "bypass" | "off" | "yolo" => Some(PermissionMode::Bypass),
+        other => PermissionMode::parse(other),
     };
-    SlashResult { text: text.into(), data: json!({"yolo": on}), ..Default::default() }
+    let Some(mode) = parsed else {
+        return err(format!("Unknown mode {wanted:?}. Choose normal, accept-edits, plan or auto."));
+    };
+    match rt.set_mode(mode) {
+        Ok(mode) => SlashResult {
+            text: format!("Permission mode: {}.", mode.label()),
+            data: json!({"mode": mode.as_str(), "bypass_allowed": rt.bypass_allowed()}),
+            ..Default::default()
+        },
+        Err(message) => err(message),
+    }
 }
 
 fn handle_config(rt: &Runtime, args: &str) -> SlashResult {
@@ -838,6 +1032,23 @@ fn handle_skills(rt: &Runtime, args: &str) -> SlashResult {
     SlashResult { text: lines.join("\n"), data, ..Default::default() }
 }
 
+/// `/hosts`: the `hosts:` inventory the terminal's `host` argument reaches.
+fn handle_hosts(rt: &Runtime) -> SlashResult {
+    let config = rt.config();
+    let backend = clite_tools::environments::backend(&config);
+    let described = clite_tools::environments::describe(&config);
+    let text = if described.is_empty() {
+        format!(
+            "Terminal backend: {backend}\nNo hosts configured. Add them under `hosts:` in config.yaml, for example:\n  \
+             hosts:\n    vm-db: {{address: vm-db, user: deploy, role: database}}"
+        )
+    } else {
+        format!("Terminal backend: {backend}\nHosts the terminal can reach over SSH:\n{described}")
+    };
+    let names = clite_tools::environments::hosts::names(&config);
+    SlashResult { text, data: json!({"backend": backend, "hosts": names}), ..Default::default() }
+}
+
 fn handle_memory(rt: &Runtime) -> SlashResult {
     let agent = rt.agent();
     let manager = &agent.memory;
@@ -850,6 +1061,17 @@ fn handle_memory(rt: &Runtime) -> SlashResult {
         let used = entries.join("\n§\n").chars().count();
         lines.push(format!("{label}: {} entries, {used}/{} chars", entries.len(), api.limit(target)));
         lines.extend(entries.iter().map(|e| format!("  - {}", clip(e, 110))));
+    }
+    if let Some(vault) = manager.vault() {
+        let counts = vault.counts();
+        let active: Vec<String> = counts
+            .iter()
+            .filter_map(|(k, v)| k.strip_suffix(":active").map(|kind| format!("{kind} {v}")))
+            .collect();
+        lines.push(format!(
+            "Vault (long-term memory): {}",
+            if active.is_empty() { "empty".to_string() } else { active.join(", ") }
+        ));
     }
     ok(lines.join("\n"))
 }
@@ -895,7 +1117,7 @@ fn status_info(rt: &Runtime) -> Value {
         "provider": route.provider,
         "cwd": rt.cwd().display().to_string(),
         "busy": agent.is_busy(),
-        "yolo": agent.yolo(),
+        "mode": rt.mode().as_str(),
         "message_count": agent.message_count(),
         "tools": tools,
         "toolsets": rt.config().get_list("toolsets"),
@@ -940,12 +1162,16 @@ fn handle_status(rt: &Runtime) -> SlashResult {
         ),
         format!("Folder:   {}", s("cwd")),
         format!(
-            "State:    {}{}",
+            "State:    {}; mode {}",
             if info["busy"].as_bool().unwrap_or(false) { "working" } else { "idle" },
-            if info["yolo"].as_bool().unwrap_or(false) { "; approvals OFF" } else { "" }
+            rt.mode().label()
         ),
     ];
-    SlashResult { text: lines.join("\n"), data: info, ..Default::default() }
+    let mut text = lines.join("\n");
+    if let Some(goal) = rt.goal() {
+        text.push_str(&format!("\nGoal:     {} ({} turns so far)", clip(&goal.target, 80), goal.steps));
+    }
+    SlashResult { text, data: info, ..Default::default() }
 }
 
 fn handle_context(rt: &Runtime) -> SlashResult {
@@ -1013,6 +1239,20 @@ fn handle_context(rt: &Runtime) -> SlashResult {
     }
 }
 
+fn handle_insights(rt: &Runtime, args: &str) -> SlashResult {
+    let days = match args.trim() {
+        "" => 30,
+        text => match text.parse::<i64>() {
+            Ok(n) => n.max(1),
+            Err(_) => return ok(format!("Invalid days argument: {text:?}. Expected an integer.")),
+        },
+    };
+    match clite_state::SessionDb::open(&rt.paths().state_db()).and_then(|db| db.insights(days)) {
+        Ok(data) => ok(clite_state::insights::format_insights(&data)),
+        Err(e) => ok(format!("Database not available: {e}")),
+    }
+}
+
 fn handle_usage(rt: &Runtime) -> SlashResult {
     let usage = rt.usage();
     let mut lines = vec![
@@ -1029,17 +1269,18 @@ fn handle_usage(rt: &Runtime) -> SlashResult {
             }
         ),
     ];
+    lines.push(format!("Model calls:        {} over the life of this session", rt.api_call_total()));
     if usage.prompt_tokens() > 0 {
         lines.push(format!(
             "Cache hit rate:     {}% of prompt tokens",
             (usage.cache_read_tokens as f64 * 100.0 / usage.prompt_tokens() as f64).round()
         ));
     }
-    SlashResult {
-        text: lines.join("\n"),
-        data: serde_json::to_value(usage).unwrap_or(Value::Null),
-        ..Default::default()
-    }
+    let cost = rt.cost_usd();
+    lines.push(format!("Estimated cost:     {}", clite_providers::format_cost(cost)));
+    let mut data = serde_json::to_value(usage).unwrap_or(Value::Null);
+    data["estimated_cost_usd"] = json!(cost);
+    SlashResult { text: lines.join("\n"), data, ..Default::default() }
 }
 
 fn handle_tasks(rt: &Runtime) -> SlashResult {

@@ -1,0 +1,175 @@
+//! The permission modes: plan refuses changes, accept-edits lets workspace edits through, auto
+//! hands risky actions to a reviewer, bypass asks nothing.
+
+use std::sync::{Arc, Mutex};
+
+use clite_core::{
+    ActionReviewer, ApprovalChoice, Approver, PermissionMode, ReviewRequest, ReviewVerdict, ToolContext,
+    async_trait,
+};
+
+use super::{Fake, World};
+use crate::gate::check_file_write;
+
+struct FakeReviewer {
+    verdict: ReviewVerdict,
+    seen: Mutex<Vec<ReviewRequest>>,
+}
+
+impl FakeReviewer {
+    fn new(verdict: ReviewVerdict) -> Arc<FakeReviewer> {
+        Arc::new(FakeReviewer { verdict, seen: Mutex::new(Vec::new()) })
+    }
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().iter().map(|r| r.action.clone()).collect()
+    }
+}
+
+#[async_trait]
+impl ActionReviewer for FakeReviewer {
+    async fn review(&self, request: ReviewRequest) -> ReviewVerdict {
+        self.seen.lock().unwrap().push(request);
+        self.verdict.clone()
+    }
+}
+
+fn ctx(world: &World, mode: PermissionMode, fake: &Arc<Fake>) -> ToolContext {
+    let mut ctx = world.ctx("cli", "on", fake.clone() as Arc<dyn Approver>);
+    ctx.mode = mode;
+    ctx
+}
+
+fn auto(world: &World, fake: &Arc<Fake>, reviewer: &Arc<FakeReviewer>) -> ToolContext {
+    let mut ctx = ctx(world, PermissionMode::Auto, fake);
+    ctx.reviewer = Some(reviewer.clone() as Arc<dyn ActionReviewer>);
+    ctx
+}
+
+#[tokio::test]
+async fn plan_mode_runs_reads_and_refuses_changes() {
+    let world = World::new();
+    let fake = Fake::answering(ApprovalChoice::Once);
+    let ctx = ctx(&world, PermissionMode::Plan, &fake);
+    for command in ["ls -la", "git status && git log --oneline | head", "rg TODO src", "cat Cargo.toml"] {
+        let decision = world.check(command, false, &ctx).await;
+        assert!(decision.approved, "{command}: {}", decision.reason);
+    }
+    for command in ["touch x", "rm -rf build", "echo hi > out.txt", "git commit -m x", "cargo build"] {
+        let decision = world.check(command, false, &ctx).await;
+        assert!(!decision.approved && decision.choice == "plan", "{command}");
+    }
+    assert!(!world.check("print(1)", true, &ctx).await.approved);
+    let mut file_ctx = ctx.clone();
+    file_ctx.cwd = world.user_home.join("project");
+    let decision = check_file_write(&world.user_home.join("project/a.txt"), &file_ctx).await;
+    assert!(!decision.approved && decision.choice == "plan");
+    assert!(fake.asked().is_empty());
+}
+
+#[tokio::test]
+async fn auto_mode_lets_the_reviewer_decide() {
+    let world = World::new();
+    let fake = Fake::answering(ApprovalChoice::Deny);
+
+    let allow = FakeReviewer::new(ReviewVerdict::Allow);
+    let decision = world.check("rm -rf build", false, &auto(&world, &fake, &allow)).await;
+    assert!(decision.approved && decision.choice == "reviewed", "{}", decision.reason);
+    assert_eq!(allow.seen(), vec!["rm -rf build"]);
+
+    let block = FakeReviewer::new(ReviewVerdict::Block("deletes the user's work".into()));
+    let decision = world.check("rm -rf src", false, &auto(&world, &fake, &block)).await;
+    assert!(!decision.approved && decision.choice == "blocked");
+    assert!(decision.reason.contains("deletes the user's work"), "{}", decision.reason);
+    assert!(fake.asked().is_empty(), "the user is not asked when the reviewer decides");
+
+    // Unsure: the user decides.
+    let unsure = FakeReviewer::new(ReviewVerdict::Unsure);
+    let decision = world.check("rm -rf dist", false, &auto(&world, &fake, &unsure)).await;
+    assert!(!decision.approved && decision.choice == "deny");
+    assert_eq!(fake.asked(), vec!["rm -rf dist"]);
+
+    // Safe commands never reach the reviewer.
+    assert!(world.check("ls", false, &auto(&world, &fake, &allow)).await.approved);
+    assert_eq!(allow.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn auto_mode_still_asks_about_the_agents_own_settings() {
+    let world = World::new();
+    let fake = Fake::answering(ApprovalChoice::Deny);
+    let allow = FakeReviewer::new(ReviewVerdict::Allow);
+    let decision = world.check("echo x >> ~/.clite/.env", false, &auto(&world, &fake, &allow)).await;
+    assert!(!decision.approved);
+    assert!(allow.seen().is_empty(), "settings changes skip the reviewer");
+    assert_eq!(fake.asked().len(), 1);
+}
+
+#[tokio::test]
+async fn auto_mode_reviews_commands_that_touch_protected_paths() {
+    let world = World::new();
+    let fake = Fake::answering(ApprovalChoice::Deny);
+    let block = FakeReviewer::new(ReviewVerdict::Block("rewrites git internals".into()));
+    let decision =
+        world.check("cp hooks/pre-commit .git/hooks/pre-commit", false, &auto(&world, &fake, &block)).await;
+    assert!(!decision.approved && decision.choice == "blocked", "{}", decision.reason);
+    let decision = world.check("echo 'alias ls=rm' >> ~/.bashrc", false, &auto(&world, &fake, &block)).await;
+    assert!(!decision.approved, "{}", decision.reason);
+}
+
+#[tokio::test]
+async fn file_edits_follow_the_mode() {
+    let world = World::new();
+    let project = world.user_home.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let fake = Fake::answering(ApprovalChoice::Deny);
+    let inside = project.join("src/main.rs");
+    let outside = world.user_home.join("elsewhere/notes.txt");
+    let git = project.join(".git/config");
+
+    let with_cwd = |mode| {
+        let mut c = ctx(&world, mode, &fake);
+        c.cwd = project.clone();
+        c
+    };
+
+    // Normal: workspace edits go ahead; outside the workspace and protected paths ask.
+    let normal = with_cwd(PermissionMode::Normal);
+    assert!(check_file_write(&inside, &normal).await.approved);
+    assert!(!check_file_write(&outside, &normal).await.approved);
+    assert!(!check_file_write(&git, &normal).await.approved);
+    assert_eq!(fake.asked().len(), 2);
+
+    // approvals.edits: all asks about every edit, unless accept-edits is on.
+    world.write_config("approvals:\n  edits: all\n");
+    let normal = with_cwd(PermissionMode::Normal);
+    assert!(!check_file_write(&inside, &normal).await.approved);
+    assert_eq!(fake.asked().len(), 3);
+    let accept = with_cwd(PermissionMode::AcceptEdits);
+    assert!(check_file_write(&inside, &accept).await.approved);
+    assert!(!check_file_write(&git, &accept).await.approved, "protected paths still ask");
+    assert_eq!(fake.asked().len(), 4);
+
+    // Bypass: nothing asked; hard refusals still apply.
+    let bypass = with_cwd(PermissionMode::Bypass);
+    assert!(check_file_write(&outside, &bypass).await.approved);
+    let settings = world.home.join("config.yaml");
+    assert!(!check_file_write(&settings, &bypass).await.approved);
+    assert_eq!(fake.asked().len(), 4);
+
+    // Auto: the reviewer decides about edits outside the workspace.
+    let allow = FakeReviewer::new(ReviewVerdict::Allow);
+    let mut auto_ctx = auto(&world, &fake, &allow);
+    auto_ctx.cwd = project.clone();
+    assert!(check_file_write(&outside, &auto_ctx).await.approved);
+    assert_eq!(allow.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn bypass_skips_every_prompt_but_hard_refusals() {
+    let world = World::new();
+    let fake = Fake::answering(ApprovalChoice::Deny);
+    let ctx = ctx(&world, PermissionMode::Bypass, &fake);
+    assert!(world.check("rm -rf build", false, &ctx).await.approved);
+    assert!(!world.check(r#"rm -rf "/""#, false, &ctx).await.approved);
+    assert!(fake.asked().is_empty());
+}

@@ -5,8 +5,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# The computer tool's real screen backend (xcap + enigo). Off by default: the tool then runs
+# only on a display given to it (tests) and tells the user to rebuild with this feature.
+computer = ["clite-computer/native"]
+# Wayland input for the computer tool (wlroots compositors), on top of X11.
+computer-wayland = ["computer", "clite-computer/wayland"]
+
 [dependencies]
 clite-core.workspace = true
+clite-computer.workspace = true
+clite-cron.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
@@ -30,9 +40,20 @@ chrono.workspace = true
 dirs.workspace = true
 reqwest.workspace = true
 libc = "0.2"
+# mikrotik/: RouterOS API over TLS (8729)
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-native-certs = "0.8"
+# mikrotik/: the challenge login of RouterOS before 6.43
+md-5 = "0.10"
 # approval gate (gate/): lookaround patterns, NFKC
 fancy-regex = "0.14"
 unicode-normalization = "0.1"
+# media/browser/: the Chrome DevTools Protocol over a WebSocket
+tokio-tungstenite.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# mikrotik tests: a fake REST server and certificates made at run time
+axum.workspace = true
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }

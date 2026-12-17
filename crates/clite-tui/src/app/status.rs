@@ -1,7 +1,7 @@
 //! The status bar as pure functions.
 //!
-//! One line, read left to right: model, what the agent is doing (and for how long), the yolo
-//! marker, context use, the last turn's tokens and how much of its prompt came from the
+//! One line, read left to right: model, what the agent is doing (and for how long), the
+//! permission mode (unless normal), context use, the last turn's tokens and how much of its prompt came from the
 //! provider's cache, its time to first token and total time, the subagents at work, the
 //! session's title and the working directory. A narrow terminal sheds the least useful
 //! details first, then shortens the rest; when the required fields cannot share one row, the
@@ -19,7 +19,8 @@ pub struct StatusState {
     pub cwd: String,
     pub home: String,
     pub busy: bool,
-    pub yolo: bool,
+    /// The permission mode (`normal`, `accept-edits`, `plan`, `auto`, `bypass`).
+    pub mode: String,
     /// What the agent is doing ("thinking", "running terminal", "retrying"…).
     pub activity: String,
     pub context_used: u64,
@@ -188,12 +189,20 @@ fn activity_segment(s: &StatusState) -> Segment {
     Segment { forms: vec![full, bare, short], ranks: vec![42, 20], group: Group::Who }
 }
 
-fn yolo_segment(s: &StatusState) -> Option<Segment> {
-    s.yolo.then(|| Segment {
-        forms: vec![vec![pb(format!("{} yolo", glyphs::WARN), Tone::Bad)], vec![pb("yolo", Tone::Bad)]],
-        ranks: vec![12],
-        group: Group::Who,
-    })
+fn mode_segment(s: &StatusState) -> Option<Segment> {
+    let (long, short, tone) = match s.mode.as_str() {
+        "accept-edits" => ("accept edits", "edits", Tone::Good),
+        "plan" => ("plan", "plan", Tone::Warn),
+        "auto" => ("auto", "auto", Tone::Model),
+        "bypass" => ("bypass", "bypass", Tone::Bad),
+        _ => return None,
+    };
+    let full = if s.mode == "bypass" {
+        vec![pb(format!("{} {long}", glyphs::WARN), tone)]
+    } else {
+        vec![pb(format!("{long} ⇧⇥"), tone)]
+    };
+    Some(Segment { forms: vec![full, vec![pb(short, tone)]], ranks: vec![12], group: Group::Who })
 }
 
 fn context_segment(s: &StatusState) -> Segment {
@@ -328,7 +337,7 @@ fn segments(s: &StatusState) -> Vec<Segment> {
     [
         Some(model_segment(s)),
         // Before the activity, so a narrow bar cuts the activity label and never the marker.
-        yolo_segment(s),
+        mode_segment(s),
         Some(activity_segment(s)),
         Some(context_segment(s)),
         Some(token_segment(s)),
@@ -497,17 +506,22 @@ mod tests {
     }
 
     #[test]
-    fn yolo_and_busy() {
+    fn mode_and_busy() {
         let mut s = state();
-        s.yolo = true;
+        s.mode = "bypass".into();
         s.busy = true;
         s.activity = "running terminal".into();
         s.elapsed = Some(Duration::from_millis(4200));
         let out = format_status(&s, 200);
-        assert!(out.contains("yolo"));
+        assert!(out.contains("bypass"));
         assert!(out.contains("running terminal 4.2s"));
         let narrow = format_status(&s, 40);
-        assert!(narrow.contains("yolo"), "{narrow}");
+        assert!(narrow.contains("bypass"), "{narrow}");
+        s.mode = "plan".into();
+        assert!(format_status(&s, 200).contains("plan"));
+        s.mode = "normal".into();
+        let out = format_status(&s, 200);
+        assert!(!out.contains("normal") && !out.contains("plan"), "{out}");
     }
 
     #[test]

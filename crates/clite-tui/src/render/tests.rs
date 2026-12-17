@@ -208,7 +208,8 @@ fn slash_menu_shows_matching_commands() {
     let mut a = app();
     typ(&mut a, "/mo");
     let s = joined(&screen(&mut a, 80, 24));
-    assert!(s.contains("❯ /model"), "{s}");
+    assert!(s.contains("❯ /mode"), "{s}");
+    assert!(s.contains("/model"));
     assert!(s.contains("/mouse"));
     assert!(!s.contains("/undo"));
 }
@@ -403,4 +404,54 @@ fn dump_screens() {
     for r in screen(&mut a, 90, 24) {
         println!("{r}");
     }
+}
+
+#[test]
+fn subagent_panes_show_while_subagents_work() {
+    let mut a = app();
+    typ(&mut a, "research it");
+    key(&mut a, Key::plain(KeyCode::Enter));
+    let turn_id = a.turn_id;
+    for (i, goal) in ["read the gate", "read the agent"].iter().enumerate() {
+        send(
+            &mut a,
+            AppInput::Agent {
+                turn_id,
+                event: AgentEvent::Subagent {
+                    event: clite_core::SubagentEvent::Start,
+                    payload: json!({"index": i, "spawn_id": format!("s{i}"), "goal": goal, "model": "m"}),
+                },
+            },
+        );
+    }
+    send(
+        &mut a,
+        AppInput::Agent {
+            turn_id,
+            event: AgentEvent::Subagent {
+                event: clite_core::SubagentEvent::Tool,
+                payload: json!({"index": 0, "spawn_id": "s0", "tool": "read_file", "args": "path=gate.rs"}),
+            },
+        },
+    );
+    let s = joined(&screen(&mut a, 120, 40));
+    assert!(s.contains("╭─ 1 read the gate") && s.contains("╭─ 2 read the agent"), "{s}");
+    assert!(s.contains("› read_file path=gate.rs"), "{s}");
+
+    // Ctrl+G hides them, and again shows them.
+    key(&mut a, Key::ctrl('g'));
+    let s = joined(&screen(&mut a, 120, 40));
+    assert!(!s.contains("╭─ 1 read the gate"), "{s}");
+    key(&mut a, Key::ctrl('g'));
+    assert!(joined(&screen(&mut a, 120, 40)).contains("╭─ 1 read the gate"));
+
+    // A short screen gets a line per agent; the transcript keeps some rows.
+    let s = joined(&screen(&mut a, 120, 13));
+    assert!(!s.contains("╭─ 1"), "{s}");
+    assert!(s.contains("1 read the gate"), "{s}");
+
+    // The turn ends: the panes go.
+    finish(&mut a, "done");
+    let s = joined(&screen(&mut a, 120, 40));
+    assert!(!s.contains("╭─ 1 read the gate"), "{s}");
 }

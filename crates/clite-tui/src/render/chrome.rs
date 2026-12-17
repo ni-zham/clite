@@ -540,7 +540,9 @@ pub fn help_rows(app: &App, w: usize, theme: &Theme) -> Vec<WLine> {
         ("esc", "interrupt the turn · close the menu"),
         ("ctrl+c", "clear the draft · interrupt · twice to exit"),
         ("ctrl+d", "exit (on an empty draft)"),
+        ("shift+tab", "next permission mode: normal, accept edits, plan, auto"),
         ("ctrl+t", "show / hide reasoning"),
+        ("ctrl+g", "show / hide the subagent panes"),
         ("ctrl+y", "copy the last answer"),
         ("ctrl+x · ctrl+q", "drop the next queued message · clear the queue"),
         ("pgup pgdn · shift+↑↓ · wheel", "scroll the transcript"),
@@ -616,8 +618,10 @@ pub fn welcome_rows(app: &App, w: usize, theme: &Theme) -> Vec<WLine> {
     if !cwd.is_empty() {
         rows.push(field("cwd", crate::text::truncate_front(&cwd, inner.saturating_sub(11)), theme.text));
     }
-    if app.status.yolo {
-        rows.push(field("approval", "off (yolo): commands run without asking".into(), theme.error));
+    match app.status.mode.as_str() {
+        "bypass" => rows.push(field("approval", "bypass: nothing is asked".into(), theme.error)),
+        "" | "normal" => {}
+        other => rows.push(field("approval", format!("{other} · shift+tab to change"), theme.text)),
     }
     rows.push(WLine::blank());
     rows.push(clip(

@@ -12,9 +12,11 @@ use async_trait::async_trait;
 use clite_core::{Tool, ToolContext};
 use serde_json::{Value, json};
 
+use crate::checkpoints;
 use crate::env::resolve_path;
 use crate::guard;
 use crate::patching::{PatchHunk, apply_replacement, find_tolerant_match, parse_v4a_patch};
+use crate::tools::remote_files;
 use crate::util::{self, arg_bool, arg_int, arg_nonempty, error, error_with};
 
 pub const DEFAULT_READ_LIMIT: i64 = 500;
@@ -23,7 +25,7 @@ pub const MAX_LINE_CHARS: usize = 2000;
 pub const MAX_READ_BYTES: u64 = 8_000_000;
 const REDACTION_NOTE: &str =
     "Credentials in this text were replaced with [REDACTED]. Do not copy that marker into a patch or a file.";
-const DIFF_MAX_CHARS: usize = 8000;
+pub(crate) const DIFF_MAX_CHARS: usize = 8000;
 
 /// What a file read returns: the bytes decoded as UTF-8 (lossy), the file's size in bytes,
 /// and whether a NUL byte appeared in the first 4 KiB.
@@ -98,7 +100,15 @@ impl Tool for ReadFileTool {
     }
     async fn call(&self, args: Value, ctx: &ToolContext) -> String {
         let Some(raw) = arg_nonempty(&args, "path") else { return error("path is required") };
+        match remote_files::ssh_files(ctx) {
+            Err(message) => return error(message),
+            Ok(Some(environment)) => return remote_files::read_file(&environment, &raw, &args, ctx).await,
+            Ok(None) => {}
+        }
         let path = resolve_path(ctx, &raw);
+        if let Err(message) = crate::environments::confine(ctx, &path) {
+            return error(message);
+        }
         let shown = display(&path);
         let meta = match std::fs::metadata(&path) {
             Ok(m) => m,
@@ -137,43 +147,48 @@ impl Tool for ReadFileTool {
                 read.size
             ));
         }
-        let lines = util::splitlines(&read.content);
-        let budget = ctx.config.get_u64("file_read_max_chars").filter(|b| *b > 0).unwrap_or(100_000) as usize;
-        let mut selected: Vec<String> = Vec::new();
-        let mut used = 0usize;
-        for (index, line) in lines.iter().enumerate().skip(offset - 1).take(limit) {
-            let number = index + 1;
-            let len = util::char_len(line);
-            let rendered = if len > MAX_LINE_CHARS {
-                format!("{number}|{} [line truncated, {len} chars]", util::take_chars(line, MAX_LINE_CHARS))
-            } else {
-                format!("{number}|{line}")
-            };
-            let rlen = util::char_len(&rendered);
-            if used + rlen > budget && !selected.is_empty() {
-                break;
-            }
-            selected.push(rendered);
-            used += rlen + 1;
-        }
-        let last = offset + selected.len() - 1;
-        let joined = selected.join("\n");
-        let content = guard::redact(&joined);
-        let mut payload = json!({"content": content, "path": shown, "total_lines": lines.len()});
-        if content != joined {
-            payload["note"] = json!(REDACTION_NOTE);
-        }
-        if last < lines.len() {
-            payload["truncated"] = json!(true);
-            payload["next_offset"] = json!(last + 1);
-            payload["hint"] = json!(format!(
-                "Showing lines {offset}-{last} of {}. Continue with offset={}.",
-                lines.len(),
-                last + 1
-            ));
-        }
-        payload.to_string()
+        render_read(&shown, &read.content, offset, limit, ctx)
     }
+}
+
+/// The `LINE|content` page of a read (shared by the local and remote reads).
+pub(crate) fn render_read(shown: &str, text: &str, offset: usize, limit: usize, ctx: &ToolContext) -> String {
+    let lines = util::splitlines(text);
+    let budget = ctx.config.get_u64("file_read_max_chars").filter(|b| *b > 0).unwrap_or(100_000) as usize;
+    let mut selected: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for (index, line) in lines.iter().enumerate().skip(offset - 1).take(limit) {
+        let number = index + 1;
+        let len = util::char_len(line);
+        let rendered = if len > MAX_LINE_CHARS {
+            format!("{number}|{} [line truncated, {len} chars]", util::take_chars(line, MAX_LINE_CHARS))
+        } else {
+            format!("{number}|{line}")
+        };
+        let rlen = util::char_len(&rendered);
+        if used + rlen > budget && !selected.is_empty() {
+            break;
+        }
+        selected.push(rendered);
+        used += rlen + 1;
+    }
+    let last = offset + selected.len() - 1;
+    let joined = selected.join("\n");
+    let content = guard::redact(&joined);
+    let mut payload = json!({"content": content, "path": shown, "total_lines": lines.len()});
+    if content != joined {
+        payload["note"] = json!(REDACTION_NOTE);
+    }
+    if last < lines.len() {
+        payload["truncated"] = json!(true);
+        payload["next_offset"] = json!(last + 1);
+        payload["hint"] = json!(format!(
+            "Showing lines {offset}-{last} of {}. Continue with offset={}.",
+            lines.len(),
+            last + 1
+        ));
+    }
+    payload.to_string()
 }
 
 // ── write_file ───────────────────────────────────────────────────────────────────────────
@@ -207,17 +222,28 @@ impl Tool for WriteFileTool {
         let Some(Value::String(content)) = args.get("content") else {
             return error("content is required and must be a string");
         };
+        match remote_files::ssh_files(ctx) {
+            Err(message) => return error(message),
+            Ok(Some(environment)) => return remote_files::write_file(&environment, &raw, content, ctx).await,
+            Ok(None) => {}
+        }
         let path = resolve_path(ctx, &raw);
+        if let Err(message) = crate::environments::confine(ctx, &path) {
+            return error(message);
+        }
         let shown = display(&path);
         let decision = guard::check_file_write(&path, ctx).await;
         if !decision.approved {
             return error(guard::refusal("write", &path, &decision.reason));
         }
-        let existed = path.is_file();
+        let before = checkpoints::capture(&path);
+        let existed = before.existed;
         if let Err(e) = clite_core::io::atomic_write(&path, content.as_bytes()) {
             return error(format!("could not write {shown}: {e}"));
         }
-        json!({"path": shown, "bytes_written": content.len(), "created": !existed}).to_string()
+        let checkpointed = checkpoints::record(ctx, before, false);
+        json!({"path": shown, "bytes_written": content.len(), "created": !existed, "checkpointed": checkpointed})
+            .to_string()
     }
 }
 
@@ -284,7 +310,18 @@ impl Tool for PatchTool {
         if &old == new {
             return error("old_string and new_string are identical; nothing to change");
         }
+        match remote_files::ssh_files(ctx) {
+            Err(message) => return error(message),
+            Ok(Some(environment)) => {
+                let replace_all = arg_bool(&args, "replace_all");
+                return remote_files::replace(&environment, &raw, &old, new, replace_all, ctx).await;
+            }
+            Ok(None) => {}
+        }
         let path = resolve_path(ctx, &raw);
+        if let Err(message) = crate::environments::confine(ctx, &path) {
+            return error(message);
+        }
         let shown = display(&path);
         let decision = guard::check_file_write(&path, ctx).await;
         if !decision.approved {
@@ -297,39 +334,16 @@ impl Tool for PatchTool {
             Ok(r) => r.content,
             Err(e) => return error(format!("could not read {shown}: {e}")),
         };
-        let count = content.matches(old.as_str()).count();
-        let (updated, replaced, level) = if count == 1 {
-            (content.replacen(old.as_str(), new, 1), 1, "exact")
-        } else if count > 1 {
-            if !arg_bool(&args, "replace_all") {
-                return error_with(
-                    format!(
-                        "old_string matches {count} places. Add surrounding lines to make it unique, or set replace_all=true."
-                    ),
-                    json!({"path": shown, "matches": count}),
-                );
-            }
-            (content.replace(old.as_str(), new), count, "exact")
-        } else {
-            let m = find_tolerant_match(&content, &old);
-            let Some(span) = m.span.filter(|_| m.found) else {
-                let reason = if m.matches == 0 {
-                    "was not found".to_string()
-                } else {
-                    format!("matches {} places", m.matches)
-                };
-                return error_with(
-                    format!(
-                        "old_string {reason}. Read the file again and copy the text exactly, including indentation."
-                    ),
-                    json!({"path": shown, "matches": m.matches}),
-                );
+        let (updated, replaced, level) =
+            match replace_text(&content, &old, new, arg_bool(&args, "replace_all"), &shown) {
+                Ok(v) => v,
+                Err(message) => return message,
             };
-            (apply_replacement(&content, span, new), 1, m.level)
-        };
+        let before = checkpoints::capture(&path);
         if let Err(e) = clite_core::io::atomic_write(&path, updated.as_bytes()) {
             return error(format!("could not write {shown}: {e}"));
         }
+        checkpoints::record(ctx, before, false);
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let diff = util::unified_diff(&content, &updated, &name);
         json!({
@@ -340,6 +354,48 @@ impl Tool for PatchTool {
         })
         .to_string()
     }
+}
+
+/// Replace `old` with `new` in `content` as replace mode does: exactly once, every occurrence
+/// with `replace_all`, else through the tolerant match chain. `Err` holds the tool's error.
+pub(crate) fn replace_text(
+    content: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+    shown: &str,
+) -> Result<(String, usize, &'static str), String> {
+    let count = content.matches(old).count();
+    let replaced = if count == 1 {
+        (content.replacen(old, new, 1), 1, "exact")
+    } else if count > 1 {
+        if !replace_all {
+            return Err(error_with(
+                format!(
+                    "old_string matches {count} places. Add surrounding lines to make it unique, or set replace_all=true."
+                ),
+                json!({"path": shown, "matches": count}),
+            ));
+        }
+        (content.replace(old, new), count, "exact")
+    } else {
+        let m = find_tolerant_match(content, old);
+        let Some(span) = m.span.filter(|_| m.found) else {
+            let reason = if m.matches == 0 {
+                "was not found".to_string()
+            } else {
+                format!("matches {} places", m.matches)
+            };
+            return Err(error_with(
+                format!(
+                    "old_string {reason}. Read the file again and copy the text exactly, including indentation."
+                ),
+                json!({"path": shown, "matches": m.matches}),
+            ));
+        };
+        (apply_replacement(content, span, new), 1, m.level)
+    };
+    Ok(replaced)
 }
 
 struct Applied {
@@ -441,9 +497,17 @@ async fn patch_mode(args: &Value, ctx: &ToolContext) -> String {
         Ok(h) => h,
         Err(e) => return error(e),
     };
+    match remote_files::ssh_files(ctx) {
+        Err(message) => return error(message),
+        Ok(Some(environment)) => return remote_files::apply_patch(&environment, &hunks, ctx).await,
+        Ok(None) => {}
+    }
     let mut planned = Vec::new();
     for hunk in &hunks {
         let path = resolve_path(ctx, &hunk.path);
+        if let Err(message) = crate::environments::confine(ctx, &path) {
+            return error(message);
+        }
         let decision = guard::check_file_write(&path, ctx).await;
         if !decision.approved {
             return error_with(
@@ -453,6 +517,8 @@ async fn patch_mode(args: &Value, ctx: &ToolContext) -> String {
         }
         planned.push((hunk, path));
     }
+    // The state before the patch, for /rollback (recorded only once the whole patch applied).
+    let captured: Vec<checkpoints::Before> = planned.iter().map(|(_, p)| checkpoints::capture(p)).collect();
     let mut applied: Vec<Applied> = Vec::new();
     for (hunk, path) in planned {
         match apply_hunk(hunk, &path) {
@@ -462,6 +528,12 @@ async fn patch_mode(args: &Value, ctx: &ToolContext) -> String {
                 rollback(&applied);
                 return error_with(message, json!({"rolled_back": true}));
             }
+        }
+    }
+    for before in captured {
+        if applied.iter().any(|e| e.path == before.path) {
+            let deleted = !before.path.exists();
+            checkpoints::record(ctx, before, deleted);
         }
     }
     let files: Vec<Value> = applied

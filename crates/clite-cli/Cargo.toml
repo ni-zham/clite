@@ -9,13 +9,27 @@ license.workspace = true
 name = "clite-rust"
 path = "src/main.rs"
 
+[features]
+default = []
+# The computer tool's screen backend (see crates/clite-computer).
+computer = ["clite-tools/computer"]
+computer-wayland = ["clite-tools/computer-wayland"]
+
 [dependencies]
 clite-core.workspace = true
 clite-providers.workspace = true
 clite-tools.workspace = true
 clite-state.workspace = true
+clite-memory.workspace = true
 clite-agent.workspace = true
 clite-tui.workspace = true
+clite-rpc.workspace = true
+clite-server.workspace = true
+clite-gateway.workspace = true
+clite-ext.workspace = true
+clite-mcp-server.workspace = true
+clite-cron.workspace = true
+dirs.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 tokio.workspace = true

@@ -4,7 +4,8 @@
 //! A skill is a directory with a `SKILL.md`: YAML front matter (`name`, `description`, ...)
 //! then Markdown instructions. Tiers, first match wins on a name clash:
 //! project `<git root>/.clite/skills`, local `<home>/skills`, external `skills.external_dirs`
-//! (and the Python C-lite home's `skills/`, read-only).
+//! (and the Python C-lite home's `skills/`, read-only), then bundled `<home>/bundled/skills`
+//! (the skills shipped with the binary, refreshed by `clite_ext::skills::bundled`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -174,7 +175,13 @@ pub fn skill_roots(cwd: &Path, paths: &Paths, config: &Config) -> Vec<(&'static 
     if let Some(legacy) = &paths.legacy_home {
         roots.push(("external", legacy.join("skills")));
     }
+    roots.push(("bundled", bundled_skills_dir(paths)));
     roots
+}
+
+/// Where the skills shipped with the binary are written out (read-only, lowest tier).
+pub fn bundled_skills_dir(paths: &Paths) -> PathBuf {
+    paths.home.join("bundled").join("skills")
 }
 
 fn skill_files(root: &Path) -> Vec<PathBuf> {
@@ -658,6 +665,7 @@ impl Tool for SkillViewTool {
             Ok(c) => c,
             Err(e) => return error_with(e, json!({"linked_files": linked_files(&skill)})),
         };
+        super::skill_usage::record_use(&ctx.paths, &skill.name);
         if let Some(fp) = file_path {
             return tool_ok(json!({"name": skill.name, "file_path": fp, "content": content}));
         }
