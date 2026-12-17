@@ -321,6 +321,18 @@ pub fn spawn_scheduler(paths: Paths, global: &GlobalArgs, gateway: bool, stop: C
     let deliver: Option<Arc<dyn Deliverer>> =
         gateway.then(|| Arc::new(GatewayDeliverer) as Arc<dyn Deliverer>);
     Scheduler::new(paths.clone(), runner.clone(), deliver.clone()).spawn(stop.clone());
+    if let Some(deliver) = &deliver {
+        // C-lite may open a conversation in the operator's chat (`initiative.*`).
+        let config = Config::load(&paths.config_file()).unwrap_or_default();
+        let target = config.get_str("autonomy.escalate_to").trim().to_string();
+        if !target.is_empty() {
+            let channels = clite_cron::channels::Channels::for_home(&paths, &config);
+            let deliver = clite_cron::channels::resilient(Some(deliver.clone()), channels).unwrap();
+            let post = Arc::new(clite_cron::initiative::DeliverPost { deliver, target });
+            clite_cron::initiative::InitiativeLoop { paths: paths.clone(), runner: runner.clone(), post }
+                .spawn(stop.clone());
+        }
+    }
     // The autonomous task loop reads `autonomy.enabled` on every tick: off, it does nothing.
     clite_cron::AutonomyLoop::new(paths, runner, deliver).spawn(stop);
 }
@@ -445,6 +457,110 @@ pub async fn command(
             let stop = CancellationToken::new();
             crate::gateway::stop_on_signal(stop.clone());
             scheduler.run(stop).await;
+            0
+        }
+        CronCommand::Watchdog => {
+            let channels = clite_cron::channels::Channels::for_home(&paths, &config);
+            let problems = channels.watchdog(now).await;
+            if problems.is_empty() {
+                println!("All good: the schedulers tick and the operator can be reached.");
+                0
+            } else {
+                for problem in &problems {
+                    println!("Problem: {problem}");
+                }
+                1
+            }
+        }
+        CronCommand::Calibration { bins } => {
+            let dir = clite_cron::cron_dir(&paths).join("autonomy");
+            let report = clite_cron::metacog::calibration_report(&dir, bins.clamp(1, 20));
+            if report["n"].as_u64().unwrap_or(0) == 0 {
+                println!("No assessed task has finished yet.");
+            } else {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+            }
+            0
+        }
+        CronCommand::Ideas => {
+            let dir = clite_cron::cron_dir(&paths).join("autonomy");
+            match clite_cron::ideas::last_night(&dir, 0.0) {
+                None => println!("No overnight ideas yet."),
+                Some(night) => {
+                    let at = night.get("at").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                    let considered = night.get("considered").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                    println!("{}: {considered} considered", local_when(Some(at)));
+                    if let Some(reason) =
+                        night.get("reason").and_then(serde_json::Value::as_str).filter(|r| !r.is_empty())
+                    {
+                        println!("  {reason}");
+                    }
+                    for idea in
+                        night.get("proposed").and_then(serde_json::Value::as_array).into_iter().flatten()
+                    {
+                        let field = |k: &str| {
+                            idea.get(k).and_then(serde_json::Value::as_str).unwrap_or("").to_string()
+                        };
+                        println!("  {}  {} ({})", field("id"), field("title"), field("why"));
+                    }
+                }
+            }
+            0
+        }
+        CronCommand::Lessons { query } => {
+            let book = clite_cron::learning::LessonBook::new(clite_cron::cron_dir(&paths).join("autonomy"));
+            let lessons = match query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+                Some(q) => book.search(q, 20, now),
+                None => book.list(),
+            };
+            if lessons.is_empty() {
+                println!("No lessons yet.");
+            }
+            for lesson in lessons {
+                let field = |k: &str| lesson.get(k).cloned().unwrap_or(serde_json::Value::Null);
+                println!(
+                    "#{} [{}] {}",
+                    field("id"),
+                    clite_cron::learning::label(&lesson, now),
+                    field("text").as_str().unwrap_or("")
+                );
+            }
+            0
+        }
+        CronCommand::Initiative { silence, unsilence } => {
+            let state = clite_cron::initiative::InitiativeState::for_home(&paths);
+            if unsilence {
+                state.resume();
+                println!("C-lite may start conversations again.");
+                return Ok(0);
+            }
+            if let Some(duration) = silence {
+                let until = match duration.trim() {
+                    "off" | "" => None,
+                    text => match clite_cron::initiative::parse_duration(text) {
+                        Some(seconds) => Some(now + seconds),
+                        None => return Ok(print_error(format!("not a duration: {text}"))),
+                    },
+                };
+                state.silence(until);
+                match until {
+                    Some(at) => println!("No conversations started until {}.", local_when(Some(at))),
+                    None => println!("No conversations started until resumed."),
+                }
+                return Ok(0);
+            }
+            let data = state.read();
+            let settings = clite_cron::initiative::InitiativeSettings::from_config(&config);
+            match clite_cron::initiative::blocked_reason(now, &data, &settings) {
+                Some(reason) => println!("Not starting a conversation now: {reason}"),
+                None => println!("May start a conversation when something is worth it."),
+            }
+            for entry in data["asked"].as_array().into_iter().flatten().rev().take(10) {
+                let at = entry["at"].as_f64();
+                let answered =
+                    if entry.get("answered_at").is_some_and(|v| !v.is_null()) { "answered" } else { "-" };
+                println!("  {}  {answered:<8} {}", local_when(at), entry["text"].as_str().unwrap_or(""));
+            }
             0
         }
     })
