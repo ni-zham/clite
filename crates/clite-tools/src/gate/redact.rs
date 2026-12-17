@@ -59,13 +59,14 @@ pub fn loaded_secret_names() -> HashSet<String> {
 }
 
 /// The default home's `.env` (and the Python home's), read once, so that `redact` without a
-/// context still knows the values; and the OAuth tokens of its `auth.json`, so a process that
-/// never logged in itself still masks them (in a log it tails, for instance).
+/// context still knows the values; and the OAuth tokens of its `auth.json` and `mcp-auth.json`,
+/// so a process that never logged in itself still masks them (in a log it tails, for instance).
 fn load_default_env() {
     DEFAULT_ENV_LOADED.call_once(|| {
         let paths = clite_core::Paths::resolve(None);
         register_env_entries(&paths.load_secrets());
         clite_core::credentials::register_oauth_file(&paths.home.join("auth.json"));
+        clite_core::credentials::register_mcp_oauth_file(&paths.home.join("mcp-auth.json"));
     });
 }
 

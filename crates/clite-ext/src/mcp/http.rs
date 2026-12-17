@@ -20,6 +20,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::client::McpError;
+use super::oauth::{self, OAuthSettings};
 
 static REFERENCE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)").unwrap());
@@ -138,26 +139,61 @@ impl HttpTransport {
         if self.closed.load(Ordering::SeqCst) {
             return Err(McpError(format!("mcp server '{name}' is not connected")));
         }
-        let mut request = self.client.post(&self.url);
-        for (header, value) in build_headers(&self.paths, &self.spec, name, true)? {
-            request = request.header(header, value);
-        }
-        if let Some(id) = self.session_id.lock().unwrap().clone() {
-            request = request.header("mcp-session-id", id);
-        }
-        if let Some(version) = self.protocol_version.lock().unwrap().clone() {
-            request = request.header("mcp-protocol-version", version);
-        }
         let body = serde_json::to_vec(message).unwrap_or_default();
         let unreachable = |e: String| {
             self.reachable.store(false, Ordering::SeqCst);
             McpError(format!("mcp server '{name}' is unreachable: {e}"))
         };
-        let mut response = match tokio::time::timeout(self.timeout, request.body(body).send()).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => return Err(unreachable(e.to_string())),
-            Err(_) => {
-                return Err(unreachable(format!("no answer within {:.0}s", self.timeout.as_secs_f64())));
+        // An OAuth login (`clite-rust mcp login`) supplies the bearer token, unless the config
+        // sends its own Authorization header or switched OAuth off.
+        let use_oauth =
+            !OAuthSettings::from_spec(&self.spec).disabled && !oauth::has_own_authorization(&self.spec);
+        let mut token =
+            if use_oauth { oauth::bearer(&self.paths, &self.spec, name, &self.url).await } else { None };
+        let mut refreshed = false;
+        let mut response = loop {
+            let mut request = self.client.post(&self.url);
+            for (header, value) in build_headers(&self.paths, &self.spec, name, true)? {
+                request = request.header(header, value);
+            }
+            if let Some(token) = &token {
+                request = request.header("Authorization", format!("Bearer {token}"));
+            }
+            if let Some(id) = self.session_id.lock().unwrap().clone() {
+                request = request.header("mcp-session-id", id);
+            }
+            if let Some(version) = self.protocol_version.lock().unwrap().clone() {
+                request = request.header("mcp-protocol-version", version);
+            }
+            let response = match tokio::time::timeout(self.timeout, request.body(body.clone()).send()).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => return Err(unreachable(e.to_string())),
+                Err(_) => {
+                    return Err(unreachable(format!("no answer within {:.0}s", self.timeout.as_secs_f64())));
+                }
+            };
+            if response.status().as_u16() != 401 || !use_oauth {
+                break response;
+            }
+            self.reachable.store(true, Ordering::SeqCst);
+            let asks_for_bearer = response
+                .headers()
+                .get_all("www-authenticate")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(|v| v.trim().to_ascii_lowercase().starts_with("bearer"));
+            match (&token, refreshed) {
+                // The token was refused: refresh it once and try again.
+                (Some(old), false) => {
+                    token = Some(oauth::refresh(&self.paths, &self.spec, name, &self.url, Some(old)).await?);
+                    refreshed = true;
+                }
+                (None, _) if asks_for_bearer => {
+                    return Err(McpError(format!(
+                        "mcp server '{name}' needs a login (OAuth): run `clite-rust mcp login {name}`"
+                    )));
+                }
+                _ => break response,
             }
         };
         if let Some(id) = response.headers().get("mcp-session-id").and_then(|v| v.to_str().ok())

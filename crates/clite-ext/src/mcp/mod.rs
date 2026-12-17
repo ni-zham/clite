@@ -36,10 +36,13 @@
 //! ```
 //!
 //! `sampling` is clite-rust's own addition (C-lite refuses sampling requests); see [`sampling`].
+//! So is OAuth for HTTP servers (`clite-rust mcp login <name>`, an optional `oauth:` block);
+//! see [`oauth`].
 
 mod client;
 mod http;
 mod manager;
+pub mod oauth;
 pub mod sampling;
 mod tool;
 
@@ -140,6 +143,8 @@ pub(crate) fn py_str(v: &Value) -> String {
     }
 }
 
+#[cfg(test)]
+mod oauth_tests;
 #[cfg(test)]
 mod sampling_tests;
 #[cfg(test)]

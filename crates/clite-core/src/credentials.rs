@@ -57,6 +57,29 @@ pub fn register_oauth_store(store: &Value) {
     }
 }
 
+/// Register every token and client secret of the MCP OAuth store
+/// (`{"servers": {"<name>": {"access_token", "refresh_token", "client_secret", ...}}}`).
+pub fn register_mcp_oauth_store(store: &Value) {
+    let Some(servers) = store.get("servers").and_then(Value::as_object) else { return };
+    for data in servers.values().filter_map(Value::as_object) {
+        for token in oauth_tokens(data) {
+            register(&token);
+        }
+        if let Some(secret) = data.get("client_secret").and_then(Value::as_str) {
+            register(secret);
+        }
+    }
+}
+
+/// Register the tokens of the MCP OAuth store at `path` (`<home>/mcp-auth.json`), if it exists.
+pub fn register_mcp_oauth_file(path: &Path) {
+    if let Some(store) =
+        std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    {
+        register_mcp_oauth_store(&store);
+    }
+}
+
 /// Register the tokens of the OAuth store at `path` (`<home>/auth.json`), if it exists.
 pub fn register_oauth_file(path: &Path) {
     if let Some(store) =

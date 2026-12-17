@@ -28,6 +28,7 @@ pub const PROTECTED_PATHS: &[&str] = &[
     ".env",
     "config.yaml",
     "auth.json",
+    "mcp-auth.json",
     "tokens.json",
     "shell-hooks-allowlist.json",
     "gateway/pairing.json",
@@ -36,7 +37,7 @@ pub const PROTECTED_PATHS: &[&str] = &[
     "cron/autonomy/STOP",
 ];
 /// The subset that holds secrets. config.yaml references secrets by name only.
-const CREDENTIAL_PATHS: &[&str] = &[".env", "auth.json", "tokens.json"];
+const CREDENTIAL_PATHS: &[&str] = &[".env", "auth.json", "mcp-auth.json", "tokens.json"];
 /// Written only by clite-rust itself: the session database (a file tool writing it would
 /// corrupt or forge history). Reading stays open, as in the Python gate.
 const WRITE_ONLY_BY_AGENT: &[&str] = &["state.db", "state.db-wal", "state.db-shm", "state.db-journal"];

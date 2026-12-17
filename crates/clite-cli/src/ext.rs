@@ -65,6 +65,19 @@ pub enum McpAction {
     },
     /// Remove an MCP server from the config.
     Remove { name: String },
+    /// Sign in to an HTTP server that uses OAuth (discovery, client registration, PKCE with a
+    /// local redirect); the tokens go to mcp-auth.json in the home.
+    Login {
+        name: String,
+        /// Print the address instead of opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+        /// Seconds to wait for the sign-in.
+        #[arg(long, default_value_t = 300.0)]
+        timeout: f64,
+    },
+    /// Forget a server's OAuth tokens.
+    Logout { name: String },
     /// Connect once and report the tools found.
     Test {
         name: String,
@@ -306,6 +319,55 @@ pub async fn mcp(
             Ok(0)
         }
         McpAction::Test { name, json } => mcp_test(paths, &config, &name, json).await,
+        McpAction::Login { name, no_browser, timeout } => {
+            mcp_login(paths, &config, &name, no_browser, timeout).await
+        }
+        McpAction::Logout { name } => {
+            if clite_ext::mcp::oauth::delete_server_tokens(&paths.home, &name)
+                .map_err(|e| anyhow::anyhow!(e.0))?
+            {
+                println!("Signed out of MCP server {}.", quoted(&name));
+                Ok(0)
+            } else {
+                println!("No OAuth login is stored for MCP server {}.", quoted(&name));
+                Ok(1)
+            }
+        }
+    }
+}
+
+async fn mcp_login(
+    paths: &Paths,
+    config: &Config,
+    name: &str,
+    no_browser: bool,
+    timeout: f64,
+) -> anyhow::Result<i32> {
+    let Some(spec) = configured(config).get(name).cloned() else {
+        println!("No MCP server named {} in the config. `clite-rust mcp list` shows them.", quoted(name));
+        return Ok(1);
+    };
+    let on_url = move |url: &str| {
+        if no_browser {
+            println!("Open this address to sign in:\n  {url}\n");
+        } else {
+            println!("Opening a browser to sign in. If it does not open, visit:\n  {url}\n");
+            crate::auth::open_browser(url);
+        }
+    };
+    let options = clite_ext::mcp::oauth::LoginOptions {
+        on_auth_url: &on_url,
+        timeout: std::time::Duration::from_secs_f64(timeout.clamp(5.0, 3600.0)),
+    };
+    match clite_ext::mcp::oauth::login(paths, name, &spec, &options).await {
+        Ok(()) => {
+            println!("Signed in to MCP server {}. New sessions will use the login.", quoted(name));
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!("Sign-in failed: {}", e.0);
+            Ok(1)
+        }
     }
 }
 
@@ -332,7 +394,19 @@ fn mcp_list(paths: &Paths, config: &Config) -> i32 {
         let transport = if text("url").is_some() { "http" } else { "stdio" };
         let restricted =
             if included > 0 { format!("  (restricted to {included} tools)") } else { String::new() };
-        println!("{name:<16} {transport:<6} {status:<12} {target}{restricted}{enabled}");
+        let login =
+            match text("url").and_then(|url| clite_ext::mcp::oauth::login_status(&paths.home, name, url)) {
+                Some(s)
+                    if s["logged_in"] == json!(true)
+                        && s["expired"] == json!(true)
+                        && s["has_refresh_token"] != json!(true) =>
+                {
+                    "  [oauth: expired]"
+                }
+                Some(s) if s["logged_in"] == json!(true) => "  [oauth: signed in]",
+                _ => "",
+            };
+        println!("{name:<16} {transport:<6} {status:<12} {target}{restricted}{enabled}{login}");
     }
     println!("\nTest one with `clite-rust mcp test <name>`, remove it with `clite-rust mcp remove <name>`.");
     0
