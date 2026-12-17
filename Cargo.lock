@@ -867,6 +867,7 @@ dependencies = [
  "chrono",
  "clite-agent",
  "clite-core",
+ "clite-ext",
  "clite-gateway",
  "clite-rpc",
  "clite-state",

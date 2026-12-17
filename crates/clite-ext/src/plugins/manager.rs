@@ -165,7 +165,8 @@ fn load(paths: &Paths, info: &mut PluginInfo) {
     }
     let hooks = info.hooks();
     let skills = info.skills_dir();
-    if hooks.is_empty() && skills.is_none() && info.has_python_code() {
+    let page = !info.manifest.dashboard_page.is_empty();
+    if hooks.is_empty() && skills.is_none() && !page && info.has_python_code() {
         info.status = "error".into();
         info.error = "a Python plugin: its register(ctx) runs only in C-lite (Python); declare `hooks:` in \
                       plugin.yaml for this runtime"
@@ -176,6 +177,9 @@ fn load(paths: &Paths, info: &mut PluginInfo) {
     info.added = hooks.iter().map(|h| format!("hook {}: {}", h.event, h.command)).collect();
     if let Some(dir) = skills {
         info.added.push(format!("skills: {}", dir.display()));
+    }
+    if page {
+        info.added.push(format!("dashboard page: {}", info.manifest.dashboard_page));
     }
     info.status = "loaded".into();
     info.error = String::new();

@@ -10,6 +10,7 @@ clite-core.workspace = true
 clite-state.workspace = true
 clite-agent.workspace = true
 clite-rpc.workspace = true
+clite-ext.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 futures.workspace = true

@@ -265,3 +265,82 @@ fn plugins_discovery_enable_and_hooks() {
     assert!(!plugins_dir(&paths).join("extra").exists());
     manager::reset(&paths);
 }
+
+fn page_plugin(paths: &Paths, name: &str) -> std::path::PathBuf {
+    let dir = plugins_dir(paths).join(name);
+    std::fs::create_dir_all(dir.join("dashboard")).unwrap();
+    std::fs::write(
+        dir.join("plugin.yaml"),
+        format!("name: {name}\ndashboard:\n  title: Deploy board\n  page: dashboard/index.html\n"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("dashboard/index.html"), "<h1>board</h1>").unwrap();
+    std::fs::write(dir.join("dashboard/app.js"), "console.log('board');").unwrap();
+    std::fs::write(dir.join("secrets.env"), "TOKEN=fake-token-not-real").unwrap();
+    // C-lite (Python) code beside the page: the page alone is enough to load here.
+    std::fs::write(dir.join("__init__.py"), "def register(ctx):\n    pass\n").unwrap();
+    dir
+}
+
+#[test]
+fn only_loaded_plugins_have_pages() {
+    let (_tmp, paths) = home();
+    let cwd = tempfile::tempdir().unwrap();
+    page_plugin(&paths, "board");
+    let quiet = plugins_dir(&paths).join("quiet");
+    std::fs::create_dir_all(&quiet).unwrap();
+    std::fs::write(quiet.join("plugin.yaml"), "name: quiet\n").unwrap();
+
+    load_all(&paths, &config(""), cwd.path());
+    assert!(dashboard_pages(&paths, cwd.path()).is_empty(), "opt-in first: nothing is enabled yet");
+
+    let listed = load_all(&paths, &config("plugins:\n  enabled: [board, quiet]\n"), cwd.path());
+    let board = listed.iter().find(|p| p.name() == "board").unwrap();
+    assert_eq!(board.status, "loaded", "{}", board.error);
+    assert!(board.added.contains(&"dashboard page: dashboard/index.html".to_string()));
+    let pages = dashboard_pages(&paths, cwd.path());
+    assert_eq!(pages.len(), 1);
+    let page = &pages[0];
+    assert_eq!((page.plugin.as_str(), page.title.as_str()), ("board", "Deploy board"));
+    assert_eq!(page.url_path(), "/board/dashboard/index.html");
+    assert_eq!(page.url(""), "", "no URL until the listener runs");
+    assert_eq!(page.url("http://127.0.0.1:9999/"), "http://127.0.0.1:9999/board/dashboard/index.html");
+    assert!(find_page(&paths, cwd.path(), "quiet").is_none());
+    assert!(find_page(&paths, cwd.path(), "nowhere").is_none());
+    manager::reset(&paths);
+}
+
+#[test]
+fn a_page_serves_its_own_web_assets_and_nothing_else() {
+    let (_tmp, paths) = home();
+    let cwd = tempfile::tempdir().unwrap();
+    let dir = page_plugin(&paths, "board");
+    load_all(&paths, &config("plugins:\n  enabled: [board]\n"), cwd.path());
+    let page = find_page(&paths, cwd.path(), "board").unwrap();
+    let dir = dir.canonicalize().unwrap();
+    assert_eq!(resolve_asset(&page, ""), Some(dir.join("dashboard/index.html")), "\"\" is the entry");
+    assert_eq!(resolve_asset(&page, "dashboard/app.js"), Some(dir.join("dashboard/app.js")));
+    std::fs::write(dir.join("dashboard/.hidden.js"), "x").unwrap();
+    for refused in [
+        "../secrets.env",
+        "dashboard/../../secrets.env",
+        "secrets.env",
+        "plugin.yaml",
+        "__init__.py",
+        "dashboard/.hidden.js",
+        "dashboard/missing.js",
+        "dashboard",
+    ] {
+        assert_eq!(resolve_asset(&page, refused), None, "{refused}");
+    }
+    #[cfg(unix)]
+    {
+        let outside = cwd.path().join("elsewhere.js");
+        std::fs::write(&outside, "alert('outside');").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("dashboard/linked.js")).unwrap();
+        assert_eq!(resolve_asset(&page, "dashboard/linked.js"), None, "a symlink out is not served");
+    }
+    std::fs::remove_file(dir.join("dashboard/index.html")).unwrap();
+    assert_eq!(resolve_asset(&page, ""), None, "the entry is gone");
+    manager::reset(&paths);
+}

@@ -6,7 +6,7 @@
 //! - `GET  /api/status`                  version, profile, configured model
 //! - `GET  /api/sessions`                stored sessions
 //! - `GET  /api/sessions/{id}/messages`  a stored transcript
-//! - `GET  /api/plugin-pages`            dashboard pages plugins ship
+//! - `GET  /api/plugin-pages`            dashboard pages plugins ship, with their own-origin URL
 //! - `WS   /api/ws`                      JSON-RPC, the protocol the TUI speaks over stdio
 //! - `GET  /`                            the dashboard (`/assets/` holds its code)
 //!
@@ -21,7 +21,8 @@
 //! but health, compared in constant time. Two more locks stand behind it, both aimed at a web
 //! page in the user's browser: a server bound to loopback answers only requests addressed to
 //! a loopback name (DNS rebinding gets nothing), and a WebSocket from a browser must come from
-//! the dashboard's own origin.
+//! the dashboard's own origin. The pages plugins ship run on a listener of their own
+//! ([`crate::plugin_pages`]), so their origin is never the dashboard's.
 
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -67,6 +68,8 @@ pub struct AppOptions {
     pub dashboard_dir: Option<PathBuf>,
     /// Shared with the caller in tests; otherwise built from `server.rate_limit.*`.
     pub throttle: Option<Arc<TokenThrottle>>,
+    /// Where the plugin page listener answers (`http://127.0.0.1:<port>`), "" when none runs.
+    pub plugin_origin: String,
 }
 
 pub struct AppState {
@@ -82,6 +85,8 @@ pub struct AppState {
     pub config: Config,
     pub max_bytes: usize,
     pub dashboard: Dashboard,
+    /// The plugin page listener's origin; "" until one runs.
+    pub plugin_origin: tokio::sync::Mutex<String>,
 }
 
 /// The dashboard build in the binary.
@@ -281,6 +286,7 @@ pub fn state(hub: Arc<Hub>, options: AppOptions) -> anyhow::Result<Arc<AppState>
         paths,
         config,
         dashboard,
+        plugin_origin: tokio::sync::Mutex::new(options.plugin_origin),
     }))
 }
 
@@ -435,9 +441,24 @@ async fn api_session_messages(
     axum::Json(json!({"session_id": info.id, "title": info.title, "messages": messages})).into_response()
 }
 
-async fn api_plugin_pages() -> Response {
-    // Plugins arrive in a later phase; until then there are none to list.
-    axum::Json(json!({"plugins": []})).into_response()
+/// The pages loaded plugins ship, each with the URL of its own origin. A plugin enabled after
+/// the server started starts the page listener here, so its page shows without a restart.
+async fn api_plugin_pages(State(state): State<Arc<AppState>>) -> Response {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    clite_ext::plugins::ensure_loaded(&state.paths, &state.config, &cwd);
+    let pages = clite_ext::plugins::dashboard_pages(&state.paths, &cwd);
+    let mut origin = state.plugin_origin.lock().await;
+    if origin.is_empty() && !pages.is_empty() {
+        match crate::plugin_pages::start(&state.bind_host, &state.paths, &state.config).await {
+            Ok(started) => *origin = started.unwrap_or_default(),
+            Err(e) => tracing::warn!("could not start the plugin page listener: {e}"),
+        }
+    }
+    let pages: Vec<Value> = pages
+        .iter()
+        .map(|page| json!({"name": page.plugin, "title": page.title, "url": page.url(&origin)}))
+        .collect();
+    axum::Json(json!({"plugins": pages})).into_response()
 }
 
 // ── the dashboard ────────────────────────────────────────────────────────────────────────

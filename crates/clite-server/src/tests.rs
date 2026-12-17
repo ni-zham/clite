@@ -45,6 +45,7 @@ fn harness_with(extra_config: &str, dashboard: Option<std::path::PathBuf>) -> Ha
             platform: "test".into(),
             dashboard_dir: dashboard,
             throttle: Some(Arc::new(TokenThrottle::new(3, 60.0, 0.0))),
+            plugin_origin: String::new(),
         },
     )
     .unwrap();
@@ -349,6 +350,7 @@ fn harness_with_home(old: Harness) -> Harness {
         platform: "test".into(),
         dashboard_dir: None,
         throttle: None,
+        plugin_origin: String::new(),
     };
     let state = crate::app::state(hub, options).unwrap();
     Harness { state, ..old }
@@ -884,4 +886,141 @@ async fn a_revoked_token_is_cut_off_on_its_next_message() {
     assert_eq!(close_code(&mut socket).await, crate::app::WS_TOKEN_REVOKED);
     let audit = std::fs::read_to_string(h.home.join("logs/audit.log")).unwrap();
     assert!(audit.contains("token_revoked token=tablet"));
+}
+
+// ── plugin pages ─────────────────────────────────────────────────────────────────────────
+
+fn board_plugin(home: &std::path::Path) {
+    let dir = home.join("plugins/board");
+    std::fs::create_dir_all(dir.join("dashboard")).unwrap();
+    std::fs::write(
+        dir.join("plugin.yaml"),
+        "name: board\ndashboard:\n  title: Deploy board\n  page: dashboard/index.html\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("dashboard/index.html"), "<h1>board</h1>").unwrap();
+    std::fs::write(dir.join("dashboard/app.js"), "console.log('board');").unwrap();
+    std::fs::write(dir.join("secrets.env"), "TOKEN=fake-token-not-real").unwrap();
+}
+
+fn pages_app(h: &Harness) -> axum::Router {
+    crate::plugin_pages::router(Arc::new(crate::plugin_pages::PagesState {
+        paths: h.state.paths.clone(),
+        cwd: h.home.clone(),
+        bind_host: "127.0.0.1".into(),
+        allowed_hosts: Vec::new(),
+    }))
+}
+
+async fn page_get(app: axum::Router, uri: &str, host: &str) -> (StatusCode, String, String) {
+    let request = Request::get(uri).header("host", host).body(Body::empty()).unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let kind =
+        response.headers().get("content-type").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+    let bytes = axum::body::to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    (status, kind, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test]
+async fn loaded_plugins_list_their_pages_with_the_page_origin() {
+    let h = harness_with("plugins:\n  enabled: [board]\n", None);
+    board_plugin(&h.home);
+    clite_ext::plugins::load_all(&h.state.paths, &h.state.config, &h.home);
+    // No listener ran when the app was built (the plugin came later): asking starts one.
+    let (_, body) = h.get("/api/plugin-pages", Some(TOKEN)).await;
+    assert_eq!(
+        (&body["plugins"][0]["name"], &body["plugins"][0]["title"]),
+        (&json!("board"), &json!("Deploy board"))
+    );
+    let url = body["plugins"][0]["url"].as_str().unwrap().to_string();
+    assert!(url.starts_with("http://127.0.0.1:") && url.ends_with("/board/dashboard/index.html"), "{url}");
+    assert_eq!(
+        h.get("/api/plugin-pages", Some(TOKEN)).await.1["plugins"][0]["url"],
+        json!(url),
+        "only one listener"
+    );
+    assert_eq!(h.get("/api/plugin-pages", None).await.0, StatusCode::UNAUTHORIZED);
+
+    let mut factory = DefaultFactory::new(clite_core::Paths::at(&h.home));
+    factory.provider = Some("mock".into());
+    let hub = Hub::new(Arc::new(factory), HubOptions::default());
+    let options = AppOptions {
+        token: TOKEN.into(),
+        bind_host: "127.0.0.1".into(),
+        platform: "test".into(),
+        dashboard_dir: None,
+        throttle: None,
+        plugin_origin: "http://127.0.0.1:9999".into(),
+    };
+    let with_origin = Harness { state: crate::app::state(hub, options).unwrap(), ..h };
+    let (_, body) = with_origin.get("/api/plugin-pages", Some(TOKEN)).await;
+    assert_eq!(body["plugins"][0]["url"], json!("http://127.0.0.1:9999/board/dashboard/index.html"));
+    clite_ext::plugins::manager::reset(&with_origin.state.paths);
+}
+
+#[tokio::test]
+async fn the_page_listener_serves_web_assets_of_loaded_plugins_only() {
+    let h = harness_with("plugins:\n  enabled: [board]\n", None);
+    board_plugin(&h.home);
+    clite_ext::plugins::load_all(&h.state.paths, &h.state.config, &h.home);
+    let host = "127.0.0.1:7";
+    let (status, kind, body) = page_get(pages_app(&h), "/board", host).await;
+    assert_eq!(
+        (status, kind.as_str(), body.as_str()),
+        (StatusCode::OK, "text/html; charset=utf-8", "<h1>board</h1>")
+    );
+    let (status, kind, _) = page_get(pages_app(&h), "/board/dashboard/app.js", host).await;
+    assert_eq!((status, kind.as_str()), (StatusCode::OK, "text/javascript; charset=utf-8"));
+    let missing = page_get(pages_app(&h), "/nowhere/index.html", host).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    // Every refusal looks the same, so the listener tells nothing about what exists.
+    for uri in [
+        "/board/secrets.env",
+        "/board/plugin.yaml",
+        "/board/../secrets.env",
+        "/board/dashboard/missing.js",
+        "/",
+    ] {
+        let (status, _, body) = page_get(pages_app(&h), uri, host).await;
+        assert_eq!((status, body.as_str()), (missing.0, missing.2.as_str()), "{uri}");
+    }
+    // A name re-pointed at loopback (DNS rebinding) gets nothing either.
+    assert_eq!(page_get(pages_app(&h), "/board", "evil.example:7").await.0, StatusCode::NOT_FOUND);
+    // A page's own origin is not the dashboard's, so its socket is refused.
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("host", "127.0.0.1:9".parse().unwrap());
+    headers.insert("origin", "http://127.0.0.1:7".parse().unwrap());
+    assert!(!origin_allowed(&headers));
+
+    // Disabled plugins have no page.
+    std::fs::write(h.home.join("config.yaml"), QUIET).unwrap();
+    clite_ext::plugins::load_all(&h.state.paths, &clite_core::Config::from_yaml(QUIET).unwrap(), &h.home);
+    assert_eq!(page_get(pages_app(&h), "/board", host).await.0, StatusCode::NOT_FOUND);
+    clite_ext::plugins::manager::reset(&h.state.paths);
+}
+
+#[tokio::test]
+async fn the_page_listener_starts_only_when_a_plugin_has_a_page() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let h = harness_with("plugins:\n  enabled: [board]\n", None);
+    assert_eq!(crate::plugin_pages::start("127.0.0.1", &h.state.paths, &h.state.config).await.unwrap(), None);
+    clite_ext::plugins::manager::reset(&h.state.paths);
+
+    board_plugin(&h.home);
+    let origin =
+        crate::plugin_pages::start("127.0.0.1", &h.state.paths, &h.state.config).await.unwrap().unwrap();
+    let address = origin.strip_prefix("http://").unwrap().to_string();
+    assert!(address.starts_with("127.0.0.1:"));
+    let mut stream = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let request =
+        format!("GET /board/dashboard/index.html HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.contains("cache-control: no-store") && answer.ends_with("<h1>board</h1>"), "{answer}");
+    assert_eq!(crate::plugin_pages::origin("::1", 5), "http://[::1]:5");
+    assert_eq!(crate::plugin_pages::origin("0.0.0.0", 5), "http://127.0.0.1:5");
+    clite_ext::plugins::manager::reset(&h.state.paths);
 }

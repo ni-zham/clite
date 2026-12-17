@@ -73,7 +73,7 @@ pub fn bind_refusal(host: &str, tls: bool, insecure: bool) -> Option<String> {
     ))
 }
 
-fn display_host(host: &str) -> &str {
+pub fn display_host(host: &str) -> &str {
     if host == "0.0.0.0" || host == "::" { "127.0.0.1" } else { host }
 }
 
@@ -194,6 +194,9 @@ pub async fn serve(hub: Arc<Hub>, options: ServeOptions) -> anyhow::Result<i32> 
     let bind_host = options.host.trim_start_matches('[').trim_end_matches(']').to_string();
     let listener = TcpListener::bind((bind_host.as_str(), options.port)).await?;
     let port = listener.local_addr()?.port();
+    // Before the ready line: a client that reacts to it may ask for the pages right away.
+    let plugin_origin =
+        crate::plugin_pages::start(&bind_host, &hub.factory.paths(), &hub.factory.config()).await?;
     let app = crate::app::build(
         hub.clone(),
         AppOptions {
@@ -202,6 +205,7 @@ pub async fn serve(hub: Arc<Hub>, options: ServeOptions) -> anyhow::Result<i32> 
             platform: options.platform.clone(),
             dashboard_dir: options.dashboard_dir.clone(),
             throttle: None,
+            plugin_origin: plugin_origin.unwrap_or_default(),
         },
     )?;
     let scheme = if tls.is_some() { "https" } else { "http" };

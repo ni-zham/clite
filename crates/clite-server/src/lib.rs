@@ -13,6 +13,7 @@ pub mod audit;
 pub mod auth;
 pub mod limits;
 pub mod openai;
+pub mod plugin_pages;
 pub mod run;
 pub mod tokens;
 pub mod webhooks;
