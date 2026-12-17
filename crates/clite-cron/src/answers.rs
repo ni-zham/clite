@@ -31,6 +31,8 @@ pub struct Autonomy {
     pub guard: Guard,
     pub broker: OperatorBroker,
     pub feedback: Feedback,
+    /// The home's memory vault (lessons, open loops, facts); `None` runs without memory.
+    pub memory: Option<crate::memory::SharedMemory>,
 }
 
 impl Autonomy {
@@ -42,11 +44,23 @@ impl Autonomy {
             broker: OperatorBroker::new(guard.clone()),
             feedback: Feedback::new(guard.clone()),
             guard,
+            memory: None,
         }
     }
 
+    /// The autonomy home of `paths`, with its memory vault when one can be opened.
     pub fn for_home(paths: &Paths, config: &Config) -> Self {
-        Autonomy::new(crate::cron_dir(paths).join("autonomy"), Limits::from_config(config))
+        let home = Autonomy::new(crate::cron_dir(paths).join("autonomy"), Limits::from_config(config));
+        home.with_memory(crate::memory::open_memory(paths, config))
+    }
+
+    pub fn with_memory(self, memory: Option<crate::memory::SharedMemory>) -> Self {
+        Autonomy { memory, ..self }
+    }
+
+    /// The memory vault, borrowed.
+    pub fn memory(&self) -> Option<&dyn crate::memory::CronMemory> {
+        self.memory.as_deref()
     }
 
     /// A person's decision on a queued task, audited: `approve`/`reject` a proposal, `reply`

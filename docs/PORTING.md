@@ -211,10 +211,15 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       (C-lite membuka percakapan, dengan batas harian, jeda berlipat, jam tenang, senyap)
 - [x] `clite-rust cron watchdog|calibration|ideas|lessons|initiative`
 - Beda dengan Python dan yang belum diport (alasan):
-  - Vault memori belum diport (item 4.2), jadi `learning.rs` menyimpan pelajaran di
-    `cron/autonomy/lessons.json`; `ideas.rs` memakai entri `MEMORY.md`/`USER.md` sebagai fakta dan
-    judul sesi terbaru sebagai permintaan; `initiative.rs` belum punya topik dari vault (open loop,
-    fakta basi, konteks terbaru); discoverer open loop dari vault belum ada.
+  - [x] Backlog 12a: pelajaran pindah ke vault memori (kind `lesson`, lewat trait
+    `clite_cron::memory::CronMemory` yang diimplementasikan `clite-memory`; binary memasang
+    opener-nya saat start). `lessons.json` lama diimpor sekali ke vault saat home pertama dibuka
+    lalu diganti nama `lessons.json.imported`. Dari vault juga: open loop, fakta 30 hari, dan
+    pelajaran untuk ide semalam; topik inisiatif (open loop, fakta basi
+    `initiative.check_stale_facts`, konteks 14 hari); discoverer open loop (`open_loop:<id>`); bagian
+    "Coming up" di brief pagi (tanggal 7 hari ke depan di open loop dan fakta). Beda: home tanpa
+    vault tetap memakai `MEMORY.md`/`USER.md` sebagai fakta ide; permintaan terbaru tetap judul
+    sesi.
   - Segel integritas deploy (`clite.core.integrity`) belum diport, jadi watchdog melaporkan loop
     yang tidak pernah berdetak hanya setelah loop lain di mesin itu pernah berdetak.
   - Gateway belum punya `/diam`, `/bicara`, dan kait yang mencatat pesan operator

@@ -23,6 +23,10 @@ use cli::{ChatArgs, Cli, Command, GlobalArgs};
 
 fn main() {
     let cli = Cli::parse();
+    // The autonomous loop reaches the memory vault through clite-cron's opener.
+    clite_cron::memory::install_memory(clite_memory::cron_link::cron_memory_opener(Some(
+        std::sync::Arc::new(clite_tools::gate::redact),
+    )));
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {

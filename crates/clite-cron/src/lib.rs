@@ -26,6 +26,7 @@ pub mod ideas;
 pub mod initiative;
 pub mod jobs;
 pub mod learning;
+pub mod memory;
 pub mod metacog;
 pub mod operator;
 pub mod reports;

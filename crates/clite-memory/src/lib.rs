@@ -9,6 +9,7 @@ pub mod commands;
 pub mod concepts;
 pub mod consolidate;
 pub mod corrections;
+pub mod cron_link;
 pub mod evals;
 pub mod evolve;
 pub mod guard;

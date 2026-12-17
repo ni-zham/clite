@@ -308,6 +308,27 @@ fn give_back(home: &Autonomy) {
     }
 }
 
+static DATE: once_cell::sync::Lazy<regex::Regex> =
+    once_cell::sync::Lazy::new(|| regex::Regex::new(r"\b(\d{4}-\d{2}-\d{2})\b").unwrap());
+
+/// Open loops and facts in memory that name a date in the next `days` (local days).
+pub fn upcoming(home: &Autonomy, settings: &AutonomySettings, now: f64, days: i64) -> Vec<String> {
+    let Some(memory) = home.memory() else { return Vec::new() };
+    let today = local_time(now, &settings.timezone).date_naive();
+    let mut found: Vec<(chrono::NaiveDate, String)> = Vec::new();
+    for item in memory.items(&["open_loop", "fact"], 300, now) {
+        let day = DATE
+            .captures_iter(&item.text)
+            .filter_map(|c| chrono::NaiveDate::parse_from_str(&c[1], "%Y-%m-%d").ok())
+            .find(|day| (0..=days).contains(&(*day - today).num_days()));
+        if let Some(day) = day {
+            found.push((day, clip(&item.text, 140)));
+        }
+    }
+    found.sort();
+    found.into_iter().take(6).map(|(day, text)| format!("  - {day}: {text}")).collect()
+}
+
 /// Once a day, the first tick after `initiative.quiet_hours`: what happened, goals, what waits
 /// for the operator. Nothing is sent on a day with nothing to say.
 pub async fn morning_brief(
@@ -365,6 +386,10 @@ pub async fn morning_brief(
     if !goals.is_empty() {
         sections.push(format!("Goals:\n{}", goals.join("\n")));
     }
+    let upcoming = upcoming(home, settings, now, 7);
+    if !upcoming.is_empty() {
+        sections.push(format!("Coming up:\n{}", upcoming.join("\n")));
+    }
     let stop = home.guard.stopped();
     if let Some(stop) = &stop {
         sections.push(format!(
@@ -376,6 +401,7 @@ pub async fn morning_brief(
         && failed.is_empty()
         && waiting.is_empty()
         && goals.is_empty()
+        && upcoming.is_empty()
         && stop.is_none()
         && ideas.is_empty()
     {
@@ -494,5 +520,25 @@ mod tests {
         *sink.down.lock().unwrap() = false;
         assert!(morning_brief(&home, &deliver, &settings, NOON + 86400.0 + 60.0).await);
         assert!(sink.sent.lock().unwrap()[0].1.contains("STOPPED"));
+    }
+
+    #[test]
+    fn dates_in_memory_in_the_next_week_are_coming_up() {
+        let (_d, home, _sink, _deliver, settings) = setup();
+        let settings = AutonomySettings { timezone: "UTC".into(), ..settings };
+        let now = 1_781_000_000.0; // 2026-06-09 UTC
+        let memory = crate::testing::FakeMemory::default();
+        memory.push("open_loop", "Pay the domain renewal by 2026-06-12", 0.7, now);
+        memory.push("fact", "Visa expired on 2026-01-02, renewed until 2026-06-10", 0.7, now);
+        memory.push("fact", "The lease ends on 2027-01-01", 0.7, now);
+        memory.push("lesson", "Deploy freeze on 2026-06-11", 0.7, now);
+        let home = home.with_memory(Some(Arc::new(memory)));
+        assert_eq!(
+            upcoming(&home, &settings, now, 7),
+            vec![
+                "  - 2026-06-10: Visa expired on 2026-01-02, renewed until 2026-06-10".to_string(),
+                "  - 2026-06-12: Pay the domain renewal by 2026-06-12".to_string(),
+            ]
+        );
     }
 }

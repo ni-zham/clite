@@ -17,9 +17,11 @@
 //! * a topic is not raised again within a week, or ever after it was raised twice unanswered;
 //! * [`InitiativeState::silence`] (`clite-rust cron initiative --silence 3h`) holds it back.
 //!
-//! Not ported: topics from the memory vault (open loops, stale facts, recent context), since
-//! the vault is not ported, and the gateway's `/diam` and `/bicara` commands and its hook that
-//! notes the operator's messages ([`InitiativeState::note_user_message`] is there for it).
+//! Topics also come from the memory vault ([`Autonomy::memory`]): open loops, facts relied on
+//! that nobody confirmed for long (`initiative.check_stale_facts`), and recent context.
+//!
+//! Not ported: the gateway's `/diam` and `/bicara` commands and its hook that notes the
+//! operator's messages ([`InitiativeState::note_user_message`] is there for it).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -87,6 +89,11 @@ pub struct InitiativeSettings {
     pub min_gap_hours: f64,
     pub offer_automation: bool,
     pub check_minutes: f64,
+    /// `initiative.check_stale_facts`: ask whether facts relied on for long still hold.
+    pub check_stale_facts: bool,
+    /// `initiative.stale_fact_uses` (3) and `initiative.stale_fact_days` (90).
+    pub stale_fact_uses: i64,
+    pub stale_fact_days: f64,
 }
 
 impl InitiativeSettings {
@@ -105,6 +112,14 @@ impl InitiativeSettings {
             min_gap_hours: f("initiative.min_gap_hours", 3.0).max(0.0),
             offer_automation: config.get_bool("initiative.offer_automation", true),
             check_minutes: f("initiative.check_minutes", 20.0),
+            check_stale_facts: config.get_bool("initiative.check_stale_facts", true),
+            stale_fact_uses: match f("initiative.stale_fact_uses", 3.0) as i64 {
+                0 => 3,
+                n => n,
+            },
+            stale_fact_days: Some(f("initiative.stale_fact_days", 90.0))
+                .filter(|d| *d != 0.0)
+                .unwrap_or(90.0),
         }
     }
 }
@@ -388,11 +403,65 @@ fn goal_topics(home: &Autonomy) -> Vec<Topic> {
     topics
 }
 
+/// Open loops, facts relied on that nobody confirmed for long, and what memory learned in
+/// the last two weeks.
+fn memory_topics(home: &Autonomy, settings: &InitiativeSettings, now: f64) -> Vec<Topic> {
+    let Some(memory) = home.memory() else { return Vec::new() };
+    let loops = memory.items(&["open_loop"], 20, now);
+    let stale = if settings.check_stale_facts {
+        memory.stale_facts(settings.stale_fact_uses, settings.stale_fact_days, 3, now)
+    } else {
+        Vec::new()
+    };
+    let context: Vec<_> = memory
+        .items(&["fact", "episode"], 60, now)
+        .into_iter()
+        .filter(|i| now - i.changed_at() < 14.0 * 86400.0)
+        .take(12)
+        .collect();
+    let mut topics: Vec<Topic> = loops
+        .iter()
+        .map(|i| Topic {
+            key: format!("loop:{}", i.id),
+            kind: "open_loop".into(),
+            text: format!("Left open in a conversation: {}", clip(&i.text, 300)),
+            why_now: "still open".into(),
+            subject: clip(&i.text, 300),
+        })
+        .collect();
+    topics.extend(stale.iter().map(|i| Topic {
+        key: format!("stale:{}", i.id),
+        kind: "stale_fact".into(),
+        text: format!(
+            "Something you rely on (used {}x) that nobody confirmed for {}: {}",
+            i.use_count,
+            age(now - i.changed_at()),
+            clip(&i.text, 300)
+        ),
+        why_now: "may be out of date: ask whether it still holds".into(),
+        subject: clip(&i.text, 300),
+    }));
+    topics.extend(context.iter().map(|i| Topic {
+        key: format!("memory:{}", i.id),
+        kind: "context".into(),
+        text: format!("From memory ({}): {}", i.kind, clip(&i.text, 300)),
+        why_now: "recent".into(),
+        subject: clip(&i.text, 300),
+    }));
+    topics
+}
+
 /// Everything worth a question, minus what was raised recently or ignored twice.
-pub fn gather_topics(home: &Autonomy, now: f64, data: &Map<String, Value>) -> Vec<Topic> {
+pub fn gather_topics(
+    home: &Autonomy,
+    settings: &InitiativeSettings,
+    now: f64,
+    data: &Map<String, Value>,
+) -> Vec<Topic> {
     let asked: Vec<&Value> = data.get("asked").and_then(Value::as_array).into_iter().flatten().collect();
     let mut topics = task_topics(home, now);
     topics.extend(goal_topics(home));
+    topics.extend(memory_topics(home, settings, now));
     topics
         .into_iter()
         .filter(|topic| {
@@ -418,14 +487,16 @@ pub const INITIATIVE_PROMPT: &str = "\
 You are C-lite, the user's personal agent. You may start a conversation with them in their \
 chat, the way a thoughtful assistant would: one short message, about ONE topic below, that is \
 genuinely useful now. Prefer, in order: unfinished work that needs them (failed tasks, \
-unanswered questions, undecided proposals, goals that are blocked), then a question that \
-follows from what they are working on (a decision they were weighing, a date coming \
-up{automation}). If nothing below is worth interrupting them for, do not write anything.
+unanswered questions, undecided proposals, goals that are blocked, things left open), then a \
+question that follows from what they are working on, or whether something you rely on still \
+holds (a stale_fact: name it and ask; they can confirm or correct it) (a decision they were \
+weighing, a date coming up{automation}). If nothing below is worth interrupting them for, do \
+not write anything.
 
-Rules: write in the language the user speaks with you (Indonesian if unsure). Be specific: \
-name the thing. Ask one question, at most three sentences, no greeting fluff, no lists, no \
-markdown headings. Never invent facts that are not below. Do not ask about private matters \
-the items do not mention.
+Rules: write in the language the user speaks with you (the memory items show it; Indonesian \
+if unsure). Be specific: name the thing. Ask one question, at most three sentences, no \
+greeting fluff, no lists, no markdown headings. Never invent facts that are not below. Do not \
+ask about private matters the items do not mention.
 
 Topics (key | kind | what | why now):
 {topics}
@@ -495,7 +566,7 @@ pub async fn initiative_tick(
         tracing::debug!("no initiative now: {reason}");
         return None;
     }
-    let topics = gather_topics(home, now, &data);
+    let topics = gather_topics(home, settings, now, &data);
     if topics.is_empty() {
         return None;
     }
@@ -662,7 +733,8 @@ mod tests {
         let goals = GoalStore::new(w.home.guard.clone());
         let goal = goals.add("Ship the shop app", "", 24.0, "test", NOW - 86400.0).unwrap();
         goals.report_review(&goal.id, "PROGRESS: blocked, waiting for the payment provider", NOW - HOUR);
-        let keys: Vec<String> = gather_topics(&w.home, NOW, &Map::new()).into_iter().map(|t| t.key).collect();
+        let keys: Vec<String> =
+            gather_topics(&w.home, &w.settings, NOW, &Map::new()).into_iter().map(|t| t.key).collect();
         assert!(keys.contains(&format!("task:{stuck}:question")));
         assert!(keys.iter().any(|k| k.starts_with(&format!("goal:{}", goal.id))));
         assert!(!keys.iter().any(|k| k.contains(&fresh)));
@@ -672,7 +744,7 @@ mod tests {
     fn a_topic_rests_for_a_week_and_is_dropped_after_two_unanswered() {
         let w = world();
         let key = format!("task:{}:question", stuck_task(&w, 7.0, "Deploy staging"));
-        let has = |d: Value| gather_topics(&w.home, NOW, &data(d)).iter().any(|t| t.key == key);
+        let has = |d: Value| gather_topics(&w.home, &w.settings, NOW, &data(d)).iter().any(|t| t.key == key);
         assert!(!has(json!({"asked": [{"at": NOW - 86400.0, "topic": key}]})));
         let twice = json!({"asked": [{"at": NOW - 20.0 * 86400.0, "topic": key},
                                      {"at": NOW - 10.0 * 86400.0, "topic": key}]});
@@ -772,5 +844,28 @@ mod tests {
         assert_eq!(parse_duration("2d"), Some(2.0 * 86400.0));
         assert_eq!(parse_duration("3"), Some(3.0 * HOUR));
         assert_eq!(parse_duration("soon"), None);
+    }
+
+    #[test]
+    fn memory_gives_open_loops_stale_facts_and_recent_context() {
+        let w = world();
+        let memory = crate::testing::FakeMemory::default();
+        let open = memory.push("open_loop", "Send the signed lease back", 0.7, NOW - 86400.0);
+        let stale = memory.push("fact", "The router admin is on port 8291", 0.7, NOW - 200.0 * 86400.0);
+        memory.items.lock().unwrap()[1].use_count = 5;
+        let fresh = memory.push("episode", "They compared two laptops yesterday", 0.7, NOW - 86400.0);
+        let home = w.home.clone().with_memory(Some(std::sync::Arc::new(memory)));
+        let topics = gather_topics(&home, &w.settings, NOW, &Map::new());
+        let find = |key: String| topics.iter().find(|t| t.key == key).cloned().unwrap();
+        assert_eq!(
+            find(format!("loop:{open}")).text,
+            "Left open in a conversation: Send the signed lease back"
+        );
+        let old = find(format!("stale:{stale}"));
+        assert_eq!(old.kind, "stale_fact");
+        assert!(old.text.starts_with("Something you rely on (used 5x) that nobody confirmed for 200 days"));
+        assert_eq!(find(format!("memory:{fresh}")).kind, "context");
+        let quiet = InitiativeSettings { check_stale_facts: false, ..w.settings.clone() };
+        assert!(!gather_topics(&home, &quiet, NOW, &Map::new()).iter().any(|t| t.kind == "stale_fact"));
     }
 }
