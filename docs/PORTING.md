@@ -259,7 +259,31 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 - [x] `clite-rust skills list|search|view`
 - [x] Fase 6b: hub plugin dan skill dari jaringan (sumber, taps, indeks), pemindai ancaman, curator,
       salin skill bawaan
-- [ ] Sampling dan OAuth MCP
+- [x] Sampling dan OAuth MCP (12f; tambahan clite-rust, Python menolak sampling dan hanya memakai
+      header bearer statis):
+  - Sampling: klien mengiklankan kapabilitas `sampling` hanya bila `mcp_servers.<nama>.sampling`
+    aktif (bawaan aktif; `sampling: false` mematikan). Permintaan `sampling/createMessage` (stdio dan
+    di dalam stream SSE HTTP) dijawab dengan model percakapan, atau `sampling.provider`/`model`.
+    Sebelum dikirim, kartu persetujuan lewat gate yang sama dengan aksi tool (kunci
+    `mcp_sampling_<server>`; bypass lolos, auto ke reviewer, run tanpa pengawas ditolak, plan
+    ditanya seperti normal). Kunci lain: `require_approval` (bawaan true), `max_tokens` (batas atas
+    `maxTokens` server, bawaan 4096), `max_requests` (per koneksi, bawaan 25). `includeContext` dan
+    `modelPreferences` diabaikan; audio ditolak. Request yang menunggu jawaban sampling tidak
+    di-timeout selama sampling berjalan.
+  - OAuth: `clite-rust mcp login <nama>` (discovery metadata resource RFC 9728 dari 401 atau
+    well-known, metadata authorization server RFC 8414/OIDC, registrasi klien dinamis RFC 7591 bila
+    tidak ada `oauth.client_id`, PKCE S256, `state`, `resource` RFC 8707, redirect ke loopback),
+    `clite-rust mcp logout <nama>`, status di `mcp list`. Token di `<home>/mcp-auth.json` (0600,
+    masuk daftar path terlindungi dan redaksi), dikirim hanya ke URL tempat token diterbitkan,
+    di-refresh sebelum kedaluwarsa dan sekali saat 401. Kunci `oauth`: `client_id`,
+    `client_secret` (`${VAR}`), `scope`, `callback_port`; `oauth: false` mematikan. Endpoint wajib
+    HTTPS kecuali loopback.
+  - Server MCP: dibanding `catalog.py`/`service.py`/`worker.py`/`process.py`, yang kurang hanya
+    pembersihan per chat; sekarang proses latar dan lingkungan eksekusi sesi chat dilepas saat chat
+    selesai atau timeout. Tidak diport: proses worker terpisah per chat (Rust memutus turn lewat
+    interrupt dan grace), filter skill bersyarat (`requires_*`/`fallback_for_*`, belum ada di
+    skills Rust secara umum), dan alasan akhir sesi `mcp_terminated` di DB (store Rust belum
+    mencatat akhir sesi).
 - [x] Backlog 12a: hook yang terdaftar tetapi belum dipicu sekarang dipicu di titik yang sama
       dengan Python: `transform_terminal_output` (tool terminal, lokal dan jarak jauh),
       `transform_llm_output` (jawaban akhir), `pre_api_request`/`post_api_request`/
