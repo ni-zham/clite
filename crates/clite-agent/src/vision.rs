@@ -33,6 +33,21 @@ fn expand(path: &str, cwd: &std::path::Path) -> PathBuf {
     if expanded.is_absolute() { expanded } else { cwd.join(expanded) }
 }
 
+/// The picture as a content part. BMP is taken here too, as the Python tool does.
+fn image_part(path: &std::path::Path, max_bytes: u64) -> anyhow::Result<Value> {
+    use base64::Engine;
+    let bmp = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("bmp"));
+    if !bmp {
+        return crate::runtime::load_image_part(path, max_bytes);
+    }
+    let meta = std::fs::metadata(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    if meta.len() > max_bytes {
+        anyhow::bail!("{} is {} bytes; the limit is {max_bytes}", path.display(), meta.len());
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(path)?);
+    Ok(json!({"type": "image_url", "image_url": {"url": format!("data:image/bmp;base64,{data}")}}))
+}
+
 #[async_trait]
 impl Tool for AgentVisionTool {
     fn name(&self) -> &str {
@@ -77,7 +92,7 @@ impl Tool for AgentVisionTool {
             return tool_error(format!("Refused to read {}: {reason}.", path.display()));
         }
         let max_bytes = ctx.config.get_u64("attachments.max_bytes").filter(|m| *m > 0).unwrap_or(5_000_000);
-        let part = match crate::runtime::load_image_part(&path, max_bytes) {
+        let part = match image_part(&path, max_bytes) {
             Ok(part) => part,
             Err(e) => return tool_error(format!("{e:#}")),
         };

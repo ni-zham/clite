@@ -1479,3 +1479,65 @@ async fn extension_slash_commands_report_empty_state() {
     let r = rt.slash("/help").await;
     assert!(r.text.contains("/mcp [name]"));
 }
+
+#[tokio::test]
+async fn vision_analyze_asks_the_helper_model_and_returns_only_its_text() {
+    let h = harness();
+    std::fs::write(h.paths.home.join("pic.png"), b"\x89PNG\r\n\x1a\nfake-pixels").unwrap();
+    let provider = Scripted::new(vec![
+        Step::Reply(calls(&[("c1", "vision_analyze", json!({"path": "pic.png", "prompt": "what colour?"}))])),
+        Step::Reply(text("  a red square  ")),
+        Step::Reply(text("It is red.")),
+    ]);
+    let source = Arc::new(Source { providers: vec![("test".into(), provider.clone())], fallbacks: vec![] });
+    let mut setup = h.setup(config(QUIET), source);
+    setup.tools.push(Arc::new(clite_tools::media::vision::VisionAnalyzeTool));
+    let agent = Agent::new(setup, None, route("test"), provider.clone());
+    let (sink, _rx) = EventSink::channel();
+    agent.try_begin_turn();
+    let report = agent.run_turn(Message::user("look at pic.png"), sink).await;
+    agent.end_turn();
+    assert_eq!(report.final_text, "It is red.");
+    let requests = provider.requests.lock().unwrap().clone();
+    // The helper request carries the picture and the question, and no tools.
+    let helper = &requests[1];
+    assert!(helper.tools.is_empty());
+    let parts = helper.messages[0].parts.clone().unwrap();
+    assert_eq!(parts[0]["text"], "what colour?");
+    assert!(parts[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+    // The main model sees only the helper's words.
+    let tool = requests[2].messages.iter().find(|m| m.role == Role::Tool).unwrap();
+    let content = tool.content.clone().unwrap();
+    assert!(content.contains("a red square"), "{content}");
+    assert!(tool.parts.is_none());
+
+    // A missing file and a non-image are reported, not sent.
+    let provider = Scripted::new(vec![
+        Step::Reply(calls(&[
+            ("c1", "vision_analyze", json!({"path": "missing.png"})),
+            ("c2", "vision_analyze", json!({"path": "notes.txt"})),
+            ("c3", "vision_analyze", json!({"path": ""})),
+        ])),
+        Step::Reply(text("ok")),
+    ]);
+    std::fs::write(h.paths.home.join("notes.txt"), "words").unwrap();
+    let source = Arc::new(Source { providers: vec![("test".into(), provider.clone())], fallbacks: vec![] });
+    let mut setup = h.setup(config(QUIET), source);
+    setup.tools.push(Arc::new(clite_tools::media::vision::VisionAnalyzeTool));
+    let agent = Agent::new(setup, None, route("test"), provider.clone());
+    let (sink, _rx) = EventSink::channel();
+    agent.try_begin_turn();
+    agent.run_turn(Message::user("look"), sink).await;
+    agent.end_turn();
+    let requests = provider.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2, "no helper request for a bad path");
+    let results: Vec<String> = requests[1]
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .map(|m| m.content.clone().unwrap_or_default())
+        .collect();
+    assert!(results[0].contains("missing.png"), "{results:?}");
+    assert!(results[1].contains("not an image"), "{results:?}");
+    assert!(results[2].contains("path is required"), "{results:?}");
+}
