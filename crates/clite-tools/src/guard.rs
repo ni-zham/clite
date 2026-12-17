@@ -33,6 +33,17 @@ pub(crate) trait GateHooks: Send + Sync {
     ) -> GateDecision {
         gate::check_tool_action(action, tool_name, matches, strict, ctx).await
     }
+    /// Input to the screen (the `computer` tool). The real gate in tests too, for the same
+    /// reason.
+    async fn check_input(
+        &self,
+        action: &str,
+        tool_name: &str,
+        matches: Vec<gate::DangerMatch>,
+        ctx: &ToolContext,
+    ) -> GateDecision {
+        gate::check_input_action(action, tool_name, matches, ctx).await
+    }
 }
 
 /// The real gate.
@@ -120,6 +131,15 @@ pub(crate) async fn check_action(
     ctx: &ToolContext,
 ) -> GateDecision {
     hooks().check_action(action, tool_name, matches, strict, ctx).await
+}
+
+pub(crate) async fn check_input(
+    action: &str,
+    tool_name: &str,
+    matches: Vec<gate::DangerMatch>,
+    ctx: &ToolContext,
+) -> GateDecision {
+    hooks().check_input(action, tool_name, matches, ctx).await
 }
 
 /// The text the model reads for a refused file operation: the gate's own sentence when it

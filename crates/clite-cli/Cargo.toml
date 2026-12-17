@@ -9,6 +9,12 @@ license.workspace = true
 name = "clite-rust"
 path = "src/main.rs"
 
+[features]
+default = []
+# The computer tool's screen backend (see crates/clite-computer).
+computer = ["clite-tools/computer"]
+computer-wayland = ["clite-tools/computer-wayland"]
+
 [dependencies]
 clite-core.workspace = true
 clite-providers.workspace = true

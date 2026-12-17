@@ -2,6 +2,7 @@
 
 pub mod clarify;
 pub mod code;
+pub mod computer;
 pub mod delegate;
 pub mod file;
 pub mod messaging;

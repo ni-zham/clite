@@ -22,6 +22,7 @@ clite-ext = { path = "crates/clite-ext" }
 clite-mcp-server = { path = "crates/clite-mcp-server" }
 clite-cron = { path = "crates/clite-cron" }
 clite-memory = { path = "crates/clite-memory" }
+clite-computer = { path = "crates/clite-computer" }
 
 anyhow = "1"
 thiserror = "2"

@@ -410,6 +410,12 @@ pub fn doctor(paths: &Paths, config: Result<&Config, &anyhow::Error>, global: &G
     if !unavailable.is_empty() {
         c.check("Tools that cannot run here", false, &unavailable.join(", "), false);
     }
+    if clite_tools::tools::computer::enabled(config) {
+        match clite_tools::tools::computer::backend_status() {
+            Ok(detail) => c.check("Computer tool can see the screen", true, &detail, false),
+            Err(e) => c.check("Computer tool can see the screen", false, &e, false),
+        }
+    }
     let backend = clite_tools::environments::backend(config);
     c.check(
         "Terminal backend exists",

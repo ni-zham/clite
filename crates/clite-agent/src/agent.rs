@@ -1550,13 +1550,20 @@ plan carried out.";
 
 /// The tools plan mode keeps: those that only read, plus the ones that plan (todo), ask
 /// (clarify), hand reading work to subagents (which inherit plan mode), the terminal, whose
-/// commands the gate limits to reading ones, and the browser, whose clicks and typing the gate
-/// refuses in plan mode.
+/// commands the gate limits to reading ones, and the browser and the computer, whose clicks and
+/// typing the gate refuses in plan mode (screenshots still work).
 pub fn allowed_in_plan(tool: &dyn Tool) -> bool {
     tool.read_only()
         || matches!(
             tool.name(),
-            "terminal" | "todo" | "clarify" | "delegate_task" | "session_search" | "memory" | "browser"
+            "terminal"
+                | "todo"
+                | "clarify"
+                | "delegate_task"
+                | "session_search"
+                | "memory"
+                | "browser"
+                | "computer"
         )
 }
 

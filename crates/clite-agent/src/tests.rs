@@ -1103,6 +1103,13 @@ async fn plan_mode_refuses_changing_tools_and_tells_the_model() {
     assert_eq!(crate::memory::strip_turn_context(user.text()), "change a");
 }
 
+#[test]
+fn plan_mode_keeps_the_computer_tool_for_screenshots() {
+    // The gate refuses its input in plan mode; screenshots and the cursor still work.
+    let tool = clite_tools::tools::computer::ComputerTool::native();
+    assert!(crate::agent::allowed_in_plan(&tool));
+}
+
 // ── /goal ────────────────────────────────────────────────────────────────────────────────
 
 const GOAL_QUIET: &str =

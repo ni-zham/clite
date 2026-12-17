@@ -57,7 +57,7 @@ use python::{PythonReading, read_python};
 use self_access::{NEVER_REMEMBERED, detect_self_access, runs_core_changing_cli};
 use shell::{fnmatchcase, guard_parse_limits, readings};
 
-pub use actions::check_tool_action;
+pub use actions::{check_input_action, check_tool_action};
 pub use modes::{command_touches_protected, parse_review, plan_allows_command, protected_path};
 pub use redact::{register_credential_value, unregister_credential_value};
 
@@ -404,14 +404,27 @@ async fn ask(
     keys: BTreeSet<String>,
     ctx: &ToolContext,
 ) -> GateDecision {
+    let choices = if ctx.unattended() {
+        vec![ApprovalChoice::Once, ApprovalChoice::Deny]
+    } else {
+        let pattern_keys: Vec<String> = keys.iter().cloned().collect();
+        offered_choices(&pattern_keys)
+    };
+    ask_offering(command, tool_name, matches, keys, choices, ctx).await
+}
+
+/// Ask with these `choices` on offer, and remember a yes where the answer allows it.
+async fn ask_offering(
+    command: &str,
+    tool_name: &str,
+    matches: Vec<DangerMatch>,
+    keys: BTreeSet<String>,
+    choices: Vec<ApprovalChoice>,
+    ctx: &ToolContext,
+) -> GateDecision {
     let description = matches.iter().map(|m| m.description.as_str()).collect::<Vec<_>>().join("; ");
     let pattern_keys: Vec<String> = keys.iter().cloned().collect();
     let unattended = ctx.unattended();
-    let choices = if unattended {
-        vec![ApprovalChoice::Once, ApprovalChoice::Deny]
-    } else {
-        offered_choices(&pattern_keys)
-    };
     let request = ApprovalRequest {
         command: command.to_string(),
         description: description.clone(),
