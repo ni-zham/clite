@@ -9,6 +9,7 @@ pub mod commands;
 pub mod concepts;
 pub mod consolidate;
 pub mod corrections;
+pub mod evals;
 pub mod guard;
 pub mod keywords;
 pub mod vault;

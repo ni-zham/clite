@@ -19,6 +19,7 @@ once_cell.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 tokio.workspace = true
+serde_yaml.workspace = true
 sha1 = "0.10"
 
 [dev-dependencies]

@@ -1,0 +1,54 @@
+# Memory over time (clite eval memory). A timeline of what consolidation would store across
+# months of conversations, then questions about it. Each operation is what the memory model
+# would answer for one session; `ref` names a fact, `of` points a later operation at one.
+steps:
+  - at: 2026-01-10
+    facts:
+      - {op: add, ref: home, text: "Pengguna tinggal di Jakarta Selatan.", entity: user, origin: user_said}
+      - {op: add, ref: job, text: "The user works as a backend engineer at Tokobaru.", entity: user, origin: user_said}
+      - {op: add, ref: editor, text: "The user's main editor is Neovim.", entity: user, origin: user_said}
+      - {op: add, ref: db, text: "Database staging memakai PostgreSQL 14.", origin: user_said}
+      - {op: add, text: "The user's cat is called Miso.", entity: user, origin: user_said}
+  - at: 2026-02-03
+    facts:
+      - {op: add, ref: gym, text: "Pengguna rutin ke gym setiap Selasa dan Kamis pagi.", entity: user, origin: user_said}
+      - {op: add, ref: coffee, text: "The user probably drinks a lot of coffee.", entity: user, origin: inferred}
+      - {op: add, text: "Laporan mingguan dikirim ke atasan setiap Jumat sore.", origin: user_said}
+  - at: 2026-03-15
+    facts:
+      - {op: update, of: home, text: "Pengguna tinggal di Bandung.", origin: user_said, since: 2026-03-01}
+      - {op: update, of: db, text: "Database staging memakai PostgreSQL 16.", origin: user_said}
+      # A guess that the user switched editor must not overwrite what they said.
+      - {op: update, of: editor, text: "The user's main editor is VS Code.", origin: inferred}
+  - at: 2026-05-20
+    facts:
+      - {op: end, of: gym, origin: user_said}
+      - {op: update, of: job, text: "The user works as a staff engineer at Datakita.", origin: user_said, since: 2026-05-01}
+  - at: 2026-07-02
+    facts:
+      - {op: add, text: "Anak pengguna mulai sekolah SD di bulan Juli.", entity: user, origin: user_said}
+      - {op: add, text: "The user prefers answers in short Indonesian.", entity: user, origin: user_said}
+
+questions:
+  # update: the present answer is the new one, the old is not offered as current
+  - {query: "di mana saya tinggal sekarang?", kind: update, expect: [Bandung], reject: [Jakarta Selatan.]}
+  - {query: "where do I live", kind: update, expect: [Bandung]}
+  - {query: "versi postgres di staging berapa", kind: update, expect: [PostgreSQL 16]}
+  - {query: "where do I work now", kind: update, expect: [Datakita]}
+  # temporal: the past is found when asked about, marked as no longer true
+  - {query: "dulu saya tinggal di mana?", kind: temporal, expect: [Jakarta Selatan, no longer true]}
+  - {query: "where did I work before", kind: temporal, expect: [Tokobaru]}
+  - {query: "since when do I live in Bandung", kind: temporal, expect: [Bandung, since 2026-03-01]}
+  # ended: what stopped holding is not offered as current
+  - {query: "kapan jadwal gym saya", kind: ended, reject: [Selasa dan Kamis]}
+  # origin: a conclusion did not overwrite what the user said
+  - {query: "what editor do I use", kind: origin, expect: [Neovim], reject: [VS Code]}
+  # multi_session: facts from different sessions are both found
+  - {query: "what is my cat's name", kind: multi_session, expect: [Miso]}
+  - {query: "kapan laporan mingguan dikirim", kind: multi_session, expect: [Jumat]}
+  - {query: "anak saya sekolah apa", kind: multi_session, expect: [SD]}
+  - {query: "how should you answer me", kind: multi_session, expect: [short Indonesian]}
+  # abstain: nothing in memory covers these
+  - {query: "what is my blood type", kind: abstain}
+  - {query: "siapa nama dokter gigi saya", kind: abstain}
+  - {query: "which car do I drive", kind: abstain}
