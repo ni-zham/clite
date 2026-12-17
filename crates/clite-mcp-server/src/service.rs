@@ -3,7 +3,9 @@
 //! Chats run one at a time. Each one builds a runtime on the "mcp" platform with the headless
 //! toolset (nobody is watching, so approvals are denied), resumes the session handle it was
 //! given, and closes it when the turn ends. A server only accepts the session handles it has
-//! issued itself, and remembers at most `max_sessions` of them.
+//! issued itself, and remembers at most `max_sessions` of them. When a chat ends (or times out)
+//! the background processes it started are stopped and its execution environment released, as
+//! C-lite's per-chat worker process does.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -219,6 +221,11 @@ impl McpService {
         };
         *self.active.lock().unwrap() = None;
         let session_id = rt.session_id();
+        // As C-lite closes the agent (and its worker process tree) after every chat: the
+        // background processes the chat started are stopped, its containers and remote
+        // connections released.
+        let released = session_id.clone();
+        let _ = tokio::task::spawn_blocking(move || clite_tools::env::reset_environment(&released)).await;
         hooks::fire_and_forget(
             &self.paths.home,
             "on_session_end",

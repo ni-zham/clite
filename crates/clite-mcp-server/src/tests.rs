@@ -133,6 +133,31 @@ async fn chat_sessions_validation_and_timeouts() {
     // The next chat runs normally.
     let r = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "after"})).await;
     assert_eq!(structured(&r)["response"], "You said: after");
+
+    // A background process a chat started does not outlive the chat.
+    let work = tempfile::tempdir().unwrap();
+    let config = Config::load(&paths.config_file()).unwrap();
+    let service = McpService::with(
+        paths.clone(),
+        work.path().to_path_buf(),
+        config,
+        McpSettings::default(),
+        None,
+        Some("mock".into()),
+        None,
+    );
+    let r = protocol::call_tool(
+        &service,
+        "clite_chat",
+        &json!({"prompt": r#"!terminal {"command": "sleep 30", "background": true}"#}),
+    )
+    .await;
+    let chat = structured(&r);
+    assert!(chat["response"].as_str().unwrap().contains("process_id"), "{chat}");
+    let session = chat["session_id"].as_str().unwrap();
+    let started = clite_tools::tools::process::list(Some(session));
+    assert_eq!(started.len(), 1, "the chat started one process");
+    assert!(started.iter().all(|p| p.exit_code().is_some()), "the background process outlived the chat");
 }
 
 #[tokio::test]
