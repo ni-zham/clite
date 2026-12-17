@@ -272,7 +272,8 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 - [x] Tool `mikrotik`: RouterOS API 8728/8729 (rustls, pin CA) dan REST v7, `mikrotik.routers` dengan
       `password_env`, toolset `mikrotik` mati secara bawaan, `clite-rust mikrotik list|test`;
       perintah yang mengubah lewat gate, kelas berisiko (user, firewall, reboot, script) selalu ditanya
-- [ ] Login RouterOS sebelum 6.43 (MD5) tidak didukung
+- [x] Login RouterOS sebelum 6.43: kalau login biasa dijawab `=ret=` (challenge), klien mengirim `=response=00<md5>` sesuai
+      deskripsi API RouterOS (tanpa acuan Python); diuji dengan router API palsu
 - [x] Computer use (fase 10b, branch `fase-10b-computer-use`): crate `clite-computer` (trait `Display`:
       tangkapan layar, posisi kursor, satu input per panggilan; backend mock untuk tes) dan tool
       `computer` di `clite-tools` dengan aksi `screenshot`, `cursor_position`, `move`, `click`,

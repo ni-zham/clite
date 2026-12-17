@@ -174,9 +174,30 @@ fn attr<'a>(words: &'a [String], name: &str) -> Option<&'a str> {
     words.iter().find_map(|w| w.strip_prefix(&prefix))
 }
 
+/// The challenge a router before 6.43 hands out (fixed, so the expected response is known).
+pub(crate) const CHALLENGE: &str = "ebddd18303a54111e2dea05a92ab46b4";
+/// `00` + MD5(0x00, PASSWORD, CHALLENGE's bytes), computed independently.
+pub(crate) const CHALLENGE_RESPONSE: &str = "004357a52607a4963266d61d06c2260201";
+
+/// The login of a router before 6.43: a challenge for any `/login` without a response, then
+/// the response checked.
+fn legacy_login(words: &[String], logged_in: &mut bool) -> Vec<Vec<String>> {
+    match attr(words, "response") {
+        None => vec![vec!["!done".into(), format!("=ret={CHALLENGE}")]],
+        Some(response) if attr(words, "name") == Some(USER) && response == CHALLENGE_RESPONSE => {
+            *logged_in = true;
+            vec![s(&["!done"])]
+        }
+        Some(_) => vec![s(&["!trap", "=message=cannot log in"]), s(&["!done"])],
+    }
+}
+
 /// The scripted answer to one sentence: the reply sentences, and whether to hang up after.
-fn script(words: &[String], logged_in: &mut bool) -> (Vec<Vec<String>>, bool) {
+fn script(words: &[String], logged_in: &mut bool, legacy: bool) -> (Vec<Vec<String>>, bool) {
     let command = words.first().map(String::as_str).unwrap_or("");
+    if command == "/login" && legacy {
+        return (legacy_login(words, logged_in), false);
+    }
     if command == "/login" {
         if attr(words, "name") == Some(USER) && attr(words, "password") == Some(PASSWORD) {
             *logged_in = true;
@@ -264,14 +285,14 @@ fn script(words: &[String], logged_in: &mut bool) -> (Vec<Vec<String>>, bool) {
     }
 }
 
-async fn serve_api<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, log: Arc<ApiLog>) {
+async fn serve_api<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, log: Arc<ApiLog>, legacy: bool) {
     let mut logged_in = false;
     loop {
         let Ok(words) = wire::read_sentence(&mut stream).await else { return };
         let words: Vec<String> = words.iter().map(|w| String::from_utf8_lossy(w).into_owned()).collect();
         log.sentences.lock().unwrap().push(words.clone());
         let tag = words.iter().find_map(|w| w.strip_prefix(".tag=")).map(String::from);
-        let (replies, hang_up) = script(&words, &mut logged_in);
+        let (replies, hang_up) = script(&words, &mut logged_in, legacy);
         for mut reply in replies {
             if let Some(tag) = &tag
                 && reply.first().map(String::as_str) != Some("!fatal")
@@ -292,6 +313,18 @@ async fn serve_api<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, log: Arc<Ap
 pub(crate) async fn fake_api(
     tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
 ) -> (SocketAddr, Arc<ApiLog>) {
+    start_api(tls, false).await
+}
+
+/// Start a fake API router before 6.43 on loopback (the MD5 challenge login).
+pub(crate) async fn fake_legacy_api() -> (SocketAddr, Arc<ApiLog>) {
+    start_api(None, true).await
+}
+
+async fn start_api(
+    tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
+    legacy: bool,
+) -> (SocketAddr, Arc<ApiLog>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let log = Arc::new(ApiLog::default());
@@ -306,10 +339,10 @@ pub(crate) async fn fake_api(
                 match tls {
                     Some(config) => {
                         if let Ok(stream) = tokio_rustls::TlsAcceptor::from(config).accept(tcp).await {
-                            serve_api(stream, log).await;
+                            serve_api(stream, log, legacy).await;
                         }
                     }
-                    None => serve_api(tcp, log).await,
+                    None => serve_api(tcp, log, legacy).await,
                 }
             });
         }

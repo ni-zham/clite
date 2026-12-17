@@ -44,6 +44,8 @@ libc = "0.2"
 tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
 rustls-native-certs = "0.8"
+# mikrotik/: the challenge login of RouterOS before 6.43
+md-5 = "0.10"
 # approval gate (gate/): lookaround patterns, NFKC
 fancy-regex = "0.14"
 unicode-normalization = "0.1"

@@ -3,9 +3,14 @@
 //! One connection per tool call: connect, `/login` with name and password (the plain login of
 //! RouterOS 6.43 and later), send the command with a tag, collect `!re` rows until `!done`.
 //! A `!trap` is the router's error; `!fatal` ends the session.
+//!
+//! A router before 6.43 answers the plain login with a challenge (`!done =ret=<hex>`) instead
+//! of logging in. The client then sends the documented challenge response: `/login =name=<user>
+//! =response=00<hex md5 of a zero byte, the password and the challenge's bytes>`.
 
 use std::time::Duration;
 
+use md5::{Digest, Md5};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -76,10 +81,28 @@ impl Connection {
         }
     }
 
-    /// Log in with name and password.
+    /// Log in with name and password, answering the challenge of a router before 6.43.
     pub async fn login(&mut self, user: &str, password: &str) -> Result<(), RouterError> {
         let words = vec!["/login".to_string(), format!("=name={user}"), format!("=password={password}")];
-        self.send(&words).await?;
+        let Some(challenge) = self.login_exchange(&words).await? else { return Ok(()) };
+        let Some(response) = challenge_response(password, &challenge) else {
+            return Err(RouterError::new(
+                "login failed: the router sent a login challenge that is not valid hex",
+            ));
+        };
+        let words = vec!["/login".to_string(), format!("=name={user}"), format!("=response={response}")];
+        match self.login_exchange(&words).await? {
+            None => Ok(()),
+            Some(_) => {
+                Err(RouterError::new("login failed: the router did not accept the challenge response"))
+            }
+        }
+    }
+
+    /// Send one `/login` sentence: `Ok(None)` when logged in, `Ok(Some(challenge))` when the
+    /// router answered with the challenge of RouterOS before 6.43.
+    async fn login_exchange(&mut self, words: &[String]) -> Result<Option<String>, RouterError> {
+        self.send(words).await?;
         let mut failure: Option<String> = None;
         loop {
             let reply = self.receive().await?;
@@ -92,13 +115,7 @@ impl Connection {
                     if let Some(message) = failure {
                         return Err(RouterError::new(format!("login failed: {message}")));
                     }
-                    if reply.attr("ret").is_some() {
-                        return Err(RouterError::new(
-                            "login failed: the router asked for the challenge login of RouterOS before 6.43, \
-                             which is not supported; upgrade RouterOS",
-                        ));
-                    }
-                    return Ok(());
+                    return Ok(reply.attr("ret").map(String::from));
                 }
                 _ => {}
             }
@@ -155,4 +172,24 @@ impl Connection {
             }
         }
     }
+}
+
+/// The answer to the login challenge of RouterOS before 6.43: `00` followed by the hex MD5 of a
+/// zero byte, the password and the challenge (given as hex). `None` when the challenge is not
+/// hex.
+pub fn challenge_response(password: &str, challenge_hex: &str) -> Option<String> {
+    let challenge = challenge_hex.trim();
+    if challenge.is_empty() || !challenge.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes: Vec<u8> = (0..challenge.len())
+        .step_by(2)
+        .map(|i| challenge.get(i..i + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()))
+        .collect::<Option<_>>()?;
+    let mut md5 = Md5::new();
+    md5.update([0u8]);
+    md5.update(password.as_bytes());
+    md5.update(&bytes);
+    let digest = md5.finalize();
+    Some(format!("00{}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>()))
 }

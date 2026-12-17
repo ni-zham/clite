@@ -6,7 +6,10 @@ use std::sync::Arc;
 use clite_core::{ApprovalChoice, PermissionMode, ReviewVerdict, Tool};
 use serde_json::{Value, json};
 
-use super::{FakeReviewer, FakeUser, Home, PASSWORD, fake_api, router_yaml, test_pki};
+use super::{
+    CHALLENGE, CHALLENGE_RESPONSE, FakeReviewer, FakeUser, Home, PASSWORD, fake_api, fake_legacy_api,
+    router_yaml, test_pki,
+};
 use crate::mikrotik::MikrotikTool;
 
 fn parse(text: &str) -> Value {
@@ -417,4 +420,39 @@ async fn api_ssl_checks_the_pinned_ca() {
     assert_eq!(out["count"], 3, "{out}");
     assert!(out["warning"].as_str().unwrap().contains("tls_insecure_skip_verify"), "{out}");
     assert_eq!(log.commands().iter().filter(|c| *c == "/interface/print").count(), 2);
+}
+
+#[test]
+fn the_challenge_response_matches_the_documented_md5() {
+    use crate::mikrotik::api::challenge_response;
+    assert_eq!(challenge_response(PASSWORD, CHALLENGE).as_deref(), Some(CHALLENGE_RESPONSE));
+    assert_eq!(challenge_response("", CHALLENGE).as_deref(), Some("001ea726ed53ae38520c8334f82d44c9f2"));
+    assert_eq!(challenge_response(PASSWORD, "abc"), None);
+    assert_eq!(challenge_response(PASSWORD, "zz"), None);
+    assert_eq!(challenge_response(PASSWORD, ""), None);
+}
+
+#[tokio::test]
+async fn a_router_before_6_43_gets_the_challenge_login() {
+    let (addr, log) = fake_legacy_api().await;
+    let home = Home::new(&router_yaml("old", addr, "api", &[]), PASSWORD);
+    let user = FakeUser::answering(ApprovalChoice::Deny);
+    let out = call(&home, PermissionMode::Normal, &user, json!({"command": "/interface/print"})).await;
+    assert_eq!(out["count"], 3, "{out}");
+    let logins: Vec<Vec<String>> =
+        log.sentences.lock().unwrap().iter().filter(|s| s[0] == "/login").cloned().collect();
+    assert_eq!(logins.len(), 2, "{logins:?}");
+    assert_eq!(
+        logins[1],
+        vec!["/login".to_string(), "=name=clite".into(), format!("=response={CHALLENGE_RESPONSE}")]
+    );
+    assert_eq!(log.connections(), 1, "one session");
+
+    let wrong = "fake-wrong-password-not-real";
+    let home = Home::new(&router_yaml("old", addr, "api", &[]), wrong);
+    let raw = MikrotikTool
+        .call(json!({"command": "/interface/print"}), &home.ctx(PermissionMode::Normal, &user))
+        .await;
+    assert!(raw.contains("login failed: cannot log in"), "{raw}");
+    assert!(!raw.contains(wrong), "{raw}");
 }
