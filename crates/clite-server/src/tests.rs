@@ -330,10 +330,68 @@ async fn the_dashboard_is_served_and_its_assets_stay_inside_their_folder() {
         assert_eq!(h.get(bad, None).await.0, StatusCode::NOT_FOUND, "{bad}");
     }
 
-    let bare = harness();
-    let (status, body) = bare.get("/", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(body.as_str().unwrap().contains("no dashboard is installed"));
+    // A build in <home>/dashboard is picked up without being named.
+    let in_home = harness();
+    std::fs::create_dir_all(in_home.home.join("dashboard")).unwrap();
+    std::fs::write(in_home.home.join("dashboard/index.html"), "<p>home build</p>").unwrap();
+    let in_home = harness_with_home(in_home);
+    assert_eq!(in_home.get("/", None).await.1, json!("<p>home build</p>"));
+}
+
+/// A new app over the same home, so the dashboard is looked up again.
+fn harness_with_home(old: Harness) -> Harness {
+    let mut factory = DefaultFactory::new(clite_core::Paths::at(&old.home));
+    factory.provider = Some("mock".into());
+    let hub = Hub::new(Arc::new(factory), HubOptions::default());
+    let options = AppOptions {
+        token: TOKEN.into(),
+        bind_host: "127.0.0.1".into(),
+        platform: "test".into(),
+        dashboard_dir: None,
+        throttle: None,
+    };
+    let state = crate::app::state(hub, options).unwrap();
+    Harness { state, ..old }
+}
+
+#[tokio::test]
+async fn the_built_in_dashboard_is_served_when_no_folder_has_one() {
+    let h = harness();
+    assert_eq!(h.state.dashboard, crate::app::Dashboard::Embedded);
+    let response = h.app().oneshot(Request::get("/").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let page = axum::body::to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    let page = String::from_utf8(page.to_vec()).unwrap();
+    assert!(page.contains("<div id=\"root\">"), "{page}");
+
+    // Every file the page loads is there, with the type a browser needs to run it.
+    for (path, kind) in [("/assets/app.js", "text/javascript"), ("/assets/app.css", "text/css")] {
+        assert!(page.contains(path), "index.html does not load {path}");
+        let response = h.app().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert!(response.headers()["content-type"].to_str().unwrap().starts_with(kind), "{path}");
+        let bytes = axum::body::to_bytes(response.into_body(), 10_000_000).await.unwrap();
+        assert!(bytes.len() > 1000, "{path} is empty");
+    }
+    for bad in ["/assets/../index.html", "/assets/..%2fbuild-info.json", "/assets/missing.js", "/assets/"] {
+        assert_eq!(h.get(bad, None).await.0, StatusCode::NOT_FOUND, "{bad}");
+    }
+}
+
+#[test]
+fn the_built_in_dashboard_keeps_to_this_server() {
+    // No address outside the page's own origin is loaded, and nothing reports usage anywhere.
+    let static_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("static");
+    let script = std::fs::read_to_string(static_dir.join("assets/app.js")).unwrap();
+    let style = std::fs::read_to_string(static_dir.join("assets/app.css")).unwrap();
+    for word in ["sendBeacon", "analytics", "gtag(", "sentry", "posthog", "mixpanel"] {
+        assert!(!script.to_lowercase().contains(&word.to_lowercase()), "app.js mentions {word}");
+    }
+    assert!(!script.contains("fetch(\"http"), "app.js fetches another origin");
+    assert!(!style.contains("gradient("), "the dashboard's style has a gradient");
+    assert!(!style.contains("@import") && !style.contains("url(http"), "the style loads from elsewhere");
 }
 
 // ── the OpenAI-compatible API and webhooks ───────────────────────────────────────────────

@@ -10,6 +10,11 @@
 //! - `WS   /api/ws`                      JSON-RPC, the protocol the TUI speaks over stdio
 //! - `GET  /`                            the dashboard (`/assets/` holds its code)
 //!
+//! The dashboard is the build of `apps/web`, embedded in the binary from `static/`. A folder
+//! holding another build (an `index.html` and its `assets/`) takes its place when one is
+//! found, first match wins: `AppOptions::dashboard_dir`, `server.dashboard_dir`, `dashboard/`
+//! next to the executable, `<home>/dashboard`.
+//!
 //! Everything a client can do goes through the WebSocket; the REST routes are read-only.
 //!
 //! Auth: one session token, or a named token from `serve token create`, on every `/api` route
@@ -57,8 +62,8 @@ pub struct AppOptions {
     pub bind_host: String,
     /// The platform sessions opened over the WebSocket report ("desktop", "web" ...).
     pub platform: String,
-    /// Where the dashboard build lives; `None` picks `server.dashboard_dir`, then
-    /// `<home>/dashboard`.
+    /// A folder with a dashboard build to serve instead of the embedded one; `None` looks at
+    /// `server.dashboard_dir`, `dashboard/` next to the executable and `<home>/dashboard`.
     pub dashboard_dir: Option<PathBuf>,
     /// Shared with the caller in tests; otherwise built from `server.rate_limit.*`.
     pub throttle: Option<Arc<TokenThrottle>>,
@@ -76,7 +81,63 @@ pub struct AppState {
     pub paths: Paths,
     pub config: Config,
     pub max_bytes: usize,
-    pub dashboard_dir: PathBuf,
+    pub dashboard: Dashboard,
+}
+
+/// The dashboard build in the binary.
+static EMBEDDED: include_dir::Dir<'static> = include_dir::include_dir!("$CARGO_MANIFEST_DIR/static");
+
+/// Where the dashboard's files come from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Dashboard {
+    /// A build on disk: `index.html` and `assets/`.
+    Folder(PathBuf),
+    /// The build embedded in the binary.
+    Embedded,
+}
+
+impl Dashboard {
+    /// The first folder that holds a build, else the embedded one. A folder the user named
+    /// that holds none is reported, so a typo does not go unnoticed.
+    pub fn pick(explicit: Option<PathBuf>, config: &Config, paths: &Paths) -> Dashboard {
+        let configured = config.get_str("server.dashboard_dir");
+        let named = explicit.or_else(|| (!configured.is_empty()).then(|| PathBuf::from(configured)));
+        if let Some(dir) = &named {
+            if dir.join("index.html").is_file() {
+                return Dashboard::Folder(dir.clone());
+            }
+            tracing::warn!("no index.html in {}; serving the built-in dashboard", dir.display());
+        }
+        let beside_binary =
+            std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("dashboard")));
+        beside_binary
+            .into_iter()
+            .chain([paths.home.join("dashboard")])
+            .find(|dir| dir.join("index.html").is_file())
+            .map_or(Dashboard::Embedded, Dashboard::Folder)
+    }
+
+    /// One file of the build by its path inside it (`index.html`, `assets/app.js`).
+    async fn read(&self, relative: &str) -> Option<(Vec<u8>, &'static str)> {
+        if !Path::new(relative).components().all(|c| matches!(c, Component::Normal(_))) {
+            return None;
+        }
+        match self {
+            Dashboard::Folder(root) => {
+                let (dir, rest) = match relative.split_once('/') {
+                    Some(("assets", rest)) => (root.join("assets"), rest),
+                    _ => (root.clone(), relative),
+                };
+                let file = resolve_asset(&dir, rest)?;
+                let bytes = tokio::fs::read(&file).await.ok()?;
+                Some((bytes, content_type(&file)))
+            }
+            Dashboard::Embedded => {
+                let file = EMBEDDED.get_file(relative)?;
+                Some((file.contents().to_vec(), content_type(Path::new(relative))))
+            }
+        }
+    }
 }
 
 /// The address a request came from, or "unknown" where the listener hides it.
@@ -206,10 +267,7 @@ pub fn state(hub: Arc<Hub>, options: AppOptions) -> anyhow::Result<Arc<AppState>
     } else {
         Audit::off()
     };
-    let dashboard_dir = options.dashboard_dir.clone().unwrap_or_else(|| {
-        let configured = config.get_str("server.dashboard_dir");
-        if configured.is_empty() { paths.home.join("dashboard") } else { PathBuf::from(configured) }
-    });
+    let dashboard = Dashboard::pick(options.dashboard_dir.clone(), &config, &paths);
     Ok(Arc::new(AppState {
         token: options.token,
         bind_host: options.bind_host,
@@ -222,7 +280,7 @@ pub fn state(hub: Arc<Hub>, options: AppOptions) -> anyhow::Result<Arc<AppState>
         hub,
         paths,
         config,
-        dashboard_dir,
+        dashboard,
     }))
 }
 
@@ -384,35 +442,16 @@ async fn api_plugin_pages() -> Response {
 
 // ── the dashboard ────────────────────────────────────────────────────────────────────────
 
-const NO_DASHBOARD: &str = r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>clite-rust</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<style>
-body{font:15px/1.5 ui-monospace,Menlo,Consolas,monospace;margin:3rem auto;max-width:40rem;padding:0 1rem;background:#f4f1ea;color:#2b2a27}
-code{background:#e6e1d6;padding:.1rem .3rem;border-radius:3px}
-h1{font-size:1.1rem;font-weight:600}
-@media (prefers-color-scheme:dark){body{background:#1d1c1a;color:#ddd8cc}code{background:#33312c}}
-</style></head><body>
-<h1>clite-rust is running</h1>
-<p>The server answers on <code>/api/ws</code>, but no dashboard is installed in this home.</p>
-<p>Build <code>apps/web</code> and copy its output to <code>&lt;home&gt;/dashboard</code>, or point
-<code>server.dashboard_dir</code> at it.</p>
-</body></html>
-"#;
-
 fn no_store(mut response: Response) -> Response {
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
 async fn index(State(state): State<Arc<AppState>>) -> Response {
-    let page = state.dashboard_dir.join("index.html");
-    let body = tokio::fs::read(&page).await;
-    let response = match body {
-        Ok(bytes) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], bytes).into_response(),
-        Err(_) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], NO_DASHBOARD).into_response(),
-    };
-    no_store(response)
+    match state.dashboard.read("index.html").await {
+        Some((bytes, kind)) => no_store(([(header::CONTENT_TYPE, kind)], bytes).into_response()),
+        None => json_error(StatusCode::NOT_FOUND, "not found"),
+    }
 }
 
 /// A file under `root`, never outside it.
@@ -447,12 +486,9 @@ async fn asset(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(path): axum::extract::Path<String>,
 ) -> Response {
-    let Some(file) = resolve_asset(&state.dashboard_dir.join("assets"), &path) else {
-        return json_error(StatusCode::NOT_FOUND, "not found");
-    };
-    match tokio::fs::read(&file).await {
-        Ok(bytes) => ([(header::CONTENT_TYPE, content_type(&file))], bytes).into_response(),
-        Err(_) => json_error(StatusCode::NOT_FOUND, "not found"),
+    match state.dashboard.read(&format!("assets/{path}")).await {
+        Some((bytes, kind)) => ([(header::CONTENT_TYPE, kind)], bytes).into_response(),
+        None => json_error(StatusCode::NOT_FOUND, "not found"),
     }
 }
 
