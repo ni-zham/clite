@@ -662,3 +662,20 @@ async fn dispatch_hooks_may_drop_or_rewrite_a_message() {
     bus.unregister_plugin("filter");
     assert!(!has(&texts, "spam"), "{texts:?}");
 }
+
+#[tokio::test]
+async fn a_reaction_in_the_operator_chat_is_feedback_on_a_suggestion() {
+    let h =
+        harness_with("autonomy:\n  escalate_to: local:alice\n", LocalAdapter::new(&["alice", "bob"])).await;
+    let home = clite_cron::Autonomy::for_home(&h.runner.paths, &h.runner.config());
+    let reference = home.feedback.remember("proposal:idea", "Archive old mail", None, clite_cron::now());
+    let source = alice();
+    home.feedback.link_message(&reference, "local", &source.chat_id, "77");
+    let like = vec!["👍".to_string()];
+    let bob = LocalAdapter::source("bob", ChatType::Dm, None);
+    assert_eq!(h.runner.handle_reaction(&bob, "77", &like), None, "not the operator chat");
+    assert_eq!(h.runner.handle_reaction(&source, "78", &like), None, "not a suggestion");
+    assert_eq!(h.runner.handle_reaction(&source, "77", &["🤔".to_string()]), None);
+    assert_eq!(h.runner.handle_reaction(&source, "77", &like), Some("liked"));
+    assert_eq!(home.feedback.stats("proposal:idea", 30.0, clite_cron::now())["liked"], 1.0);
+}

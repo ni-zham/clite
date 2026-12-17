@@ -190,8 +190,15 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 - [x] Fase 4d: WhatsApp Cloud API (adapter gateway; webhook di `/api/webhooks/whatsapp` dari
       `clite-rust serve --gateway` dengan `server.webhooks_enabled`, token verifikasi dan tanda tangan
       `x-hub-signature-256` diperiksa)
-- Menunggu fase berikutnya: transkripsi suara (fase 9), reaksi dan streaming draft, IP cadangan
-  saat api.telegram.org diblokir
+- [x] Backlog 12a: Telegram reaksi, streaming draft dan IP cadangan. Reaksi (`message_reaction`)
+      diteruskan ke runner; di chat operator 👍/👎 pada pesan saran dicatat lewat
+      `Feedback::react`. Di chat pribadi jawaban tampil sebagai draft `sendMessageDraft` (maks. satu
+      per detik, `draft_streaming: false` mematikannya) lalu dikirim sekali; tombol stop draft
+      (`stopped_message_generation`) memotong giliran; draft yang ditolak beralih ke edit. Saat
+      api.telegram.org tidak bisa di-dial, panggilan yang sama dikirim ke `fallback_ips` (atau IP
+      bawaan), lalu ke hasil DoH (cache satu jam), dengan Host dan SNI tetap; alamat yang berhasil
+      dipakai lebih dulu sesudahnya. Catatan: pesan inisiatif di Rust belum dikirim lewat runner,
+      jadi `link_message` belum dipanggil dan reaksi baru berlaku untuk pesan yang sudah ditautkan.
 
 ### Fase 5: cron dan otonomi
 - [x] Crate `clite-cron`: jadwal (`30m`, `every 2h`, cron 5 kolom, ISO), `cron/jobs.json` format Python,

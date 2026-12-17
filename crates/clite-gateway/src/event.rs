@@ -89,6 +89,12 @@ pub enum Inbound {
     Stop {
         source: SessionSource,
     },
+    /// Someone reacted to a message with these emoji (a reaction taken back is not sent).
+    Reaction {
+        source: SessionSource,
+        message_id: String,
+        emojis: Vec<String>,
+    },
 }
 
 /// The outcome of one send.

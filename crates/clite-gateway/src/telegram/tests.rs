@@ -390,3 +390,194 @@ async fn spoken_files_go_as_voice_or_audio_and_others_are_refused() {
         .collect();
     assert!(left.is_empty());
 }
+
+fn private_source(user: i64) -> SessionSource {
+    SessionSource {
+        platform: "telegram".into(),
+        chat_id: user.to_string(),
+        user_id: user.to_string(),
+        user_name: "Ana".into(),
+        chat_type: ChatType::Dm,
+        thread_id: None,
+        chat_name: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn reactions_go_to_the_runner_and_a_drafts_stop_button_interrupts_its_turn() {
+    let b = bot("").await;
+    let adapter = b.adapter(json!({}));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    *adapter.inbox.lock().unwrap() = Some(tx);
+    let reaction = |id: i64, user: Value, emojis: Value| {
+        json!({"update_id": id, "message_reaction": {
+            "chat": {"id": 42, "type": "private"}, "message_id": 900, "user": user,
+            "new_reaction": emojis,
+        }})
+    };
+    let ana = json!({"id": 42, "first_name": "Ana"});
+    adapter.handle_update(&reaction(1, ana.clone(), json!([{"type": "emoji", "emoji": "👍"}]))).await;
+    match rx.try_recv() {
+        Ok(Inbound::Reaction { source, message_id, emojis }) => {
+            assert_eq!((source.chat_id.as_str(), source.user_name.as_str()), ("42", "Ana"));
+            assert_eq!(message_id, "900");
+            assert_eq!(emojis, vec!["👍".to_string()]);
+        }
+        other => panic!("expected a reaction, got {other:?}"),
+    }
+    // Taken back, from a bot, or a custom emoji only: nothing to tell.
+    adapter.handle_update(&reaction(2, ana.clone(), json!([]))).await;
+    adapter
+        .handle_update(&reaction(
+            3,
+            json!({"id": 9, "is_bot": true}),
+            json!([{"type": "emoji", "emoji": "👎"}]),
+        ))
+        .await;
+    adapter.handle_update(&reaction(4, ana, json!([{"type": "custom_emoji", "custom_emoji_id": "5"}]))).await;
+    assert!(rx.try_recv().is_err());
+
+    // A stop for a draft this adapter is not streaming is ignored.
+    let stopped = |id: i64, draft: i64| json!({"update_id": id, "stopped_message_generation": {"chat": {"id": 42, "type": "private"}, "draft_id": draft}});
+    adapter.handle_update(&stopped(5, 77)).await;
+    assert!(rx.try_recv().is_err());
+    assert!(adapter.send_draft(&private_source(42), 77, "Thinking about it").await);
+    adapter.handle_update(&stopped(6, 77)).await;
+    assert!(matches!(rx.try_recv(), Ok(Inbound::Stop { source }) if source.chat_id == "42"));
+    // Each draft stops once.
+    adapter.handle_update(&stopped(7, 77)).await;
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn drafts_are_for_private_chats_and_carry_a_stop_button() {
+    let b = bot("").await;
+    let adapter = b.adapter(json!({}));
+    assert!(adapter.can_draft("42"));
+    assert!(!adapter.can_draft("-100123"));
+    assert!(!b.adapter(json!({"draft_streaming": false})).can_draft("42"));
+
+    assert!(adapter.send_draft(&private_source(42), 5, "Half *done").await);
+    let call = b.fake.calls("sendMessageDraft").pop().unwrap();
+    assert_eq!((call["chat_id"].clone(), call["draft_id"].clone()), (json!(42), json!(5)));
+    assert_eq!(call["parse_mode"], "MarkdownV2");
+    assert_eq!((call["can_stop"].clone(), call["keep_on_stop"].clone()), (json!(true), json!(true)));
+
+    // A text the parser refuses goes plain; a Bot API without drafts turns them off.
+    b.fake.queue_reply(
+        "sendMessageDraft",
+        json!({"ok": false, "error_code": 400, "description": "Bad Request: can't parse entities"}),
+    );
+    assert!(adapter.send_draft(&private_source(42), 5, "odd _text").await);
+    let plain = b.fake.calls("sendMessageDraft").pop().unwrap();
+    assert!(plain.get("parse_mode").is_none());
+    assert_eq!(plain["text"], "odd _text");
+    b.fake
+        .queue_reply("sendMessageDraft", json!({"ok": false, "error_code": 404, "description": "Not Found"}));
+    assert!(!adapter.send_draft(&private_source(42), 6, "again").await);
+    assert!(!adapter.can_draft("42"));
+    assert!(adapter.drafts.lock().unwrap().get(&("42".to_string(), 6)).is_none());
+}
+
+#[tokio::test]
+async fn a_drafted_answer_lands_as_one_message_and_a_refused_draft_falls_back_to_edits() {
+    use crate::live::Stream;
+    let b = bot("").await;
+    let adapter = b.adapter(json!({}));
+    let platform: Arc<dyn Platform> = adapter.clone();
+    let mut stream = Stream::drafting(platform.clone(), private_source(42), Some("10".into()), 0.0, 5);
+    stream.push("The answer is").await;
+    stream.push(" still coming").await; // within the draft interval: not shown yet
+    assert_eq!(b.fake.calls("sendMessageDraft").len(), 1);
+    assert_eq!(adapter.drafts.lock().unwrap().len(), 1);
+    let id = stream.finish(Some("The answer is 42.")).await;
+    assert_eq!(id.as_deref(), Some("1001"));
+    let sent = b.fake.calls("sendMessage");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["reply_parameters"]["message_id"], json!(10));
+    assert!(b.fake.calls("editMessageText").is_empty(), "a draft needs no edits");
+    assert!(adapter.drafts.lock().unwrap().is_empty(), "the stop button is forgotten");
+
+    // Over the draft rate limit: the answer keeps growing by edits instead.
+    b.fake.queue_reply(
+        "sendMessageDraft",
+        json!({"ok": false, "error_code": 429, "parameters": {"retry_after": 30}}),
+    );
+    let mut stream = Stream::drafting(platform, private_source(42), None, 0.0, 5);
+    stream.push("First part of it").await;
+    assert!(!stream.is_drafting());
+    stream.push(" and more").await;
+    stream.finish(Some("First part of it and more, done.")).await;
+    assert_eq!(b.fake.calls("sendMessage").len(), 2);
+    let edits = b.fake.calls("editMessageText");
+    assert!(edits.last().unwrap()["text"].as_str().unwrap().contains("done"), "{edits:?}");
+    assert!(adapter.drafts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn fallback_addresses_are_public_ipv4_only() {
+    use network::*;
+    assert_eq!(
+        parse_fallback_ips(Some(&json!("149.154.167.220, 10.0.0.1,not-an-ip,::1,149.154.167.220"))),
+        vec!["149.154.167.220".to_string()]
+    );
+    assert_eq!(parse_fallback_ips(Some(&json!(["127.0.0.1", "149.154.166.110"]))), vec!["149.154.166.110"]);
+    assert!(parse_fallback_ips(None).is_empty());
+    let answer = json!({"Answer": [
+        {"type": 5, "data": "alias.example"},
+        {"type": 1, "data": "149.154.167.99"},
+    ]});
+    assert_eq!(answer_ips(&answer), vec!["149.154.167.99"]);
+    let api = reqwest::Url::parse("https://api.telegram.org").unwrap();
+    assert!(Fallback::for_base_url(&api, None).enabled());
+    let local = reqwest::Url::parse("http://127.0.0.1:8081").unwrap();
+    assert!(!Fallback::for_base_url(&local, None).enabled());
+}
+
+#[tokio::test]
+async fn a_host_that_cannot_be_dialled_is_reached_through_its_addresses() {
+    use network::*;
+    let b = bot("").await;
+    let port = reqwest::Url::parse(&b.base_url).unwrap().port().unwrap();
+    // The host name resolves to a loopback address nothing listens on; the fake Bot API is on
+    // 127.0.0.1, which only the fallback list names. Nothing leaves this machine.
+    let primary = reqwest::Client::builder()
+        .no_proxy()
+        .resolve(TELEGRAM_API_HOST, "127.0.0.2:0".parse().unwrap())
+        .build()
+        .unwrap();
+    let fallback = Fallback::new(TELEGRAM_API_HOST, vec!["127.0.0.1".into()], Vec::new()).allowing_internal();
+    let url = format!("http://{TELEGRAM_API_HOST}:{port}/bot{TOKEN}/getMe");
+    let response = fallback.send(&primary, |c| c.post(&url).json(&json!({}))).await.unwrap();
+    assert_eq!(response.json::<Value>().await.unwrap()["result"]["username"], "clite_test_bot");
+    assert_eq!(fallback.working_address().as_deref(), Some("127.0.0.1"));
+    // The address that answered is used first from then on.
+    let again = fallback.send(&primary, |c| c.post(&url).json(&json!({}))).await.unwrap();
+    assert!(again.status().is_success());
+    assert_eq!(b.fake.calls("getMe").len(), 2);
+
+    // With no address that answers, the dial error is reported.
+    let dead = Fallback::new(TELEGRAM_API_HOST, vec!["127.0.0.3".into()], Vec::new()).allowing_internal();
+    assert!(dead.send(&primary, |c| c.post(&url)).await.unwrap_err().is_connect());
+}
+
+#[tokio::test]
+async fn doh_discovery_reads_a_records_and_falls_back_to_the_seeds() {
+    use network::*;
+    let app = Router::new().route(
+        "/resolve",
+        axum::routing::get(|| async {
+            axum::Json(
+                json!({"Answer": [{"type": 1, "data": "149.154.167.99"}, {"type": 1, "data": "10.1.1.1"}]}),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh = format!("http://{}/resolve", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let providers = vec![DohProvider { url: doh, accept: None }];
+    assert_eq!(discover_fallback_ips(&client, &providers).await, vec!["149.154.167.99"]);
+    let broken = vec![DohProvider { url: "http://127.0.0.1:9/resolve".into(), accept: None }];
+    assert_eq!(discover_fallback_ips(&client, &broken).await, SEED_FALLBACK_IPS.to_vec());
+}

@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use clite_core::Config;
 use tokio::sync::mpsc;
 
-use crate::event::{Inbound, Keyboard, SendResult};
+use crate::event::{Inbound, Keyboard, SendResult, SessionSource};
 use crate::split::char_count;
 
 /// Where an adapter puts what it receives.
@@ -57,6 +57,19 @@ pub trait Platform: Send + Sync {
     fn streams_answers(&self) -> bool {
         false
     }
+    /// Whether an answer in this chat can be shown as a native draft while it is written
+    /// (Telegram's `sendMessageDraft`); the finished answer is then sent as one message.
+    fn can_draft(&self, _chat_id: &str) -> bool {
+        false
+    }
+    /// Show the answer so far as draft `draft_id` in `source`'s chat. `false` when the
+    /// platform refused it: the caller streams by edits from then on. The draft's stop button
+    /// interrupts the turn of `source`.
+    async fn send_draft(&self, _source: &SessionSource, _draft_id: i64, _text: &str) -> bool {
+        false
+    }
+    /// The draft is over: forget its stop button.
+    fn end_draft(&self, _chat_id: &str, _draft_id: i64) {}
     fn can_send_buttons(&self) -> bool {
         false
     }

@@ -682,7 +682,35 @@ impl Runner {
                     session.runtime().interrupt();
                 }
             }
+            Inbound::Reaction { source, message_id, emojis } => {
+                self.handle_reaction(&source, &message_id, &emojis);
+            }
         }
+    }
+
+    /// A reaction in the operator chat on one of C-lite's own suggestions: a thumbs up or down
+    /// tells it whether more like that is wanted. Anyone else's reaction is ignored.
+    pub fn handle_reaction(
+        &self,
+        source: &SessionSource,
+        message_id: &str,
+        emojis: &[String],
+    ) -> Option<&'static str> {
+        if !self.is_authorized(source) || !self.is_operator_chat(source) {
+            return None;
+        }
+        let config = self.config();
+        let autonomy = clite_cron::Autonomy::for_home(&self.paths, &config);
+        let emojis: Vec<&str> = emojis.iter().map(String::as_str).collect();
+        let now = now_seconds();
+        autonomy.feedback.react(
+            &source.platform,
+            &source.chat_id,
+            message_id,
+            &emojis,
+            &operator_name(source),
+            now,
+        )
     }
 
     /// The message text after plugins had their say (`pre_gateway_dispatch`): `None` when one
@@ -1003,6 +1031,9 @@ impl Runner {
         let typing = start_typing(adapter.clone(), source.chat_id.clone(), source.thread_id.clone());
         let level = runtime.tool_progress();
         let can_edit = adapter.can_edit();
+        // A native draft where the platform has one (Telegram private chats), else edits when
+        // `streaming` is on.
+        let drafting = can_edit && adapter.can_draft(&source.chat_id);
         let streaming = can_edit && adapter.streams_answers();
         let min_interval =
             config.get_f64("display.stream_min_edit_interval").unwrap_or(DEFAULT_MIN_EDIT_INTERVAL);
@@ -1023,8 +1054,13 @@ impl Runner {
             let this = self.me.clone();
             tokio::spawn(async move {
                 let mut progress = Progress::new(adapter.clone(), source.clone());
-                let mut stream = streaming
-                    .then(|| Stream::new(adapter.clone(), source.clone(), reply_to, min_interval, min_first));
+                let mut stream = if drafting {
+                    Some(Stream::drafting(adapter.clone(), source.clone(), reply_to, min_interval, min_first))
+                } else {
+                    streaming.then(|| {
+                        Stream::new(adapter.clone(), source.clone(), reply_to, min_interval, min_first)
+                    })
+                };
                 let mut seen = std::collections::HashSet::new();
                 let mut ending = false;
                 loop {
