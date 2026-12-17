@@ -10,10 +10,10 @@
 //! - `WS   /api/ws`                      JSON-RPC, the protocol the TUI speaks over stdio
 //! - `GET  /`                            the dashboard (`/assets/` holds its code)
 //!
-//! The dashboard is the build of `apps/web`, embedded in the binary from `static/`. A folder
-//! holding another build (an `index.html` and its `assets/`) takes its place when one is
-//! found, first match wins: `AppOptions::dashboard_dir`, `server.dashboard_dir`, `dashboard/`
-//! next to the executable, `<home>/dashboard`.
+//! The dashboard is the build of `apps/web` (with `apps/shared`), embedded in the binary from
+//! `static/`. A folder holding another build (an `index.html` and its `assets/`) takes its
+//! place when one is found, first match wins: `AppOptions::dashboard_dir`,
+//! `server.dashboard_dir`, `dashboard/` next to the executable, `<home>/dashboard`.
 //!
 //! Everything a client can do goes through the WebSocket; the REST routes are read-only.
 //!

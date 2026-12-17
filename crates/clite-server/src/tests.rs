@@ -399,7 +399,7 @@ fn the_built_in_dashboard_keeps_to_this_server() {
 #[test]
 fn the_built_in_dashboard_matches_its_sources() {
     // apps/web/build.mjs records a hash of the sources it bundled; a source change without a
-    // rebuild (npm ci && npm run build --workspace apps/web) fails here instead of shipping stale.
+    // rebuild (in apps/: npm ci && npm run build) fails here instead of shipping stale.
     use sha2::{Digest, Sha256};
     fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -416,7 +416,7 @@ fn the_built_in_dashboard_matches_its_sources() {
         return; // built outside the repository: there are no sources to compare
     }
     let mut files = Vec::new();
-    for dir in ["packages/shared/src", "apps/web/src"] {
+    for dir in ["apps/shared/src", "apps/web/src"] {
         collect(&root.join(dir), &mut files);
     }
     files.push(root.join("apps/web/index.html"));

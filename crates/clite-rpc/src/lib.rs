@@ -5,11 +5,11 @@
 //! reconnect cheap and the sessions a dropped client may come back for, lives in a [`Hub`]
 //! that every connection of a process shares.
 //!
-//! The wire format is `packages/shared/src/contracts.generated.ts` of the Python tree,
-//! protocol version 1. Rust adds a few things on top without breaking it: `session.info`
-//! carries the permission `mode`, a `/goal` run reports as `status.update` with kind `goal`
-//! (clients print the kind as a label), and a subagent's streamed text, which version 1 has no
-//! event for, is left out.
+//! The wire format is `apps/shared/src/contracts.generated.ts`, protocol version 1 (the tests
+//! check against a copy in `tests/fixtures`). A few things sit on top without breaking it:
+//! `session.info` carries the permission `mode`, a `/goal` run reports as `status.update` with
+//! kind `goal` (clients print the kind as a label), and a subagent's streamed text, which
+//! version 1 has no event for, is left out.
 
 pub mod acp;
 mod cron;

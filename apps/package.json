@@ -3,13 +3,13 @@
   "private": true,
   "description": "Node workspaces for the C-lite dashboard: the shared protocol client and the browser dashboard served by clite-rust serve.",
   "workspaces": [
-    "packages/shared",
-    "apps/web"
+    "shared",
+    "web"
   ],
   "scripts": {
     "typecheck": "npm run typecheck --workspaces",
     "test": "npm run test --workspaces",
-    "build": "npm run build --workspace apps/web"
+    "build": "npm run build --workspace web"
   },
   "engines": {
     "node": ">=22"
