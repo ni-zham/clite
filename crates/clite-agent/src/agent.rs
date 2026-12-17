@@ -514,6 +514,15 @@ impl Agent {
                     ("model", json!(self.route().model)),
                 ],
             );
+            self.consolidate_memory(crate::consolidation::Trigger::SessionStart);
+        }
+    }
+
+    /// Turn finished sessions into vault memory in the background, when this is the
+    /// top-level conversation of a home with stored sessions and a vault.
+    fn consolidate_memory(&self, why: crate::consolidation::Trigger) {
+        if self.depth == 0 && self.setup.store.is_some() && self.memory.vault_enabled() {
+            crate::consolidation::trigger(&self.setup.paths, &self.setup.config, why);
         }
     }
 
@@ -1635,6 +1644,7 @@ impl Agent {
             ],
         )
         .await;
+        self.consolidate_memory(crate::consolidation::Trigger::Compaction);
         events.status(
             StatusKind::Compressed,
             format!("context compressed: {} messages -> {}", before.len(), after.len()),

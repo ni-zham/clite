@@ -139,6 +139,9 @@ pub async fn consolidate_home(
     }
     let db = SessionDb::open(&paths.state_db())?;
     let vault = open_home_vault(paths, config, redact.clone())?;
+    if !force && !crate::consolidate::pass_due(&db, &vault.path, &settings, crate::vault::now()) {
+        return Ok(None); // not yet: no model is built
+    }
     let (model, provider) = consolidation_model(paths, config)?;
     let consolidator = Consolidator { provider: provider.as_ref(), model, cancel: cancel.clone() };
     let mut embedder = clite_providers::embeddings::provider_embedder(paths, config).map(|e| match &redact {

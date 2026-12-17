@@ -12,8 +12,9 @@
 //! embedder is given), and low-confidence items nobody used for a long time are forgotten.
 //!
 //! Python runs this from the gateway and the daemons in idle time (`maybe_consolidate`); here
-//! [`maybe_consolidate`] is the entry point a scheduler (clite-cron) can call, and
-//! `clite-rust memory consolidate` runs [`consolidate`] at once.
+//! the agent calls [`maybe_consolidate`] in the background when a session starts and when a
+//! compression finishes (`clite_agent::consolidation`), and `clite-rust memory consolidate`
+//! runs [`consolidate`] at once.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -37,6 +38,9 @@ pub const MAX_TRANSCRIPT_CHARS: usize = 12_000;
 pub const IDLE_SECONDS: f64 = 1800.0;
 pub const MAX_ATTEMPTS_PER_SESSION: u64 = 3;
 const FAILURES_KEY: &str = "memory.consolidation_failures";
+/// When the last pass started (unix seconds), so the interval also holds across processes:
+/// a one-shot `clite-rust -q` and a gateway on the same home share it.
+pub const LAST_PASS_KEY: &str = "memory.consolidation_last_pass";
 
 pub const PROMPT: &str = r#"You maintain the long-term memory of a personal assistant. Read the conversation and the
 facts already stored, then answer with ONE JSON object and nothing else:
@@ -487,6 +491,9 @@ pub async fn consolidate(
                 report.absorb(&counts);
                 report.sessions += 1;
                 watermark = watermark.max(session.settled);
+                // Saved per session: a pass that runs in the background can end with its
+                // process, and a session already applied must not be applied again.
+                let _ = db.set_meta(WATERMARK_KEY, &watermark.to_string());
             }
             Err(e) => {
                 tracing::warn!("consolidating session {} failed: {e}", session.id);
@@ -514,8 +521,10 @@ pub async fn consolidate(
 static LAST_RUN: Lazy<Mutex<HashMap<std::path::PathBuf, f64>>> = Lazy::new(Default::default);
 static RUNNING: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
-/// Consolidate when enabled and the interval has passed since the last pass for this vault;
-/// never two passes at once (`None` when skipped). The entry point for a scheduler.
+/// Consolidate when enabled and the interval has passed since the last pass for this vault
+/// (in this process or, through the session database, any other); never two passes at once
+/// (`None` when skipped). The entry point for a scheduler and for the agent's automatic
+/// triggers (a new session, a finished compression).
 pub async fn maybe_consolidate(
     db: &SessionDb,
     vault: &MemoryVault,
@@ -528,15 +537,35 @@ pub async fn maybe_consolidate(
         return None;
     }
     let current = now_at.unwrap_or_else(now);
-    {
-        let last = LAST_RUN.lock().unwrap_or_else(|p| p.into_inner());
-        if current - last.get(&vault.path).copied().unwrap_or(0.0) < settings.interval_seconds {
-            return None;
-        }
+    if !pass_due(db, &vault.path, settings, current) {
+        return None;
     }
     let _running = RUNNING.try_lock().ok()?;
+    // Checked again under the lock: a pass that just finished has stored its start.
+    if !pass_due(db, &vault.path, settings, current) {
+        return None;
+    }
     LAST_RUN.lock().unwrap_or_else(|p| p.into_inner()).insert(vault.path.clone(), current);
+    let _ = db.set_meta(LAST_PASS_KEY, &current.to_string());
     Some(consolidate(db, vault, settings, model, embedder, Some(current)).await)
+}
+
+/// Whether a pass may run at `current`: enabled, and the interval has passed since the last
+/// pass on this vault in this process and on this session database in any process. Cheap:
+/// callers check it before building the model.
+pub fn pass_due(
+    db: &SessionDb,
+    vault_path: &std::path::Path,
+    settings: &ConsolidationSettings,
+    current: f64,
+) -> bool {
+    if !settings.enabled {
+        return false;
+    }
+    let due = |last: f64| current - last >= settings.interval_seconds;
+    let here = LAST_RUN.lock().unwrap_or_else(|p| p.into_inner()).get(vault_path).copied().unwrap_or(0.0);
+    let stored: f64 = db.get_meta(LAST_PASS_KEY).ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    due(here) && due(stored)
 }
 
 /// Forget when each vault last consolidated (tests).
