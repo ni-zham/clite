@@ -72,6 +72,7 @@ Status: **ada** (sudah di Rust), **sebagian**, **belum**.
 | read_file, write_file, patch, search_files, terminal, process, execute_code, todo, clarify, delegate_task, web_fetch, web_search (Tavily), skills_list, skill_view, memory, session_search | ada |
 | recall, agent_task, cronjob, send_message, send_file, skill_manage | belum |
 | browser, vision_analyze, image_generate, text_to_speech | ada |
+| computer (baru, tanpa acuan Python; mati secara bawaan) | ada |
 | Gate persetujuan (shell, python, file_safety, self_access, redaksi) | ada |
 | Mode persetujuan `smart` (reviewer model) | belum (berjalan seperti `manual`) |
 | Checkpoint dan rollback (`tools/checkpoints.py`, `/rollback`, `/checkpoints`) | belum |
@@ -123,7 +124,8 @@ webhook.
 3. **Mode `/goal`.** Agent terus bekerja sampai target yang disebut tercapai. Daftar goal versi
    Python (add/show/pause/resume/done/remove lewat cron) ikut diport di fase cron.
 4. **Tool MikroTik native** lewat RouterOS API (8728, 8729 TLS) atau REST API RouterOS v7.
-5. **Computer use.**
+5. **Computer use.** Tool `computer` (fase 10b): melihat dan mengendalikan layar mesin tempat
+   clite-rust jalan, mati secara bawaan, setiap input lewat gate.
 
 ## Fase
 
@@ -268,7 +270,41 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       `password_env`, toolset `mikrotik` mati secara bawaan, `clite-rust mikrotik list|test`;
       perintah yang mengubah lewat gate, kelas berisiko (user, firewall, reboot, script) selalu ditanya
 - [ ] Login RouterOS sebelum 6.43 (MD5) tidak didukung
-- [ ] Computer use
+- [x] Computer use (fase 10b, branch `fase-10b-computer-use`): crate `clite-computer` (trait `Display`:
+      tangkapan layar, posisi kursor, satu input per panggilan; backend mock untuk tes) dan tool
+      `computer` di `clite-tools` dengan aksi `screenshot`, `cursor_position`, `move`, `click`,
+      `double_click`, `drag`, `type`, `key`, `scroll`, `wait`. Koordinat = piksel gambar `screenshot`
+      (layar utama diperkecil agar muat batas, lalu dipetakan balik ke layar). Tangkapan disimpan sebagai
+      PNG di `<home>/computer/screenshots/` (20 terakhir); berikan path-nya ke `vision_analyze`.
+      - Mati secara bawaan: tool hanya tersedia dengan `tools.computer.enabled: true` (toolset `computer`
+        ikut `clite-cli` dan `clite-gateway`).
+      - `screenshot`, `cursor_position`, `wait` tanpa persetujuan, juga di `plan`.
+      - Setiap input lewat gate (`gate::check_input_action`, kunci `computer_input`): `plan` menolak,
+        `normal`/`accept-edits` bertanya (sekali / sesi / tolak; "selalu" tidak ditawarkan), `auto`
+        juga bertanya ke pengguna dan tidak menyerahkannya ke model pemeriksa, `bypass` tidak bertanya.
+      - `type` ditolak bila fokus ada di kolom kata sandi: dari API aksesibilitas bila backend bisa
+        membacanya (belum ada backend native yang membacanya), atau dari jendela yang terfokus (judul/aplikasi
+        seperti pinentry, polkit, keyring, "password"). Diperiksa sebelum bertanya dan lagi sesudah disetujui.
+      - Sesi selain `cli`, `tui`, `desktop` (Telegram, Discord, Slack, WhatsApp, cron, api, web ...) hanya
+        boleh melihat; input ditolak kecuali `tools.computer.allow_remote: true` (gate tetap bertanya).
+      - Config: `tools.computer.enabled` (false), `tools.computer.allow_remote` (false),
+        `tools.computer.max_width` (1280), `tools.computer.max_height` (800). Batas tetap: `wait` 30 detik,
+        `type` 5000 karakter, `scroll` 50 langkah.
+      - Backend native (`xcap` untuk tangkapan, `enigo` untuk input) hanya dengan fitur cargo:
+        `cargo build --features computer` (X11; di Wayland tangkapan lewat portal) atau
+        `--features computer-wayland` (input lewat protokol virtual pointer/keyboard wlroots). Build bawaan
+        tanpa fitur tidak butuh pustaka sistem; tool lalu memberi tahu cara membangun ulang.
+        Build Linux butuh paket dev: libxcb, libxrandr, libdbus, libpipewire-0.3, libclang.
+        `clite-rust doctor` menampilkan backend dan ukuran layar bila tool aktif.
+      - Diuji: mock (semua aturan gate, kata sandi, sesi remote, pemetaan koordinat); X11 di Xvfb
+        (tes `#[ignore]` `native_backend_on_a_virtual_display`: tangkapan, klik ganda, tombol, teks, scroll
+        sampai ke server X, dilihat lewat `xev`). Belum diuji: Wayland, Windows, macOS (Windows dan macOS
+        hanya lolos `cargo clippy --target x86_64-pc-windows-gnu|x86_64-apple-darwin` untuk
+        `clite-computer`); posisi pointer setelah `move` belum terverifikasi karena Xvfb di mesin uji tidak
+        menggerakkan pointernya (xdotool juga tidak).
+- [ ] Computer use: deteksi kolom kata sandi lewat aksesibilitas (AT-SPI, UI Automation, AX) belum ada;
+      hanya monitor utama; gambar dikirim sebagai file untuk `vision_analyze`, belum sebagai lampiran
+      hasil tool
 
 ### Fase 11: aplikasi
 - [ ] Cangkang desktop Rust (pengganti Electron) yang menjalankan `serve` dan membuka dashboard
