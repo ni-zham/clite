@@ -6,7 +6,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::Engine as _;
 use clite_core::{
     ApprovalChoice, ApprovalRequest, Approver, Config, Paths, PermissionMode, Tool, ToolContext, async_trait,
 };

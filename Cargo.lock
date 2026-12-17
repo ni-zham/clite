@@ -643,7 +643,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "chrono",
  "dirs 6.0.0",
  "once_cell",
  "regex",
