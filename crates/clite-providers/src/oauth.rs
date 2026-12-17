@@ -6,6 +6,10 @@
 //! "flow", "refresh_token"?, "expires_at"?}}}`. A token is refreshed shortly before it expires,
 //! right before the request that needs it. Nothing here opens a browser: the caller is handed
 //! the URL (or the device code) and decides.
+//!
+//! Every token read from or written to the store is registered as a credential
+//! (`clite_core::credentials`), so redaction masks it in transcripts, logs and error messages;
+//! a logout unregisters it. Error messages built here are scrubbed of registered values.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -74,7 +78,7 @@ pub struct AuthError {
 
 impl AuthError {
     fn new(message: impl Into<String>, code: &str) -> Self {
-        AuthError { message: message.into(), code: code.to_string() }
+        AuthError { message: clite_core::credentials::scrub(&message.into()), code: code.to_string() }
     }
 }
 
@@ -101,6 +105,7 @@ fn read_store(home: &Path) -> Map<String, Value> {
             _ => None,
         });
     let mut store = parsed.unwrap_or_default();
+    clite_core::credentials::register_oauth_store(&Value::Object(store.clone()));
     store.insert("version".into(), json!(AUTH_STORE_VERSION));
     if !store.get("providers").is_some_and(Value::is_object) {
         store.insert("providers".into(), json!({}));
@@ -147,6 +152,9 @@ pub fn provider_tokens(home: &Path, provider: &str) -> Option<Map<String, Value>
 pub fn save_provider_tokens(home: &Path, provider: &str, data: Map<String, Value>) -> std::io::Result<()> {
     let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = read_store(home);
+    for token in clite_core::credentials::oauth_tokens(&data) {
+        clite_core::credentials::register(&token);
+    }
     store["providers"][provider] = Value::Object(data);
     write_store(home, &store)
 }
@@ -155,7 +163,13 @@ pub fn save_provider_tokens(home: &Path, provider: &str, data: Map<String, Value
 pub fn delete_provider_tokens(home: &Path, provider: &str) -> std::io::Result<bool> {
     let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = read_store(home);
-    let removed = store["providers"].as_object_mut().and_then(|p| p.remove(provider)).is_some();
+    let removed = store["providers"].as_object_mut().and_then(|p| p.remove(provider));
+    if let Some(Value::Object(old)) = &removed {
+        for token in clite_core::credentials::oauth_tokens(old) {
+            clite_core::credentials::unregister(&token);
+        }
+    }
+    let removed = removed.is_some();
     if removed {
         write_store(home, &store)?;
     }
@@ -667,13 +681,15 @@ pub async fn refresh_token(home: &Path, profile: &Profile) -> Result<String, Aut
     }
     let resp = post(&config.token_url, Body::Form(form)).await?;
     if let Some((_, desc)) = failure(&resp, "refresh_failed") {
-        let _ = delete_provider_tokens(home, name);
-        return Err(AuthError::new(
+        // Built (and scrubbed) while the tokens are still registered: a server may echo them.
+        let error = AuthError::new(
             format!(
                 "OAuth token refresh for {name} was revoked or expired: {desc}. Run `clite-rust auth login {name}`."
             ),
             "token_revoked",
-        ));
+        );
+        let _ = delete_provider_tokens(home, name);
+        return Err(error);
     }
     let Some(access) = access_token(&resp)
         .or_else(|| resp.get("key").and_then(Value::as_str).map(str::to_string))

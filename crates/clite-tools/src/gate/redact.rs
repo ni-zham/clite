@@ -25,24 +25,23 @@ const MIN_SECRET_LENGTH: usize = 8;
 /// The shortest encoded run masked on its own: shorter runs turn up in ordinary text by chance.
 const MIN_ENCODED_LENGTH: usize = 12;
 
-static CREDENTIAL_VALUES: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
 /// Every name a loaded `.env` defined.
 static LOADED_NAMES: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
 static DEFAULT_ENV_LOADED: Once = Once::new();
 
-/// Register an arbitrary secret value (e.g. an OAuth access token) for redaction.
+/// Register an arbitrary secret value (e.g. an OAuth access token) for redaction. The set is
+/// shared with every crate through `clite_core::credentials`: the providers register the OAuth
+/// tokens they load or receive there.
 pub fn register_credential_value(value: &str) {
-    if value.chars().count() >= MIN_SECRET_LENGTH {
-        CREDENTIAL_VALUES.lock().unwrap_or_else(|e| e.into_inner()).insert(value.to_string());
-    }
+    clite_core::credentials::register(value);
 }
 
 pub fn unregister_credential_value(value: &str) {
-    CREDENTIAL_VALUES.lock().unwrap_or_else(|e| e.into_inner()).remove(value);
+    clite_core::credentials::unregister(value);
 }
 
 pub fn credential_values() -> HashSet<String> {
-    CREDENTIAL_VALUES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    clite_core::credentials::values()
 }
 
 /// Record a `.env` file's entries: their names are credentials, their values are masked.
@@ -60,11 +59,13 @@ pub fn loaded_secret_names() -> HashSet<String> {
 }
 
 /// The default home's `.env` (and the Python home's), read once, so that `redact` without a
-/// context still knows the values.
+/// context still knows the values; and the OAuth tokens of its `auth.json`, so a process that
+/// never logged in itself still masks them (in a log it tails, for instance).
 fn load_default_env() {
     DEFAULT_ENV_LOADED.call_once(|| {
         let paths = clite_core::Paths::resolve(None);
         register_env_entries(&paths.load_secrets());
+        clite_core::credentials::register_oauth_file(&paths.home.join("auth.json"));
     });
 }
 

@@ -220,15 +220,18 @@ fn should_fallback(error: &ProviderError) -> bool {
     }
 }
 
+/// A model call's failure as the user (and the stored transcript) sees it: credentials, OAuth
+/// tokens and bearer headers an error body may echo are masked.
 fn user_message_text(error: &ProviderError) -> String {
-    match error {
+    let text = match error {
         ProviderError::Http { status, message, .. } => {
             let m = message.trim();
             let m: String = m.chars().take(300).collect();
             format!("HTTP {status}: {m}")
         }
         other => other.to_string(),
-    }
+    };
+    clite_tools::gate::redact(&text)
 }
 
 impl Agent {
@@ -941,7 +944,7 @@ impl Agent {
                         st.exit_reason = "interrupted".into();
                         return Flow::Break;
                     }
-                    tracing::warn!("model call failed: {error}");
+                    tracing::warn!("model call failed: {}", clite_tools::gate::redact(&error.to_string()));
                     match self.recover(st, &error).await {
                         Recovery::Retry => continue,
                         Recovery::Restart => return Flow::Continue,

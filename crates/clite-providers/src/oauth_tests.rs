@@ -362,3 +362,38 @@ fn pkce_pairs_and_a_broken_store() {
         .unwrap();
     assert!(provider_tokens(dir.path(), "x").is_none());
 }
+
+#[tokio::test]
+async fn stored_tokens_are_registered_for_redaction_and_kept_out_of_errors() {
+    use clite_core::credentials;
+    let access = "fake-redact-access-not-real";
+    let refresh = "fake-redact-refresh-not-real";
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = Map::new();
+    data.insert("access_token".into(), json!(access));
+    data.insert("refresh_token".into(), json!(refresh));
+    save_provider_tokens(dir.path(), "lab", data.clone()).unwrap();
+    assert!(credentials::values().contains(access) && credentials::values().contains(refresh));
+
+    // A token found in a store written by another process is registered when read.
+    credentials::unregister(access);
+    credentials::unregister(refresh);
+    assert!(provider_tokens(dir.path(), "lab").is_some());
+    assert!(credentials::values().contains(access) && credentials::values().contains(refresh));
+
+    // A server that echoes the refresh token in its refusal: the error does not repeat it.
+    let (base, _fake) = fake_server(vec![(
+        400,
+        json!({"error": "invalid_grant", "error_description": format!("refresh token {refresh} was revoked; Bearer {access}")}),
+    )])
+    .await;
+    let p = profile(&base, OAuthStyle::Standard);
+    let err = refresh_token(dir.path(), &p).await.unwrap_err();
+    assert_eq!(err.code, "token_revoked");
+    assert!(!err.message.contains(refresh) && !err.message.contains(access), "{}", err.message);
+    assert!(err.message.contains("refresh token [REDACTED] was revoked"), "{}", err.message);
+
+    // Logging out (the refused refresh dropped the login) forgets the values.
+    assert!(provider_tokens(dir.path(), "lab").is_none());
+    assert!(!credentials::values().contains(access) && !credentials::values().contains(refresh));
+}

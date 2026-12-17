@@ -663,6 +663,30 @@ async fn non_retryable_errors_end_the_turn() {
 }
 
 #[tokio::test]
+async fn a_failed_call_never_repeats_an_oauth_token() {
+    let token = "fake-agent-oauth-token-not-real";
+    clite_core::credentials::register(token);
+    let h = harness();
+    let provider = Scripted::new(vec![Step::Fail(ProviderError::Http {
+        status: 401,
+        message: format!(
+            "token {token} expired (sent Authorization: Bearer fake-other-bearer-value-not-real)"
+        ),
+        retryable: false,
+        retry_after: None,
+    })]);
+    let agent = h.agent(QUIET, provider.clone(), vec![]);
+    agent.try_begin_turn();
+    let report = agent.run_turn(Message::user("hi"), EventSink::none()).await;
+    agent.end_turn();
+    let error = report.error.clone().unwrap_or_default();
+    assert!(error.contains("token [REDACTED] expired"), "{report:?}");
+    assert!(!error.contains("fake-other-bearer-value-not-real"), "{report:?}");
+    assert!(!report.final_text.contains(token), "{report:?}");
+    clite_core::credentials::unregister(token);
+}
+
+#[tokio::test]
 async fn empty_responses_are_retried() {
     let h = harness();
     let provider = Scripted::new(vec![Step::Reply(text("")), Step::Reply(text("real answer"))]);

@@ -249,7 +249,9 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 - [x] Responses API (model Codex memakainya otomatis), tabel harga dan biaya per panggilan di `/usage`,
       OAuth (PKCE, device code) dan `clite-rust auth login|status|logout`, Bedrock (SigV4, cocok
       dengan vektor uji AWS), Vertex (JWT service account), embeddings
-- [ ] Token OAuth belum didaftarkan ke redactor; biaya di daftar sesi RPC masih kosong
+- [x] Token OAuth (access dan refresh) didaftarkan ke redactor lewat `clite_core::credentials` saat store dibaca/ditulis,
+      dilepas saat logout; error OAuth dan error panggilan model di-redaksi; header Bearer lewat pola yang ada
+- [ ] Biaya di daftar sesi RPC masih kosong
 - [x] Vault memori, recall, konsolidasi; insights; eval dan evolve (`clite-memory`; `clite-rust memory`,
       `insights`, `/insights`, `eval list|run|history|compare|retrieval|memory`,
       `evolve run|list|show|promote|rollback`; suite `core` dan `injection` ikut binary, percobaan eval
