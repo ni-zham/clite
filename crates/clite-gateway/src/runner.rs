@@ -429,6 +429,19 @@ impl Runner {
         label: &str,
         text: &str,
     ) -> Result<(), String> {
+        self.deliver_with_buttons(target, origin, label, text, None).await
+    }
+
+    /// [`Runner::deliver`] with inline buttons under the message (the autonomous loop's
+    /// operator buttons).
+    pub async fn deliver_with_buttons(
+        &self,
+        target: &str,
+        origin: Option<&Value>,
+        label: &str,
+        text: &str,
+        buttons: Option<Keyboard>,
+    ) -> Result<(), String> {
         let config = self.config();
         let (platform, chat, thread) = if target == "origin" {
             let o = origin.cloned().unwrap_or(Value::Null);
@@ -457,7 +470,7 @@ impl Runner {
             thread_id: thread,
             ..SessionSource::default()
         };
-        match self.reply(&source, &format!("[{label}]\n{text}"), None, None).await {
+        match self.reply(&source, &format!("[{label}]\n{text}"), None, buttons).await {
             Some(_) => Ok(()),
             None => Err(format!("the message to {platform}:{chat} could not be sent")),
         }
@@ -1286,6 +1299,19 @@ impl MessageGateway for Runner {
         text: &str,
     ) -> Result<(), String> {
         Runner::deliver(self, target, origin, label, text).await
+    }
+
+    async fn deliver_job_with_buttons(
+        &self,
+        target: &str,
+        origin: Option<&Value>,
+        label: &str,
+        text: &str,
+        buttons: &Value,
+    ) -> Result<(), String> {
+        let keyboard = crate::controls::keyboard_from_json(buttons);
+        let keyboard = (!keyboard.is_empty()).then_some(keyboard);
+        self.deliver_with_buttons(target, origin, label, text, keyboard).await
     }
 
     async fn webhook(&self, platform: &str, body: &[u8], secret: Option<&str>) -> (u16, bool) {

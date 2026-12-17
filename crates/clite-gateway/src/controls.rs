@@ -34,6 +34,27 @@ pub fn approval_keyboard(key: &str, offered: &[&str]) -> Keyboard {
     buttons.chunks(2).map(|row| row.to_vec()).collect()
 }
 
+/// Buttons given as JSON (`[[{"text", "callback_data"}]]`, as the autonomous loop writes
+/// them) as a keyboard. Rows without a usable button are dropped.
+pub fn keyboard_from_json(rows: &serde_json::Value) -> Keyboard {
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let buttons: Vec<Button> = row
+                .as_array()?
+                .iter()
+                .filter_map(|b| {
+                    let text = b.get("text")?.as_str()?;
+                    let data = b.get("callback_data")?.as_str()?;
+                    Some(Button::callback(text, data))
+                })
+                .collect();
+            (!buttons.is_empty()).then_some(buttons)
+        })
+        .collect()
+}
+
 /// Whether `data` is a press the runner handles.
 pub fn is_runner_callback(data: &str) -> bool {
     CALLBACK_PREFIXES.iter().any(|p| data.starts_with(p))

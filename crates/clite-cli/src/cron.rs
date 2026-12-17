@@ -107,6 +107,7 @@ impl JobRunner for AgentRunner {
             error: outcome.error.or_else(|| outcome.interrupted.then(|| "interrupted".to_string())),
             session_id: Some(session_id),
             usage: outcome.usage,
+            ..RunResult::default()
         })
     }
 

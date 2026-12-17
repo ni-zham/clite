@@ -35,6 +35,7 @@ impl JobRunner for FakeRunner {
             error: None,
             session_id: Some(format!("session-{}", request.id)),
             usage: Usage { input_tokens: 10, output_tokens: 5, ..Usage::default() },
+            ..RunResult::default()
         })
     }
     fn skill_message(&self, name: &str) -> Option<String> {

@@ -46,6 +46,26 @@ pub struct RunRequest {
     pub origin: Option<Value>,
     /// Interrupt the run after this long without any activity; zero = never.
     pub inactivity_timeout: Duration,
+    /// The run's step budget (`None`: the runner's own).
+    pub max_turns: Option<u32>,
+    /// The queued task this run works on (autonomous runs only): `agent_task` calls made by the
+    /// run queue children of it.
+    pub task_id: Option<String>,
+    /// A wall-clock limit for the whole run (`agent.run_budget_seconds`).
+    pub run_seconds: Option<f64>,
+    /// How long an approval prompt may wait for its answer (`approvals.timeout`).
+    pub approval_timeout: Option<Duration>,
+    /// Cancelled when the run should stop (the loop stopped, or the task was taken away).
+    pub cancel: CancellationToken,
+}
+
+/// One tool call of a run, as the autonomous loop's bookkeeping needs it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToolUse {
+    pub name: String,
+    pub args: Value,
+    /// The start of the tool's result (at most a few hundred characters).
+    pub result_head: String,
 }
 
 /// How a run ended.
@@ -57,12 +77,33 @@ pub struct RunResult {
     pub error: Option<String>,
     pub session_id: Option<String>,
     pub usage: Usage,
+    /// The run was interrupted (stop switch, shutdown, watchdog).
+    pub interrupted: bool,
+    /// Estimated cost in USD, when the runner knows it.
+    pub cost_usd: f64,
+    /// The tool calls the run made, in order.
+    pub tools: Vec<ToolUse>,
 }
 
 /// Runs one prompt in a fresh unattended agent session.
 #[async_trait]
 pub trait JobRunner: Send + Sync {
     async fn run(&self, request: RunRequest) -> anyhow::Result<RunResult>;
+    /// Run an autonomous task with `approver` answering its approval prompts and its
+    /// `clarify` questions (the operator channel). A runner that cannot take one runs the
+    /// request as an ordinary unattended run, where every approval is refused.
+    async fn run_with(
+        &self,
+        request: RunRequest,
+        approver: Arc<dyn clite_core::approval::Approver>,
+    ) -> anyhow::Result<RunResult> {
+        let _ = approver;
+        self.run(request).await
+    }
+    /// What a task run's prompt may say about the tools and machines `toolsets` give it.
+    fn task_context(&self, _toolsets: &[String]) -> crate::task_prompt::PromptContext {
+        crate::task_prompt::PromptContext::default()
+    }
     /// The message that loads skill `name` into a run, or `None` when there is no such skill.
     fn skill_message(&self, _name: &str) -> Option<String> {
         None
@@ -92,7 +133,11 @@ impl Deliverer for GatewayDeliverer {
         } else {
             name.to_string()
         };
-        gateway.deliver_job(target, job.get("origin").filter(|o| !o.is_null()), &label, text).await
+        let origin = job.get("origin").filter(|o| !o.is_null());
+        match job.get("buttons").filter(|b| b.as_array().is_some_and(|rows| !rows.is_empty())) {
+            Some(buttons) => gateway.deliver_job_with_buttons(target, origin, &label, text, buttons).await,
+            None => gateway.deliver_job(target, origin, &label, text).await,
+        }
     }
 }
 
@@ -265,6 +310,7 @@ pub async fn run_job(
         toolsets: job.toolsets.clone().filter(|t| !t.is_empty()),
         origin: job.origin.clone(),
         inactivity_timeout: options.inactivity_timeout,
+        ..RunRequest::default()
     };
     let mut usage = Usage::default();
     match runner.run(request).await {

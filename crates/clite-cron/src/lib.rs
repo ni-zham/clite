@@ -6,17 +6,27 @@
 //! * [`scheduler`]: the tick that runs due jobs (through a [`scheduler::JobRunner`], so the
 //!   agent stays outside this crate) and the background loop;
 //! * [`goals`]: long-term goals reviewed on their own schedule;
-//! * [`tool`]: the `cronjob` and `agent_task` (goals) tools.
+//! * [`tasks`], [`autonomy`]: the autonomous task queue and the loop that runs it, with
+//!   [`operator`] (who approves a run's risky operations), [`answers`] (the operator's
+//!   buttons and replies), [`reports`], [`spending`], [`feedback`] and [`discovery`];
+//! * [`tool`]: the `cronjob` and `agent_task` tools.
 //!
 //! Every function that depends on the time takes it as an argument, so tests are exact.
 
+pub mod answers;
+pub mod autonomy;
+pub mod discovery;
+pub mod feedback;
 pub mod goals;
 pub mod guard;
 pub mod history;
 pub mod jobs;
+pub mod operator;
+pub mod reports;
 pub mod schedule;
 pub mod scheduler;
 pub mod settings;
+pub mod spending;
 pub mod task_prompt;
 pub mod tasks;
 pub mod tool;
@@ -26,6 +36,8 @@ use std::path::{Path, PathBuf};
 
 use clite_core::Paths;
 
+pub use answers::Autonomy;
+pub use autonomy::{AutonomyLoop, LoopContext, autonomy_tick};
 pub use goals::{Goal, GoalError, GoalStore};
 pub use history::CronHistory;
 pub use jobs::{Job, JobError, JobStore, NewJob};
