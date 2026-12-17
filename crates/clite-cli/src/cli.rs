@@ -153,6 +153,20 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<crate::ext::SkillsAction>,
     },
+    /// Show and manage persistent memory: MEMORY.md/USER.md and the long-term vault.
+    Memory {
+        #[command(subcommand)]
+        action: Option<crate::memory::MemoryAction>,
+    },
+    /// Show usage analytics, tokens and costs.
+    Insights {
+        /// Number of days to analyze (0: all time).
+        #[arg(long, default_value_t = 30)]
+        days: i64,
+        /// Print the raw data as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]

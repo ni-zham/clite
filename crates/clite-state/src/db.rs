@@ -184,7 +184,7 @@ impl SessionDb {
         self.path.as_deref()
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         // A panic while the lock was held cannot leave a transaction half-committed (the
         // `Transaction` guard rolls back on drop), so the connection is still sound.
         self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner())

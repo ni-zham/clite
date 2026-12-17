@@ -7,6 +7,7 @@ mod cron;
 mod ext;
 mod gateway;
 mod hosts;
+mod memory;
 mod repl;
 
 use std::io::IsTerminal;
@@ -129,6 +130,8 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(Command::Plugins { action }) => ext::plugins(&paths, &config, &global, action),
         Some(Command::Hooks { action }) => ext::hooks(&paths, &config, action),
         Some(Command::Skills { action }) => Ok(ext::skills(&paths, &config, &global, action)),
+        Some(Command::Memory { action }) => Ok(memory::command(&paths, &config, action).await),
+        Some(Command::Insights { days, json }) => Ok(memory::insights(&paths, days, json)),
         Some(Command::Doctor) | Some(Command::Config { .. }) => unreachable!("handled above"),
     }
 }

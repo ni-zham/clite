@@ -88,6 +88,7 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
     cmd("status", &[], "", "Show model, session and context usage", true),
     cmd("context", &[], "", "Break down the context window: prompt tiers, tools, history", false),
     cmd("usage", &[], "", "Show token usage for this session", true),
+    cmd("insights", &[], "[days]", "Show usage insights, tokens and costs", false),
     cmd("tasks", &[], "", "Show this session's todo list", true),
     cmd("copy", &[], "", "Copy the last answer to the clipboard", false),
     cmd("debug", &[], "", "Show prompt and context internals", false),
@@ -99,7 +100,7 @@ fn category(name: &str) -> &'static str {
             "Configuration"
         }
         "skills" | "memory" | "plugins" | "hooks" | "mcp" | "hosts" => "Tools & Skills",
-        "help" | "status" | "context" | "usage" | "tasks" | "copy" | "debug" => "Info",
+        "help" | "status" | "context" | "usage" | "insights" | "tasks" | "copy" | "debug" => "Info",
         _ => "Session",
     }
 }
@@ -220,6 +221,7 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
         "status" => handle_status(rt),
         "context" => handle_context(rt),
         "usage" => handle_usage(rt),
+        "insights" => handle_insights(rt, args),
         "tasks" => handle_tasks(rt),
         "copy" => handle_copy(rt),
         "debug" => handle_debug(rt),
@@ -1060,6 +1062,17 @@ fn handle_memory(rt: &Runtime) -> SlashResult {
         lines.push(format!("{label}: {} entries, {used}/{} chars", entries.len(), api.limit(target)));
         lines.extend(entries.iter().map(|e| format!("  - {}", clip(e, 110))));
     }
+    if let Some(vault) = manager.vault() {
+        let counts = vault.counts();
+        let active: Vec<String> = counts
+            .iter()
+            .filter_map(|(k, v)| k.strip_suffix(":active").map(|kind| format!("{kind} {v}")))
+            .collect();
+        lines.push(format!(
+            "Vault (long-term memory): {}",
+            if active.is_empty() { "empty".to_string() } else { active.join(", ") }
+        ));
+    }
     ok(lines.join("\n"))
 }
 
@@ -1223,6 +1236,20 @@ fn handle_context(rt: &Runtime) -> SlashResult {
         data: json!({"used_tokens": ctx.used_tokens, "context_length": ctx.window_tokens, "usage_percent": percent,
                      "compression_count": agent.compression_count()}),
         ..Default::default()
+    }
+}
+
+fn handle_insights(rt: &Runtime, args: &str) -> SlashResult {
+    let days = match args.trim() {
+        "" => 30,
+        text => match text.parse::<i64>() {
+            Ok(n) => n.max(1),
+            Err(_) => return ok(format!("Invalid days argument: {text:?}. Expected an integer.")),
+        },
+    };
+    match clite_state::SessionDb::open(&rt.paths().state_db()).and_then(|db| db.insights(days)) {
+        Ok(data) => ok(clite_state::insights::format_insights(&data)),
+        Err(e) => ok(format!("Database not available: {e}")),
     }
 }
 

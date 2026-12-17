@@ -408,6 +408,7 @@ dependencies = [
  "clite-ext",
  "clite-gateway",
  "clite-mcp-server",
+ "clite-memory",
  "clite-providers",
  "clite-rpc",
  "clite-server",

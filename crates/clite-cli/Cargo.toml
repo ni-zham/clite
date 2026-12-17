@@ -14,6 +14,7 @@ clite-core.workspace = true
 clite-providers.workspace = true
 clite-tools.workspace = true
 clite-state.workspace = true
+clite-memory.workspace = true
 clite-agent.workspace = true
 clite-tui.workspace = true
 clite-rpc.workspace = true

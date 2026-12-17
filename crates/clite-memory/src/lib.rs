@@ -5,6 +5,7 @@
 //! `MEMORY.md`/`USER.md` (the small curated files every prompt carries) stay in
 //! `clite-state`; this crate holds everything that does not fit there.
 
+pub mod commands;
 pub mod concepts;
 pub mod consolidate;
 pub mod corrections;

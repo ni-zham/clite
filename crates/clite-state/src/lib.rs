@@ -12,6 +12,7 @@ use clite_core::Usage;
 
 mod db;
 mod export;
+pub mod insights;
 mod lock;
 pub use lock::FileLock;
 pub mod memory;
