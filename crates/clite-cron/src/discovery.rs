@@ -2,9 +2,17 @@
 //! whose last run failed, and a file dropped in `cron/autonomy/inbox/`; plus telling the
 //! operator about proposals and closing the ones nobody answered.
 //!
-//! Not ported: the proposal discoverers that read memory and past sessions (open loops,
-//! repeated requests, failing skills, skill drafts) and plugin discoverers.
+//! Proposals are made through [`propose`] (skill drafts: [`crate::skill_drafts`]; overnight
+//! ideas: [`crate::ideas`]).
+//!
+//! Not ported: the proposal discoverers that read the memory vault and past sessions (open
+//! loops, repeated requests), failing skills (needs the skills curator) and plugin
+//! discoverers.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use once_cell::sync::Lazy;
 use serde_json::json;
 
 use crate::answers::Autonomy;
@@ -14,6 +22,9 @@ use crate::operator::proposal_buttons;
 use crate::reports::Deliver;
 use crate::settings::AutonomySettings;
 use crate::tasks::{NewTask, PROPOSED, id, num, text};
+
+/// Patterns across 30 or 90 days do not change minute to minute.
+pub const REPEAT_SCAN_SECONDS: f64 = 3600.0;
 
 /// A cron job whose last run failed becomes a task to find out why (once per failed run).
 pub fn discover_cron_failures(
@@ -123,6 +134,66 @@ pub fn discover_inbox(home: &Autonomy, settings: &AutonomySettings, now: f64) ->
     added
 }
 
+/// Which kinds of proposal run without waiting, per mode (`autonomy.auto_approve` overrides).
+pub fn auto_approved_kinds(settings: &AutonomySettings) -> Vec<String> {
+    if let Some(kinds) = &settings.auto_approve {
+        return kinds.clone();
+    }
+    let kinds: &[&str] = match settings.mode() {
+        "manual" => &[],
+        "full" => &["open_loop", "skill_fix", "repeat"],
+        _ => &["open_loop", "skill_fix"],
+    };
+    kinds.iter().map(|k| k.to_string()).collect()
+}
+
+/// Offer `prompt` as a proposal (or queue it at once when its kind, the part of `key` before
+/// the first `:`, is auto-approved). Returns 1 when a task was made, else 0.
+pub fn propose(
+    home: &Autonomy,
+    settings: &AutonomySettings,
+    prompt: &str,
+    title: &str,
+    reason: &str,
+    key: &str,
+    now: f64,
+) -> usize {
+    let kind = key.split(':').next().unwrap_or("");
+    if let Some(why_not) = home.feedback.muted(&format!("proposal:{kind}"), title, now) {
+        tracing::info!("proposal {:?} held back: {why_not}", crate::tasks::clip(title, 80));
+        return 0;
+    }
+    let automatic = auto_approved_kinds(settings).iter().any(|k| k == kind);
+    let new = NewTask {
+        title: title.to_string(),
+        source: if automatic { "proposal:auto" } else { "proposal" }.to_string(),
+        dedupe_key: Some(key.to_string()),
+        proposed: !automatic,
+        reason: reason.to_string(),
+        max_open: Some(if automatic { settings.max_open_tasks } else { settings.max_proposals }.max(1)),
+        ..NewTask::new(prompt)
+    };
+    match home.queue.add(new, now) {
+        Ok(task) => usize::from(task.is_some()),
+        Err(e) => {
+            tracing::info!("proposal not made: {e}");
+            0
+        }
+    }
+}
+
+/// For a slow scan: `true` (and the time noted) at most once per `every` seconds per home.
+pub fn scan_due(home: &Autonomy, name: &str, now: f64, every: f64) -> bool {
+    static LAST: Lazy<Mutex<HashMap<String, f64>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+    let key = format!("{name}:{}", home.queue.directory.display());
+    let mut last = LAST.lock().unwrap();
+    if now - last.get(&key).copied().unwrap_or(0.0) < every {
+        return false;
+    }
+    last.insert(key, now);
+    true
+}
+
 /// Tell the operator about proposals they have not heard of yet: one message each, with
 /// Approve/Reject and "never suggest this again" buttons.
 pub async fn notify_proposals(
@@ -204,6 +275,9 @@ pub fn run_discovery(
         added += discover_inbox(home, settings, now);
     }
     if settings.proposals {
+        if scan_due(home, "skill_drafts", now, REPEAT_SCAN_SECONDS) {
+            added += crate::skill_drafts::discover_skill_drafts(home, settings, now);
+        }
         expire_proposals(home, settings, now); // closing old ones is not new work
     }
     added

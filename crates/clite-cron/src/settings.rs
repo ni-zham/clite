@@ -90,6 +90,10 @@ pub struct AutonomySettings {
     pub lessons: bool,
     /// `memory.vault_enabled`: lessons are kept and shown.
     pub vault_enabled: bool,
+    /// `autonomy.skill_drafts.enabled`: offer a skill for work verified several times.
+    pub skill_drafts: bool,
+    /// `autonomy.skill_drafts.min_runs`.
+    pub skill_draft_min_runs: usize,
 }
 
 impl Default for AutonomySettings {
@@ -159,6 +163,8 @@ impl AutonomySettings {
             clarify_below: config.get_f64("autonomy.clarify_below").unwrap_or(0.4),
             lessons: config.get_bool("autonomy.lessons", true),
             vault_enabled: config.get_bool("memory.vault_enabled", true),
+            skill_drafts: config.get_bool("autonomy.skill_drafts.enabled", true),
+            skill_draft_min_runs: f64_or(config, "autonomy.skill_drafts.min_runs", 3.0).max(0.0) as usize,
         }
     }
 

@@ -30,6 +30,7 @@ pub mod sandbox;
 pub mod schedule;
 pub mod scheduler;
 pub mod settings;
+pub mod skill_drafts;
 pub mod spending;
 pub mod task_prompt;
 pub mod tasks;
