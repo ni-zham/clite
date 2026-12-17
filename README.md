@@ -79,6 +79,7 @@ approvals:
 ```
 
 Satu nilai bisa diubah tanpa membuka editor: `clite-rust config set model.default <model>`.
+Kunci yang tersedia: [docs/konfigurasi.md](docs/konfigurasi.md).
 
 ## Struktur
 
@@ -135,6 +136,12 @@ npm run build      # menulis ulang crates/clite-server/static
 Hasil build dashboard ikut di-commit. Sebuah tes Rust mencocokkan hash sumber dashboard dengan
 `crates/clite-server/static/build-info.json`, jadi setiap perubahan di `apps/web` atau
 `apps/shared` harus diikuti `npm run build`.
+
+## Dokumentasi
+
+- [Arsitektur](docs/arsitektur.md): peta crate dan alur satu giliran
+- [Konfigurasi](docs/konfigurasi.md): kunci utama `config.yaml`
+- [Konektor ARTEX](docs/konektor-artex.md): contoh menyambungkan MCP server
 
 ## Lisensi
 
