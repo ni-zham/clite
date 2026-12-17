@@ -581,3 +581,57 @@ async fn doh_discovery_reads_a_records_and_falls_back_to_the_seeds() {
     let broken = vec![DohProvider { url: "http://127.0.0.1:9/resolve".into(), accept: None }];
     assert_eq!(discover_fallback_ips(&client, &broken).await, SEED_FALLBACK_IPS.to_vec());
 }
+
+#[tokio::test]
+async fn an_operator_approval_button_round_trips_through_telegram() {
+    use clite_core::messaging::MessageGateway;
+    let b = bot("").await;
+    std::fs::write(
+        b.home.join("config.yaml"),
+        "memory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\nautonomy:\n  escalate_to: telegram:42\n",
+    )
+    .unwrap();
+    let paths = Paths::at(&b.home);
+    let mut factory = clite_rpc::hub::DefaultFactory::new(paths.clone());
+    factory.provider = Some("mock".into());
+    let runner =
+        crate::Runner::new(crate::RunnerOptions { paths: paths.clone(), factory: Arc::new(factory) });
+    runner.add_platform(b.adapter(json!({"allowed_users": [42, 43]})) as Arc<dyn Platform>).await.unwrap();
+    runner.start();
+    let home = clite_cron::Autonomy::for_home(&paths, &Config::default());
+    let entry =
+        home.broker.request("t1", "clean", "run: rm -rf build", "it deletes files", clite_cron::now());
+    let request = entry["id"].as_str().unwrap().to_string();
+    let buttons = clite_cron::operator::approval_buttons(&request);
+    runner
+        .deliver_job_with_buttons("telegram:42", None, "needs approval", "Approval needed", &buttons)
+        .await
+        .unwrap();
+    let sent = b
+        .fake
+        .wait_call("sendMessage", |c| c["text"].as_str().unwrap_or("").contains("Approval needed"))
+        .await;
+    let refuse = sent["reply_markup"]["inline_keyboard"][0][1].clone();
+    assert_eq!(refuse["text"], "❌ Tolak");
+
+    let press = |id: i64, user: i64, chat: i64| {
+        json!({"update_id": id, "callback_query": {
+            "id": format!("cb{id}"), "from": {"id": user, "first_name": "Ana"}, "data": refuse["callback_data"],
+            "message": {"message_id": 1001, "chat": {"id": chat, "type": "private"}},
+        }})
+    };
+    // An allowed user in another chat is not the operator.
+    b.fake.updates.lock().unwrap().push_back(press(1, 43, 43));
+    let refused = b.fake.wait_call("answerCallbackQuery", |c| c["callback_query_id"] == "cb1").await;
+    assert_eq!(refused["text"], "You are not the operator of this agent.");
+    assert_eq!(home.broker.get(&request).unwrap()["status"], "pending");
+
+    b.fake.updates.lock().unwrap().push_back(press(2, 42, 42));
+    let answered = b.fake.wait_call("answerCallbackQuery", |c| c["callback_query_id"] == "cb2").await;
+    assert_eq!(answered["text"], "Refused.");
+    let edit = b.fake.wait_call("editMessageText", |c| c["message_id"] == 1001).await;
+    assert_eq!(edit["reply_markup"], json!({"inline_keyboard": []}));
+    assert!(edit["text"].as_str().unwrap().replace('\\', "").contains("rm -rf build"), "{edit}");
+    assert_eq!(home.broker.get(&request).unwrap()["status"], "denied");
+    runner.stop().await;
+}

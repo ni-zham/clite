@@ -400,3 +400,61 @@ async fn the_gateway_answers_and_takes_a_button_press() {
     assert_eq!(told["flags"], 64);
     runner.stop().await;
 }
+
+#[tokio::test]
+async fn an_operator_proposal_button_is_answered_through_discord() {
+    use clite_core::messaging::MessageGateway;
+    let s = server().await;
+    std::fs::write(
+        s.home.join("config.yaml"),
+        "memory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\nautonomy:\n  escalate_to: discord:c1\n",
+    )
+    .unwrap();
+    let paths = Paths::at(&s.home);
+    let mut factory = clite_rpc::hub::DefaultFactory::new(paths.clone());
+    factory.provider = Some("mock".into());
+    let runner =
+        crate::Runner::new(crate::RunnerOptions { paths: paths.clone(), factory: Arc::new(factory) });
+    runner.add_platform(s.adapter() as Arc<dyn Platform>).await.unwrap();
+    runner.start();
+    s.fake.wait_connected().await;
+    let home = clite_cron::Autonomy::for_home(&paths, &Config::default());
+    let new = clite_cron::tasks::NewTask {
+        title: "Tidy the downloads folder".into(),
+        proposed: true,
+        ..clite_cron::tasks::NewTask::new("Tidy it.")
+    };
+    let task = home.queue.add(new, clite_cron::now()).unwrap().unwrap();
+    let id = clite_cron::tasks::id(&task).to_string();
+    let buttons = clite_cron::operator::proposal_buttons(&id);
+    runner.deliver_job_with_buttons("discord:c1", None, "C-lite", "A suggestion", &buttons).await.unwrap();
+    let posted = s.fake.wait_call("POST", "/channels/c1/messages", |c| c["components"].is_array()).await;
+    let message_id = posted["_id"].as_str().unwrap().to_string();
+    let reject = posted["components"][0]["components"][1]["custom_id"].clone();
+    assert_eq!(reject, json!(format!("pp:{id}:no")));
+
+    let press = |interaction: &str, user: &str| {
+        json!({
+            "id": interaction, "token": format!("{interaction}token"), "type": 3, "application_id": "app1",
+            "channel_id": "c1", "user": {"id": user, "username": "someone"},
+            "message": {"id": message_id}, "data": {"custom_id": reject},
+        })
+    };
+    s.fake.push("INTERACTION_CREATE", press("i5", "77"));
+    let refused = s.fake.wait_call("POST", "/webhooks/app1/i5token", |_| true).await;
+    assert_eq!(refused["content"], "You are not the operator of this agent.");
+    assert_eq!(clite_cron::tasks::status(&home.queue.get(&id).unwrap()), "proposed");
+
+    s.fake.push("INTERACTION_CREATE", press("i6", "42"));
+    let told = s.fake.wait_call("POST", "/webhooks/app1/i6token", |_| true).await;
+    assert_eq!(told["content"], "Rejected.");
+    let closed = s
+        .fake
+        .wait_call("PATCH", &format!("/channels/c1/messages/{message_id}"), |c| {
+            c["content"].as_str().unwrap_or("").contains("Rejected by")
+        })
+        .await;
+    assert_eq!(closed["components"], json!([]));
+    assert_ne!(clite_cron::tasks::status(&home.queue.get(&id).unwrap()), "proposed");
+    runner.stop().await;
+}

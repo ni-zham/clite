@@ -363,3 +363,58 @@ async fn the_gateway_answers_over_socket_mode_and_takes_a_button_press() {
     s.fake.wait_call("chat.postEphemeral", |c| c["user"] == "U42").await;
     runner.stop().await;
 }
+
+#[tokio::test]
+async fn an_operator_approval_button_is_answered_through_slack() {
+    use clite_core::messaging::MessageGateway;
+    let s = server().await;
+    std::fs::write(
+        s.home.join("config.yaml"),
+        "memory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\nautonomy:\n  escalate_to: slack:D1\n",
+    )
+    .unwrap();
+    let paths = Paths::at(&s.home);
+    let mut factory = clite_rpc::hub::DefaultFactory::new(paths.clone());
+    factory.provider = Some("mock".into());
+    let runner =
+        crate::Runner::new(crate::RunnerOptions { paths: paths.clone(), factory: Arc::new(factory) });
+    runner.add_platform(s.adapter() as Arc<dyn Platform>).await.unwrap();
+    runner.start();
+    s.fake.wait_connected().await;
+    let home = clite_cron::Autonomy::for_home(&paths, &Config::default());
+    let entry =
+        home.broker.request("t1", "clean", "run: rm -rf build", "it deletes files", clite_cron::now());
+    let request = entry["id"].as_str().unwrap().to_string();
+    let buttons = clite_cron::operator::approval_buttons(&request);
+    runner
+        .deliver_job_with_buttons("slack:D1", None, "needs approval", "Approval needed", &buttons)
+        .await
+        .unwrap();
+    let posted = s.fake.wait_call("chat.postMessage", |c| c["blocks"].is_array()).await;
+    let ts = posted["_ts"].as_str().unwrap().to_string();
+    let allow = format!("op:{request}:yes");
+    let press = |user: &str, id: &str| {
+        json!({"envelope_id": id, "type": "interactive", "payload": {
+            "type": "block_actions", "user": {"id": user, "username": "kim"},
+            "channel": {"id": "D1"}, "container": {"message_ts": ts, "channel_id": "D1"},
+            "actions": [{"action_id": "clite_0_0", "value": allow}],
+        }})
+    };
+    s.fake.push(press("U77", "e8"));
+    let refused = s.fake.wait_call("chat.postEphemeral", |c| c["user"] == "U77").await;
+    assert_eq!(refused["text"], "You are not the operator of this agent.");
+    assert_eq!(home.broker.get(&request).unwrap()["status"], "pending");
+
+    s.fake.push(press("U42", "e9"));
+    let closed = s
+        .fake
+        .wait_call("chat.update", |c| {
+            c["ts"] == ts.as_str() && c["text"].as_str().unwrap_or("").contains("Allowed")
+        })
+        .await;
+    assert!(closed["blocks"].as_array().is_none_or(|b| b.iter().all(|b| b["type"] != "actions")), "{closed}");
+    let told = s.fake.wait_call("chat.postEphemeral", |c| c["user"] == "U42").await;
+    assert_eq!(told["text"], "Allowed.");
+    assert_eq!(home.broker.get(&request).unwrap()["status"], "approved");
+    runner.stop().await;
+}

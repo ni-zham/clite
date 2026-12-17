@@ -1,6 +1,9 @@
 //! Inline buttons the runner sends (port of `controls.py`): the approval prompt, the copy
 //! buttons under an answer, and the `/model` and `/reasoning` pickers. This module only draws
-//! them; what a press may do is decided in the runner and in [`crate::pickers`].
+//! them; what a press may do is decided in the runner and in [`crate::pickers`]. The
+//! autonomous loop's operator buttons (approvals, escalated questions, proposals, "never
+//! suggest this again") are drawn in `clite_cron::operator` and `clite_cron::feedback`; their
+//! prefixes are listed here so every platform routes their presses back to the runner.
 
 use clite_agent::slash::REASONING_EFFORTS;
 
@@ -10,8 +13,10 @@ pub const APPROVAL_PREFIX: &str = "ap";
 pub const MODEL_PICKER_PREFIX: &str = "mp";
 pub const REASONING_PICKER_PREFIX: &str = "rp";
 
-/// Every prefix a platform routes back to the runner.
+/// The prefixes of the gateway's own buttons.
 pub const CALLBACK_PREFIXES: &[&str] = &["ap:", "mp:", "rp:"];
+/// The autonomous loop's operator buttons (`op:`, `oq:`, `pp:`, `fb:`).
+pub use clite_cron::operator::OPERATOR_PREFIXES;
 
 pub const APPROVAL_BUTTONS: [(&str, &str); 4] = [
     ("Approve once", "once"),
@@ -57,7 +62,12 @@ pub fn keyboard_from_json(rows: &serde_json::Value) -> Keyboard {
 
 /// Whether `data` is a press the runner handles.
 pub fn is_runner_callback(data: &str) -> bool {
-    CALLBACK_PREFIXES.iter().any(|p| data.starts_with(p))
+    CALLBACK_PREFIXES.iter().chain(OPERATOR_PREFIXES).any(|p| data.starts_with(p))
+}
+
+/// Whether `data` is one of the autonomous loop's operator buttons.
+pub fn is_operator_callback(data: &str) -> bool {
+    OPERATOR_PREFIXES.iter().any(|p| data.starts_with(p))
 }
 
 /// The bodies of the fenced code blocks in `text`.

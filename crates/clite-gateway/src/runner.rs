@@ -32,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::controls::{
     APPROVAL_PREFIX, MODEL_PICKER_PREFIX, REASONING_PICKER_PREFIX, approval_keyboard, copy_keyboard,
+    is_operator_callback,
 };
 use crate::event::{CallbackEvent, ChatType, Inbound, Keyboard, MessageEvent, SessionSource};
 use crate::live::{
@@ -1320,9 +1321,13 @@ impl Runner {
         }
     }
 
-    /// A button press. Only an approval press is handled in this phase; the others answer
-    /// that they are not supported.
+    /// A button press: an approval prompt, a picker, or an operator button of the autonomous
+    /// loop. Anything else is answered as unsupported.
     async fn handle_callback(&self, event: CallbackEvent) {
+        if is_operator_callback(&event.data) {
+            self.operator_callback(&event).await;
+            return;
+        }
         if event.data.starts_with(&format!("{MODEL_PICKER_PREFIX}:")) {
             self.model_picker_callback(&event).await;
             return;
@@ -1376,6 +1381,30 @@ impl Runner {
         }
         self.close_prompt(key, &format!("Approval: {}.", choice.as_str())).await;
         adapter.answer_callback(&event.callback_id, "Approval recorded.").await;
+    }
+
+    /// An operator's button on an autonomous-loop approval, escalated question, proposal or
+    /// suggestion (port of `runner.py` `handle_operator_callback`). Only an authorized user may
+    /// press it, and only in the operator chat; the answer is recorded through
+    /// [`clite_cron::Autonomy::answer_button`] and the buttons are removed, so a second press,
+    /// by anyone, changes nothing.
+    async fn operator_callback(&self, event: &CallbackEvent) {
+        let Some(adapter) = self.adapter(&event.source.platform) else { return };
+        if !self.is_authorized(&event.source) || !self.is_operator_chat(&event.source) {
+            adapter.answer_callback(&event.callback_id, "You are not the operator of this agent.").await;
+            return;
+        }
+        let home = clite_cron::Autonomy::for_home(&self.paths, &self.config());
+        let Some((toast, text)) =
+            home.answer_button(&event.data, &operator_name(&event.source), now_seconds())
+        else {
+            adapter.answer_callback(&event.callback_id, "Unsupported action.").await;
+            return;
+        };
+        adapter.answer_callback(&event.callback_id, &toast).await;
+        if !event.message_id.is_empty() {
+            adapter.edit_with_buttons(&event.source.chat_id, &event.message_id, &text, Vec::new()).await;
+        }
     }
 
     /// The live sessions, for status pages and tests.

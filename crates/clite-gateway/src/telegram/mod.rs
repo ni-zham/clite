@@ -43,7 +43,6 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
-use crate::controls::APPROVAL_PREFIX;
 use crate::event::{
     Attachment, CallbackEvent, ChatType, Inbound, Keyboard, MessageEvent, SendResult, SessionSource,
 };
@@ -489,11 +488,6 @@ impl TelegramAdapter {
                 .filter(|t| !t.is_empty()),
             chat_name: chat.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
         };
-        if !data.starts_with(&format!("{APPROVAL_PREFIX}:")) {
-            // The model and reasoning pickers come with a later phase.
-            self.answer_callback(&callback_id, "This button is not supported yet.").await;
-            return;
-        }
         let message_id = id_text(message.get("message_id"));
         self.deliver(Inbound::Callback(CallbackEvent { source, callback_id, data, message_id })).await;
     }

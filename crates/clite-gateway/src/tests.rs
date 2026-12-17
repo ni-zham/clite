@@ -679,3 +679,89 @@ async fn a_reaction_in_the_operator_chat_is_feedback_on_a_suggestion() {
     assert_eq!(h.runner.handle_reaction(&source, "77", &like), Some("liked"));
     assert_eq!(home.feedback.stats("proposal:idea", 30.0, clite_cron::now())["liked"], 1.0);
 }
+
+/// Wait until `count` button presses were answered; the answers.
+async fn wait_answers(local: &LocalAdapter, count: usize) -> Vec<String> {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let answers = local.callback_answers();
+        if answers.len() >= count {
+            return answers;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "only {answers:?} answered");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn only_the_operator_can_press_the_autonomous_loops_buttons() {
+    let h =
+        harness_with("autonomy:\n  escalate_to: local:alice\n", LocalAdapter::new(&["alice", "bob"])).await;
+    let home = clite_cron::Autonomy::for_home(&h.runner.paths, &h.runner.config());
+    let entry =
+        home.broker.request("t1", "clean", "run: rm -rf build", "it deletes files", clite_cron::now());
+    let request = entry["id"].as_str().unwrap().to_string();
+    let buttons = clite_cron::operator::approval_buttons(&request);
+    h.runner
+        .deliver_job_with_buttons("local:alice", None, "needs approval", "Approval needed", &buttons)
+        .await
+        .unwrap();
+    let message = h.local.outbox().pop().unwrap();
+    let keyboard = message.buttons.clone().expect("the buttons reach the chat");
+    let yes = keyboard[0][0].data.clone().unwrap();
+    assert_eq!(yes, format!("op:{request}:yes"));
+
+    // Another allowed user, in another chat, cannot answer for the operator.
+    h.local.press(LocalAdapter::source("bob", ChatType::Dm, None), &yes, &message.message_id);
+    assert_eq!(wait_answers(&h.local, 1).await, vec!["You are not the operator of this agent."]);
+    assert_eq!(home.broker.get(&request).unwrap()["status"], "pending");
+    assert!(h.local.edits().is_empty());
+
+    h.local.press(alice(), &yes, &message.message_id);
+    assert_eq!(wait_answers(&h.local, 2).await[1], "Allowed.");
+    let answered = home.broker.get(&request).unwrap();
+    assert_eq!(answered["status"], "approved");
+    assert!(answered["by"].as_str().unwrap().contains("local:alice"), "{answered}");
+    let edited = sent(&h, &message.message_id);
+    assert!(edited.text.contains("rm -rf build") && edited.text.contains("Allowed"), "{}", edited.text);
+    assert_eq!(edited.buttons, Some(Vec::new()), "the buttons are removed");
+
+    // A second press changes nothing; an unknown choice is not an operator answer.
+    h.local.press(alice(), &format!("op:{request}:no"), &message.message_id);
+    assert_eq!(wait_answers(&h.local, 3).await[2], "Already approved.");
+    h.local.press(alice(), &format!("op:{request}:maybe"), &message.message_id);
+    assert_eq!(wait_answers(&h.local, 4).await[3], "Unsupported action.");
+    assert_eq!(home.broker.get(&request).unwrap()["status"], "approved");
+}
+
+#[tokio::test]
+async fn proposal_question_and_never_buttons_are_answered_from_the_operator_chat() {
+    let h =
+        harness_with("autonomy:\n  escalate_to: local:alice\n", LocalAdapter::new(&["alice", "bob"])).await;
+    let home = clite_cron::Autonomy::for_home(&h.runner.paths, &h.runner.config());
+    let now = clite_cron::now();
+    let proposal = home
+        .queue
+        .add(
+            clite_cron::tasks::NewTask {
+                title: "Tidy the downloads folder".into(),
+                proposed: true,
+                ..clite_cron::tasks::NewTask::new("Tidy it.")
+            },
+            now,
+        )
+        .unwrap()
+        .unwrap();
+    let id = clite_cron::tasks::id(&proposal).to_string();
+    h.local.press(alice(), &format!("pp:{id}:yes"), "");
+    assert_eq!(wait_answers(&h.local, 1).await[0], "Approved.");
+    assert_eq!(clite_cron::tasks::status(&home.queue.get(&id).unwrap()), "pending");
+
+    let reference = home.feedback.remember("proposal:idea", "Archive old mail", None, now);
+    h.local.press(alice(), &format!("fb:{reference}:never"), "");
+    let answers = wait_answers(&h.local, 2).await;
+    assert!(home.feedback.muted("proposal:idea", "Archive old mail", now).is_some(), "{answers:?}");
+
+    h.local.press(alice(), "oq:no-such-task:cancel", "");
+    assert_eq!(wait_answers(&h.local, 3).await[2], "This question is no longer open.");
+}
