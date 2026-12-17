@@ -6,10 +6,12 @@
 //! * [`hub`]: install, update and remove skills; taps and the skill index.
 //! * [`bundled`]: the skills shipped inside the binary.
 //! * [`curator`]: archive agent-created skills nobody uses, and restore them.
+//! * [`manage`]: the `skill_manage` tool (the agent writing its own skills).
 
 pub mod bundled;
 pub mod curator;
 pub mod hub;
+pub mod manage;
 pub mod scanner;
 pub mod sources;
 

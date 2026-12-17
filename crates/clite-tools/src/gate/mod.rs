@@ -566,6 +566,12 @@ pub async fn check_file_write(path: &Path, ctx: &ToolContext) -> GateDecision {
     ask(&action, "file", matches, keys, ctx).await
 }
 
+/// Why no tool may ever write `path` (the hard line, in every mode), or `None`. For tools that
+/// keep their own files, such as `skill_manage`, where the workspace rules do not apply.
+pub fn write_denied(path: &Path, ctx: &ToolContext) -> Option<String> {
+    file_safety::write_denied_reason(path, &ctx.cwd, &Scope::from_ctx(ctx))
+}
+
 fn file_write_decision(path: &Path, cwd: &Path, scope: &Scope) -> GateDecision {
     match file_safety::write_denied_reason(path, cwd, scope) {
         Some(reason) => GateDecision::new(false, reason, "hardline", Vec::new()),

@@ -912,7 +912,8 @@ fn tools_list(server: &RpcServer, params: Value) -> Outcome {
         session_id: Option<String>,
     }
     let p: P = parse("tools.list", params)?;
-    let all = clite_tools::builtin_tools();
+    let mut all = clite_tools::builtin_tools();
+    all.extend(clite_ext::skills::manage::tools());
     let enabled: Vec<String> = match p.session_id.filter(|s| !s.is_empty()) {
         Some(id) => server.get_session(&id)?.runtime.agent().tool_names().iter().cloned().collect(),
         None => {

@@ -185,6 +185,7 @@ impl Runtime {
         );
         let plugin_cwd = options.cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
         let mut all_tools = clite_tools::builtin_tools();
+        all_tools.extend(clite_ext::skills::manage::tools());
         all_tools.extend(crate::ext::prepare(&paths, &mut config, &plugin_cwd).await);
         let tools = clite_tools::enabled_tools(&config, &all_tools);
         let source: Arc<dyn ProviderSource> =

@@ -396,7 +396,8 @@ pub fn doctor(paths: &Paths, config: Result<&Config, &anyhow::Error>, global: &G
         Err(e) => c.check("Model provider is configured", false, &e.to_string(), true),
     }
 
-    let all = clite_tools::builtin_tools();
+    let mut all = clite_tools::builtin_tools();
+    all.extend(clite_ext::skills::manage::tools());
     let enabled = clite_tools::enabled_tools(config, &all);
     let enabled_names: Vec<&str> = enabled.iter().map(|t| t.name()).collect();
     let unavailable: Vec<String> =
