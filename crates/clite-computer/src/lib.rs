@@ -14,6 +14,7 @@
 //!   capture through `xcap`, input through `enigo`. Never built by default, so the workspace
 //!   builds without display libraries and no test can move a real mouse.
 
+pub mod a11y;
 pub mod keys;
 pub mod mock;
 #[cfg(feature = "native")]
@@ -176,7 +177,7 @@ pub struct Focus {
     /// The focused window's title ("" when unknown).
     pub title: String,
     /// Whether the focused field is a password field: `Some` only where the platform's
-    /// accessibility interface says so, `None` when it cannot tell.
+    /// accessibility interface says so (see [`a11y`]), `None` when it cannot tell.
     pub secure: Option<bool>,
 }
 

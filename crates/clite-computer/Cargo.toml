@@ -10,7 +10,7 @@ default = []
 # The real backend: xcap for capture, enigo for input. Off by default so the workspace builds
 # and tests without display libraries. The platform features only pick the native backend's
 # extras; the code path is the same.
-native = ["dep:xcap", "dep:enigo", "enigo/x11rb"]
+native = ["dep:xcap", "dep:enigo", "enigo/x11rb", "dep:zbus", "dep:win-a11y"]
 # Linux X11 (needs libxcb, libxrandr, libdbus and libpipewire development files to build).
 x11 = ["native"]
 # Linux Wayland: input through the virtual-pointer/keyboard protocols (wlroots compositors).
@@ -24,3 +24,17 @@ serde.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 xcap = { version = "0.10", optional = true }
 enigo = { version = "0.6", default-features = false, optional = true }
+
+# Is the focused field a password field? Asked of the platform's accessibility interface by the
+# native backend (src/a11y.rs).
+# Linux: AT-SPI over D-Bus. zbus is already in the native build (the screen-capture portal).
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "6", default-features = false, features = ["default-rt"], optional = true }
+
+# Windows: UI Automation. The `windows` crate is already in the native build (xcap).
+[target.'cfg(windows)'.dependencies]
+win-a11y = { package = "windows", version = "0.62", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Accessibility",
+] }

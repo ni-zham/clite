@@ -153,3 +153,121 @@ fn native_backend_on_a_virtual_display() {
     display.input(&Input::Scroll { direction: ScrollDirection::Down, amount: 2 }).unwrap();
     let _ = display.focus().unwrap();
 }
+
+// ── the focused field, through the accessibility tree ────────────────────────────────────
+
+mod a11y_tree {
+    use crate::a11y::{
+        AccessibleTree, MAX_NODES, ROLE_PASSWORD_TEXT, find_focused, focused_is_password, state,
+    };
+    use crate::{Display, Focus, MockDisplay};
+
+    /// A tree in memory: node 0 is the root; each node has children, states and a role.
+    #[derive(Default)]
+    struct Tree {
+        nodes: Vec<(Vec<usize>, u64, u32)>,
+    }
+
+    const ENTRY: u32 = 61; // ATSPI_ROLE_TEXT
+    const SHOWN: u64 = state::SHOWING;
+
+    impl Tree {
+        fn add(&mut self, parent: Option<usize>, states: u64, role: u32) -> usize {
+            self.nodes.push((Vec::new(), states, role));
+            let id = self.nodes.len() - 1;
+            if let Some(p) = parent {
+                self.nodes[p].0.push(id);
+            }
+            id
+        }
+    }
+
+    impl AccessibleTree for Tree {
+        type Node = usize;
+        fn root(&self) -> usize {
+            0
+        }
+        fn children(&self, node: &usize) -> Vec<usize> {
+            self.nodes[*node].0.clone()
+        }
+        fn states(&self, node: &usize) -> u64 {
+            self.nodes[*node].1
+        }
+        fn role(&self, node: &usize) -> u32 {
+            self.nodes[*node].2
+        }
+    }
+
+    /// A desktop with a background app (its own focused entry, in an inactive window) and a
+    /// browser whose active window holds a form.
+    fn desktop(field_role: u32) -> (Tree, usize) {
+        let mut t = Tree::default();
+        let root = t.add(None, 0, 0);
+        let editor = t.add(Some(root), 0, 0);
+        let editor_window = t.add(Some(editor), SHOWN, 23);
+        t.add(Some(editor_window), SHOWN | state::FOCUSED, ENTRY);
+        let browser = t.add(Some(root), 0, 0);
+        let window = t.add(Some(browser), SHOWN | state::ACTIVE, 23);
+        let page = t.add(Some(window), SHOWN, 39);
+        // A long list that makes its children on demand: never walked.
+        let list = t.add(Some(page), SHOWN | state::MANAGES_DESCENDANTS, 31);
+        t.add(Some(list), SHOWN | state::FOCUSED, ENTRY);
+        // A hidden panel is skipped too.
+        let hidden = t.add(Some(page), 0, 39);
+        t.add(Some(hidden), state::FOCUSED, ENTRY);
+        let form = t.add(Some(page), SHOWN, 39);
+        t.add(Some(form), SHOWN, ENTRY);
+        let field = t.add(Some(form), SHOWN | state::FOCUSED, field_role);
+        (t, field)
+    }
+
+    #[test]
+    fn the_focused_field_of_the_active_window_is_found() {
+        let (tree, field) = desktop(ROLE_PASSWORD_TEXT);
+        assert_eq!(find_focused(&tree, MAX_NODES), Some(field));
+        assert_eq!(focused_is_password(&tree, MAX_NODES), Some(true));
+        let (tree, _) = desktop(ENTRY);
+        assert_eq!(focused_is_password(&tree, MAX_NODES), Some(false));
+    }
+
+    #[test]
+    fn nothing_focused_or_too_big_a_tree_means_unknown() {
+        let mut empty = Tree::default();
+        let root = empty.add(None, 0, 0);
+        let app = empty.add(Some(root), 0, 0);
+        empty.add(Some(app), SHOWN | state::ACTIVE, 23);
+        assert_eq!(focused_is_password(&empty, MAX_NODES), None);
+        let (tree, _) = desktop(ROLE_PASSWORD_TEXT);
+        assert_eq!(focused_is_password(&tree, 4), None, "the budget ran out before the field");
+    }
+
+    #[test]
+    fn the_platform_answer_outranks_an_innocent_title() {
+        // What the native backend reports when AT-SPI finds a password entry in a window whose
+        // title says nothing; the computer tool refuses to type there (see clite-tools).
+        let display = MockDisplay::new(100, 100);
+        display.set_focus(Focus { app: "firefox".into(), title: "Sign in".into(), secure: Some(true) });
+        let reason = display.focus().unwrap().password_reason().unwrap();
+        assert!(reason.contains("password field"), "{reason}");
+        // Unknown falls back to the title check, which still catches a prompt by its name.
+        display.set_focus(Focus { app: "".into(), title: "Enter passphrase".into(), secure: None });
+        assert!(display.focus().unwrap().password_reason().is_some());
+        // A plain field the platform vouched for, in a plain window, is fine.
+        display.set_focus(Focus { app: "gedit".into(), title: "notes.txt".into(), secure: Some(false) });
+        assert!(display.focus().unwrap().password_reason().is_none());
+    }
+
+    /// Needs a session with the accessibility bus running (GNOME, KDE, or `at-spi-bus-launcher`
+    /// under Xvfb). Focus a password field, then:
+    /// `cargo test -p clite-computer --features x11 -- --ignored real_atspi`.
+    #[cfg(all(feature = "native", target_os = "linux"))]
+    #[test]
+    #[ignore = "needs a desktop session with AT-SPI"]
+    fn real_atspi_answers_within_the_timeout() {
+        let started = std::time::Instant::now();
+        let answer = crate::a11y::atspi::probe();
+        eprintln!("AT-SPI says the focused field is a password field: {answer:?}");
+        assert!(answer.is_some(), "no answer from AT-SPI: is the accessibility bus running?");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+}

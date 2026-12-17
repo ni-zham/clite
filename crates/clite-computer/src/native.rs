@@ -4,9 +4,10 @@
 //! virtual pointer and keyboard protocols (feature `wayland`, wlroots compositors); capture on
 //! Wayland goes through the desktop portal and may show the user a permission dialog.
 //!
-//! The focused field's kind is not read from the platform's accessibility interface yet, so
-//! [`Focus::secure`] stays `None`; password prompts are recognised by their window instead
-//! (see [`Focus::password_reason`]).
+//! The focused field's kind comes from the platform's accessibility interface
+//! ([`crate::a11y`]: AT-SPI, UI Automation, AX). Where that cannot tell, [`Focus::secure`] is
+//! `None` and password prompts are still recognised by their window (see
+//! [`Focus::password_reason`]).
 
 use std::thread::sleep;
 use std::time::Duration;
@@ -217,14 +218,15 @@ impl Display for NativeDisplay {
     }
 
     fn focus(&self) -> Result<Focus> {
-        let Ok(windows) = Window::all() else { return Ok(Focus::default()) };
+        let secure = crate::a11y::focused_password_field();
+        let Ok(windows) = Window::all() else { return Ok(Focus { secure, ..Focus::default() }) };
         let focused = windows.into_iter().find(|w| w.is_focused().unwrap_or(false));
         Ok(focused
             .map(|w| Focus {
                 app: w.app_name().unwrap_or_default(),
                 title: w.title().unwrap_or_default(),
-                secure: None,
+                secure,
             })
-            .unwrap_or_default())
+            .unwrap_or(Focus { secure, ..Focus::default() }))
     }
 }
