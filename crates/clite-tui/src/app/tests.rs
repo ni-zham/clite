@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use clite_agent::{SlashAction, SlashResult, TurnOutcome};
-use clite_core::{AgentEvent, ApprovalChoice, ApprovalRequest, Message, StatusKind, Usage};
+use clite_core::{AgentEvent, ApprovalChoice, ApprovalRequest, Message, StatusKind, SubagentEvent, Usage};
 use serde_json::json;
 
 use super::*;
@@ -278,6 +278,32 @@ fn events_of_an_old_turn_are_dropped() {
     let n = h.app.transcript.items().len();
     h.send(AppInput::Agent { turn_id: old, event: AgentEvent::Delta { text: "late".into() } });
     assert_eq!(h.app.transcript.items().len(), n);
+}
+
+#[test]
+fn background_subagents_keep_their_pane_after_the_turn() {
+    let mut h = Harness::new();
+    h.submit("one");
+    let old = h.app.turn_id;
+    let start = json!({"index": 0, "spawn_id": "bg", "goal": "dig", "background": true});
+    h.agent(AgentEvent::Subagent { event: SubagentEvent::Start, payload: start });
+    h.finish("started it");
+    assert_eq!(h.app.agents.running(), 1);
+    h.submit("two");
+    let n = h.app.transcript.items().len();
+    let tool = json!({"spawn_id": "bg", "tool": "read_file", "background": true});
+    h.send(AppInput::Agent {
+        turn_id: old,
+        event: AgentEvent::Subagent { event: SubagentEvent::Tool, payload: tool },
+    });
+    assert_eq!(h.app.agents.slots[0].tool_count, 1);
+    assert_eq!(h.app.transcript.items().len(), n, "an old turn's events stay out of the transcript");
+    let done = json!({"spawn_id": "bg", "status": "completed", "background": true});
+    h.send(AppInput::Agent {
+        turn_id: old,
+        event: AgentEvent::Subagent { event: SubagentEvent::Complete, payload: done },
+    });
+    assert_eq!(h.app.agents.running(), 0);
 }
 
 #[test]

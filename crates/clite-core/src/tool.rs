@@ -26,6 +26,19 @@ pub trait Delegator: Send + Sync {
         toolsets: Vec<String>,
         ctx: &ToolContext,
     ) -> Result<String, String>;
+
+    /// Start one subagent in the background and return its spawn id at once. Its report comes
+    /// back to the parent later, as a note before the parent's next model call.
+    fn delegate_background(
+        &self,
+        _index: usize,
+        _goal: String,
+        _context: String,
+        _toolsets: Vec<String>,
+        _ctx: &ToolContext,
+    ) -> Result<String, String> {
+        Err("Background delegation is not available here.".into())
+    }
 }
 
 /// What a tool handler may know about the call it is serving.

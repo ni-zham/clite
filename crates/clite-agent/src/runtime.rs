@@ -185,6 +185,7 @@ impl Runtime {
         );
         let plugin_cwd = options.cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
         let mut all_tools = clite_tools::builtin_tools();
+        all_tools.extend(clite_ext::skills::manage::tools());
         all_tools.extend(crate::ext::prepare(&paths, &mut config, &plugin_cwd).await);
         let tools = clite_tools::enabled_tools(&config, &all_tools);
         let source: Arc<dyn ProviderSource> =
@@ -278,6 +279,8 @@ impl Runtime {
     /// Replace the conversation (keeping the model, the mode and the reasoning effort).
     pub(crate) fn replace_agent(&self, session_id: Option<String>) -> Arc<Agent> {
         let old = self.agent();
+        // Background subagents of the old conversation would report into a session that is gone.
+        old.stop_background();
         let reason = if session_id.is_none() { "new_session" } else { "resumed_other" };
         crate::ext::fire_detached(
             &self.options.paths.home,

@@ -41,7 +41,8 @@ impl Tool for DelegateTaskTool {
          to keep large intermediate output (research, wide code searches, log analysis) out of your own \
          context, or to do independent tasks in parallel. A subagent starts with no knowledge of this \
          conversation: put everything it needs (paths, constraints, what to return) in goal and context. \
-         For one task pass goal; for several pass tasks. Subagents cannot ask the user questions or write memory."
+         For one task pass goal; for several pass tasks. Set background=true to return at once and receive \
+         the reports later as a note. Subagents cannot ask the user questions or write memory."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -53,6 +54,10 @@ impl Tool for DelegateTaskTool {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Toolsets for the subagent (default: terminal, file, web, skills, session_search, todo).",
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "Return immediately with an id per task; the reports arrive later as a note. Use for long tasks you can work alongside.",
                 },
                 "tasks": {
                     "type": "array",
@@ -112,6 +117,24 @@ impl Tool for DelegateTaskTool {
             return error(format!(
                 "At most {MAX_TASKS_PER_CALL} tasks per call; split the work into several calls."
             ));
+        }
+        if truthy(args.get("background")) {
+            let mut ids = Vec::new();
+            for (index, (goal, context, toolsets)) in tasks.into_iter().enumerate() {
+                match delegator.delegate_background(index, goal, context, toolsets, ctx) {
+                    Ok(id) => ids.push(id),
+                    Err(e) if ids.is_empty() => return error(e),
+                    Err(e) => tracing::warn!("background subagent {index} did not start: {e}"),
+                }
+            }
+            let total = ids.len();
+            return json!({
+                "background": true,
+                "tasks": ids,
+                "total": total,
+                "note": "Results arrive as a note after your next tool result. Keep working.",
+            })
+            .to_string();
         }
         let configured =
             ctx.config.get_u64("delegation.max_concurrent_children").filter(|n| *n > 0).unwrap_or(3);
