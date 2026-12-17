@@ -70,7 +70,7 @@ Status: **ada** (sudah di Rust), **sebagian**, **belum**.
 | Tool | Status |
 | --- | --- |
 | read_file, write_file, patch, search_files, terminal, process, execute_code, todo, clarify, delegate_task (juga `background`), web_fetch, web_search (Tavily), skills_list, skill_view, skill_manage, memory, session_search | ada |
-| recall, agent_task, cronjob, send_message, send_file | belum |
+| recall (`clite-memory`), agent_task dan cronjob (`clite-cron`), send_message dan send_file (`clite-tools`) | ada |
 | browser, vision_analyze, image_generate, text_to_speech | ada |
 | computer (baru, tanpa acuan Python; mati secara bawaan) | ada |
 | Gate persetujuan (shell, python, file_safety, self_access, redaksi) | ada |
