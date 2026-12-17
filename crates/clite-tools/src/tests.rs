@@ -969,3 +969,28 @@ fn coerce_args_repairs_shapes() {
     let out = crate::coerce_args(&schema, json!({"n": "5", "b": "true", "l": "[1,2]", "s": "7", "x": "y"}));
     assert_eq!(out, json!({"n": 5, "b": true, "l": [1, 2], "s": "7", "x": "y"}));
 }
+
+#[tokio::test]
+async fn a_hook_may_rewrite_terminal_output() {
+    let d = tmp();
+    let ctx = ctx_in(d.path());
+    let bus = clite_core::hooks::bus_for(&ctx.paths.home);
+    bus.register(
+        "transform_terminal_output",
+        "shorten",
+        "shorten",
+        Arc::new(|args| {
+            let lines = args["output"].as_str().unwrap_or("").lines().count();
+            Ok(Some(json!(format!(
+                "{lines} lines from `{}` (exit {})",
+                s(&args["command"]),
+                args["exit_code"]
+            ))))
+        }),
+    )
+    .unwrap();
+    let r = run(&terminal::TerminalTool, json!({"command": "printf 'a\\nb\\nc\\n'; exit 2"}), &ctx).await;
+    bus.unregister_plugin("shorten");
+    assert_eq!(s(&r["output"]), "3 lines from `printf 'a\\nb\\nc\\n'; exit 2` (exit 2)");
+    assert_eq!(r["exit_code"], 2);
+}

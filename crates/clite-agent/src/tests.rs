@@ -1448,6 +1448,89 @@ async fn plugin_hooks_block_tools_and_add_context() {
 }
 
 #[tokio::test]
+async fn api_hooks_see_each_call_and_a_hook_may_rewrite_the_answer() {
+    let h = harness();
+    let bus = clite_core::hooks::bus_for(&h.paths.home);
+    let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    for name in ["pre_api_request", "post_api_request", "api_request_error"] {
+        let log = seen.clone();
+        bus.register(
+            name,
+            "api-watch",
+            name,
+            Arc::new(move |args| {
+                log.lock().unwrap().push((name.to_string(), Value::Object(args.clone())));
+                Ok(None)
+            }),
+        )
+        .unwrap();
+    }
+    bus.register(
+        "transform_llm_output",
+        "api-watch",
+        "polish",
+        Arc::new(|args| Ok(Some(json!(format!("{} (checked)", args["text"].as_str().unwrap_or("")))))),
+    )
+    .unwrap();
+    let provider = Scripted::new(vec![
+        Step::Fail(ProviderError::Http {
+            status: 429,
+            message: "slow down".into(),
+            retryable: true,
+            retry_after: Some(0.01),
+        }),
+        Step::Reply(text("the answer")),
+    ]);
+    let agent = h.agent(QUIET, provider, vec![]);
+    agent.try_begin_turn();
+    let report = agent.run_turn(Message::user("hi"), EventSink::none()).await;
+    agent.end_turn();
+    bus.unregister_plugin("api-watch");
+    assert_eq!(report.final_text, "the answer (checked)");
+    assert_eq!(agent.messages().last().unwrap().text(), "the answer (checked)");
+    let seen = seen.lock().unwrap();
+    let names: Vec<&str> = seen.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["pre_api_request", "api_request_error", "pre_api_request", "post_api_request"]);
+    assert_eq!(seen[1].1["reason"], "rate_limit");
+    assert_eq!(seen[1].1["status_code"], 429);
+    assert_eq!(seen[2].1["api_call"], 1);
+    assert_eq!(seen[3].1["api_call"], 1);
+    assert_eq!(seen[3].1["finish_reason"], "stop");
+    assert!(seen[0].1["message_count"].as_u64().unwrap() >= 2);
+}
+
+#[tokio::test]
+async fn compaction_is_reported_to_hooks() {
+    let h = harness();
+    let bus = clite_core::hooks::bus_for(&h.paths.home);
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let log = seen.clone();
+    bus.register(
+        "on_compaction",
+        "compaction-watch",
+        "watch",
+        Arc::new(move |args| {
+            log.lock().unwrap().push(Value::Object(args.clone()));
+            Ok(None)
+        }),
+    )
+    .unwrap();
+    let provider = Scripted::named("test", vec![], Some("## Goal\nthe summary"));
+    let agent = h.agent(SMALL_PROTECT, provider, vec![]);
+    seed(&agent, 6);
+    let result = agent.compress_between_turns(None).await;
+    bus.unregister_plugin("compaction-watch");
+    assert!(matches!(result, Compression::Changed { .. }), "{result:?}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let before = seen[0]["messages_before"].as_array().unwrap().len();
+    let after = seen[0]["messages_after"].as_array().unwrap().len();
+    assert!(after < before, "{before} -> {after}");
+    assert!(seen[0]["summary"].as_str().unwrap().contains("the summary"));
+    assert!(!seen[0]["reason"].as_str().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn hooks_can_modify_tool_arguments() {
     let h = harness();
     let bus = clite_core::hooks::bus_for(&h.paths.home);

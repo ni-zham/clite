@@ -636,3 +636,29 @@ async fn the_operator_answers_a_proposal_from_the_chat() {
     h.local.wait_for(&format!("Approved — task {id}"), WAIT).await.expect("approved");
     assert_eq!(clite_cron::tasks::status(&home.queue.get(&id).unwrap()), "pending");
 }
+
+#[tokio::test]
+async fn dispatch_hooks_may_drop_or_rewrite_a_message() {
+    let h = harness().await;
+    let bus = clite_core::hooks::bus_for(&h.runner.paths.home);
+    bus.register(
+        "pre_gateway_dispatch",
+        "filter",
+        "filter",
+        Arc::new(|args| {
+            let event = &args["event"];
+            assert_eq!(event["source"]["platform"], "local");
+            Ok(match event["text"].as_str().unwrap_or("") {
+                "spam" => Some(serde_json::json!({"action": "skip"})),
+                "hi" => Some(serde_json::json!({"action": "rewrite", "text": "hello there"})),
+                _ => None,
+            })
+        }),
+    )
+    .unwrap();
+    h.local.inject("alice", "spam");
+    h.local.inject("alice", "hi");
+    let texts = h.local.wait_for("You said: hello there", WAIT).await.expect("rewritten");
+    bus.unregister_plugin("filter");
+    assert!(!has(&texts, "spam"), "{texts:?}");
+}

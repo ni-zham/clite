@@ -685,12 +685,41 @@ impl Runner {
         }
     }
 
+    /// The message text after plugins had their say (`pre_gateway_dispatch`): `None` when one
+    /// dropped it (`{"action": "skip"}`), the new text when one rewrote it
+    /// (`{"action": "rewrite", "text": ...}`).
+    async fn apply_dispatch_hooks(&self, event: &MessageEvent) -> Option<String> {
+        let mut text = event.text.trim().to_string();
+        let home = &self.paths.home;
+        if !clite_core::hooks::has_hook(home, "pre_gateway_dispatch") {
+            return Some(text);
+        }
+        let described = serde_json::json!({
+            "text": event.text,
+            "source": event.source,
+            "message_id": event.message_id,
+            "reply_to": event.reply_to,
+            "attachments": event.attachments,
+        });
+        let call = clite_core::hooks::hook_args([("event", described)]);
+        for directive in clite_core::hooks::invoke_hook_async(home, "pre_gateway_dispatch", call).await {
+            match directive.get("action").and_then(Value::as_str) {
+                Some("skip") => return None,
+                Some("rewrite") => {
+                    text = directive.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                }
+                _ => {}
+            }
+        }
+        Some(text)
+    }
+
     /// Handle one inbound message: authorize it, then hand it to its session in order.
     pub async fn dispatch(self: &Arc<Self>, event: MessageEvent) {
         if !self.accepting.load(Ordering::SeqCst) {
             return;
         }
-        let text = event.text.trim().to_string();
+        let Some(text) = self.apply_dispatch_hooks(&event).await else { return };
         if text.is_empty() && event.attachments.is_empty() {
             return;
         }

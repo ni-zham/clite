@@ -922,6 +922,22 @@ impl Agent {
                 StreamChunk::ResponseStart => sink.emit(AgentEvent::ResponseStart),
                 StreamChunk::ToolCallStart { .. } => {}
             };
+            let home = self.setup.paths.home.clone();
+            let (model, provider_name) = (st.route.model.clone(), st.route.provider.clone());
+            let call = |pairs: Vec<(&'static str, Value)>| {
+                let mut all = vec![
+                    ("session_id", json!(self.session_id)),
+                    ("model", json!(model)),
+                    ("provider", json!(provider_name)),
+                ];
+                all.extend(pairs);
+                all
+            };
+            let pre = call(vec![
+                ("message_count", json!(request.messages.len())),
+                ("api_call", json!(st.api_calls + 1)),
+            ]);
+            crate::ext::fire(&home, "pre_api_request", pre).await;
             let provider = st.provider.clone();
             let result = tokio::select! {
                 r = provider.complete(&request, &on_chunk, &st.cancel) => r,
@@ -932,6 +948,12 @@ impl Agent {
                     st.api_calls += 1;
                     st.api_retries = 0;
                     self.record_usage(st, response.usage.as_ref(), &response.model.clone());
+                    let post = call(vec![
+                        ("usage", json!(response.usage)),
+                        ("finish_reason", json!(response.finish_reason)),
+                        ("api_call", json!(st.api_calls)),
+                    ]);
+                    crate::ext::fire(&home, "post_api_request", post).await;
                     st.response = Some(response);
                     return Flow::Proceed;
                 }
@@ -942,6 +964,18 @@ impl Agent {
                         return Flow::Break;
                     }
                     tracing::warn!("model call failed: {error}");
+                    let failed = call(vec![
+                        ("reason", json!(crate::ext::error_reason(&error))),
+                        (
+                            "status_code",
+                            json!(match &error {
+                                ProviderError::Http { status, .. } => Some(*status),
+                                _ => None,
+                            }),
+                        ),
+                        ("message", json!(error.to_string())),
+                    ]);
+                    crate::ext::fire(&home, "api_request_error", failed).await;
                     match self.recover(st, &error).await {
                         Recovery::Retry => continue,
                         Recovery::Restart => return Flow::Continue,
@@ -1108,8 +1142,21 @@ impl Agent {
             }
             return Flow::Continue;
         }
-        let text = response.content.clone().unwrap_or_default();
-        self.append_and_emit(response.to_assistant_message());
+        let mut text = response.content.clone().unwrap_or_default();
+        let mut message = response.to_assistant_message();
+        if let Some(replacement) = crate::ext::transform_llm_output(
+            &self.setup.paths.home,
+            &self.session_id,
+            &text,
+            &self.setup.platform,
+            &st.route.model,
+        )
+        .await
+        {
+            text = replacement;
+            message.content = Some(text.clone());
+        }
+        self.append_and_emit(message);
         st.final_response = Some(format!("{}{}", st.partial_text, text));
         st.completed = true;
         st.exit_reason = "completed".into();
@@ -1498,6 +1545,27 @@ impl Agent {
             tracing::warn!("could not store the compressed transcript: {e}");
         }
         self.rebuild_system_prompt();
+        // Observers only: the transcript is already rewritten. A memory plugin keeps what just
+        // left the window; a metrics plugin counts compressions.
+        let summary = rewritten
+            .iter()
+            .map(|m| m.text())
+            .find(|t| t.contains(crate::compress::SUMMARY_PREFIX))
+            .unwrap_or_default()
+            .to_string();
+        crate::ext::fire(
+            &self.setup.paths.home,
+            "on_compaction",
+            vec![
+                ("session_id", json!(self.session_id)),
+                ("platform", json!(self.setup.platform)),
+                ("reason", json!(reason)),
+                ("messages_before", json!(before)),
+                ("messages_after", json!(rewritten)),
+                ("summary", json!(summary)),
+            ],
+        )
+        .await;
         events.status(
             StatusKind::Compressed,
             format!("context compressed: {} messages -> {}", before.len(), after.len()),

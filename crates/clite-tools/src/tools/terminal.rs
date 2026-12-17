@@ -38,6 +38,23 @@ pub fn clip_lines(text: &str, max_lines: usize) -> String {
     out.join("\n")
 }
 
+/// `transform_terminal_output`: a plugin may replace what a command printed (before it is
+/// redacted and shown to the model).
+async fn transform_output(command: &str, output: String, exit_code: i32, ctx: &ToolContext) -> String {
+    let home = &ctx.paths.home;
+    if !clite_core::hooks::has_hook(home, "transform_terminal_output") {
+        return output;
+    }
+    let call = clite_core::hooks::hook_args([
+        ("command", json!(command)),
+        ("output", json!(output)),
+        ("exit_code", json!(exit_code)),
+        ("session_id", json!(ctx.session_id)),
+    ]);
+    let results = clite_core::hooks::invoke_hook_async(home, "transform_terminal_output", call).await;
+    clite_core::hooks::first_string(&results).unwrap_or(output)
+}
+
 pub(crate) fn max_lines(config: &Config) -> usize {
     config.get_u64("tool_output.max_lines").map(|v| v as usize).unwrap_or(2000)
 }
@@ -142,6 +159,7 @@ impl Tool for TerminalTool {
         };
         let result = env::execute(&command, opts, &ctx.cancel).await;
         let output = clip_lines(&strip_ansi(&result.output), max_lines(&ctx.config));
+        let output = transform_output(&command, output, result.exit_code, ctx).await;
         let mut payload = json!({"output": guard::redact(&output), "exit_code": result.exit_code});
         if result.timed_out {
             payload["error"] = json!(format!("timed out after {timeout}s"));
@@ -202,6 +220,7 @@ async fn remote_call(
         .execute(command, workdir.as_deref(), timeout, None, env::max_output_chars(&ctx.config), &ctx.cancel)
         .await;
     let output = clip_lines(&strip_ansi(&result.output), max_lines(&ctx.config));
+    let output = transform_output(command, output, result.exit_code, ctx).await;
     let mut payload = json!({"output": guard::redact(&output), "exit_code": result.exit_code});
     if result.timed_out {
         payload["error"] = json!(format!("timed out after {timeout}s"));

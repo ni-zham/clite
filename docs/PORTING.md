@@ -241,8 +241,17 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 - [x] `clite-rust skills list|search|view`
 - [x] Fase 6b: hub plugin dan skill dari jaringan (sumber, taps, indeks), pemindai ancaman, curator,
       salin skill bawaan
-- [ ] Sampling dan OAuth MCP, hook yang belum dipanggil (transform_terminal_output,
-      transform_llm_output, pre_memory_write)
+- [ ] Sampling dan OAuth MCP
+- [x] Backlog 12a: hook yang terdaftar tetapi belum dipicu sekarang dipicu di titik yang sama
+      dengan Python: `transform_terminal_output` (tool terminal, lokal dan jarak jauh),
+      `transform_llm_output` (jawaban akhir), `pre_api_request`/`post_api_request`/
+      `api_request_error` (tiap panggilan model; `reason` memakai nilai `FailoverReason`),
+      `on_compaction` (setelah transkrip ditulis ulang), `pre_approval_request`/
+      `post_approval_response` (gate persetujuan), `on_skill_lifecycle` (`skills remove`, aksi
+      `delete`, origin `user`), `pre_gateway_dispatch` (gateway, `skip`/`rewrite`).
+      `pre_memory_write` sudah dipicu sejak 8b. Belum: `subagent_result` (hanya untuk delegasi
+      latar belakang, yang belum diport) dan `on_skill_lifecycle` untuk create/edit/patch dari
+      tool `skill_manage` (tool itu belum diport)
 
 ### Fase 7: lingkungan eksekusi
 - [x] Backend docker (termasuk mode strict) dan ssh (ControlMaster), `hosts`, `/hosts`,
