@@ -100,7 +100,7 @@ webhook.
 | `rpc/` + `server/` | JSON-RPC WebSocket, token, webhook, API kompatibel OpenAI, audit, batas | belum |
 | `gateway/` | Telegram (termasuk suara), Discord, Slack, pairing, pemilih model | belum |
 | Plugin bawaan | email, whatsapp, signal, matrix, audit-log, memory-sqlite, web-search-ddg, dll (14) | belum |
-| `cron/` | Jadwal, job, goal list, loop otonom, laporan, sandbox, spending guard | belum |
+| `cron/` | Jadwal, job, goal list, loop otonom, laporan, sandbox, spending guard | sebagian (tanpa vault) |
 | `plugins/`, hook, shell hook | Sistem plugin dan hook | belum |
 | `tools/mcp`, `mcp_server/` | Klien MCP (stdio/HTTP) dan server MCP | belum |
 | `skills/` hub, curator, index, search | Pencarian dan pengelolaan skill | sebagian (list/view) |
@@ -193,8 +193,31 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       tripwire, log audit berantai hash), scheduler di `gateway run` dan `serve --gateway`
 - [x] Tool `cronjob` dan `agent_task`, `clite-rust cron` dan `clite-rust goals`, RPC `cron.*`
 - [x] Daftar goal (add/show/pause/resume/done/remove) dan review goal oleh scheduler
-- [ ] Antrean task dan loop otonom (`tasks.py`), laporan, tangga model spending, sandbox docker,
-      tombol operator, initiative, konsolidasi memori
+- [x] Antrean task dan loop otonom (`tasks.py`), laporan, tangga model spending, tombol operator,
+      feedback, discovery; giliran otonom dengan anggaran waktu, interupsi dan registrasi sesi
+- [x] Fase 5b: `sandbox.rs` (backend terminal, workspace, mode tanpa orang tidak pernah bypass dan
+      `plan` tetap `plan`; tiap tool lewat gate persetujuan `clite-tools` yang sama),
+      `effects.rs` (ledger efek: percobaan ulang melewati aksi keluar yang sudah jalan),
+      `metacog.rs` (self-assessment, critic, kalibrasi), `learning.rs` (pelajaran dari run),
+      `skill_drafts.rs` (draf skill dari kerja yang berulang dan terverifikasi), `channels.rs`
+      (outbox, channel cadangan webhook/ntfy, status degraded, probe, heartbeat, watchdog),
+      `ideas.rs` (ide semalam dengan turnamen dua urutan, bagian di brief pagi), `initiative.rs`
+      (C-lite membuka percakapan, dengan batas harian, jeda berlipat, jam tenang, senyap)
+- [x] `clite-rust cron watchdog|calibration|ideas|lessons|initiative`
+- Beda dengan Python dan yang belum diport (alasan):
+  - Vault memori belum diport (item 4.2), jadi `learning.rs` menyimpan pelajaran di
+    `cron/autonomy/lessons.json`; `ideas.rs` memakai entri `MEMORY.md`/`USER.md` sebagai fakta dan
+    judul sesi terbaru sebagai permintaan; `initiative.rs` belum punya topik dari vault (open loop,
+    fakta basi, konteks terbaru); discoverer open loop dari vault belum ada.
+  - Segel integritas deploy (`clite.core.integrity`) belum diport, jadi watchdog melaporkan loop
+    yang tidak pernah berdetak hanya setelah loop lain di mesin itu pernah berdetak.
+  - Gateway belum punya `/diam`, `/bicara`, dan kait yang mencatat pesan operator
+    (`InitiativeState::note_user_message` sudah ada); senyap lewat
+    `clite-rust cron initiative --silence 3h` / `--unsilence`. Inisiatif dikirim sebagai pesan
+    biasa ke `autonomy.escalate_to`, belum masuk ke sesi percakapan.
+  - `skill_drafts.rs` hanya membaca skill lokal (`<home>/skills`); kunci dedupe ide dan draf skill
+    memakai SHA-256 (Python SHA-1), cukup stabil di satu home.
+- [ ] Konsolidasi memori (ikut item 4.2)
 
 ### Fase 6: ekstensi
 - [x] Crate `clite-ext`: bus hook (22 event), plugin (manifest, enable/disable, install lokal, `new`,

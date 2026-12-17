@@ -20,8 +20,10 @@
 //! stop switch, budget levels and tripwires apply. A run's risky operations go to the
 //! operator ([`crate::operator`]): the run itself can never approve them.
 //!
-//! Not ported: the self-assessment and critic model calls (`metacog.py`), lessons
-//! (`learning.py`), the effect ledger (`effects.py`), overnight ideas and channel probes.
+//! Each run is assessed first ([`crate::metacog`]), retries skip outward actions already
+//! done ([`crate::effects`]), finished runs leave lessons ([`crate::learning`]), each tick
+//! probes a degraded operator channel ([`crate::channels`]) and, in the quiet hours, thinks of
+//! ideas ([`crate::ideas`]). What is not ported is listed in `docs/PORTING.md`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
