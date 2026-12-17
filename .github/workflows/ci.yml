@@ -1,8 +1,7 @@
-name: ci
+name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
 
 permissions:
@@ -13,13 +12,26 @@ env:
 
 jobs:
   check:
+    name: fmt, clippy, test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Check out the repository
+        uses: actions/checkout@v5
+
+      # Pinned to the toolchain the project is tested with; raise it on purpose.
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace

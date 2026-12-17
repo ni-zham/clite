@@ -31,6 +31,10 @@ pub struct Theme {
     pub error: Style,
     /// The user's own lines in the transcript.
     pub user: Style,
+    /// The frame around each of the user's messages.
+    pub frame_user: Style,
+    /// The frame around each of the agent's replies, in a second colour so the two read apart.
+    pub frame_agent: Style,
     pub heading: Style,
     pub strong: Style,
     pub emphasis: Style,
@@ -187,6 +191,8 @@ impl Theme {
             warning: fg(p.ochre),
             error: fg(p.terracotta),
             user: Style::default().add_modifier(Modifier::BOLD),
+            frame_user: fg(p.accent),
+            frame_agent: fg(p.sage),
             heading: fg(p.accent).add_modifier(Modifier::BOLD),
             strong: Style::default().add_modifier(Modifier::BOLD),
             emphasis: Style::default().add_modifier(Modifier::ITALIC),
@@ -227,6 +233,9 @@ impl Theme {
             warning: none,
             error: bold,
             user: bold,
+            // No colour: the user's frame is drawn bold so the two still differ.
+            frame_user: bold,
+            frame_agent: none,
             heading: bold,
             strong: bold,
             emphasis: italic,

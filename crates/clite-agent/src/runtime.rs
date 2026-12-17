@@ -167,6 +167,7 @@ impl Runtime {
         )?;
         let provider = clite_providers::build_provider(&paths, &config, &route)?;
         let store: Arc<dyn Store> = Arc::new(clite_state::SessionDb::open(&paths.state_db())?);
+        let store = crate::store::journaled(store, &paths, &config);
         let memory: Option<Arc<dyn MemoryApi>> = if config.get_bool("memory.memory_enabled", true)
             || config.get_bool("memory.user_profile_enabled", true)
         {
