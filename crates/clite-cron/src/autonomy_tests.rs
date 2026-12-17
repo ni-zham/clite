@@ -33,11 +33,18 @@ struct Script {
     steps: Mutex<VecDeque<Step>>,
     requests: Mutex<Vec<RunRequest>>,
     approvals: Mutex<Vec<ApprovalChoice>>,
+    /// The side model (assessment, critic, lessons), when the test gives one.
+    side: Mutex<Option<Arc<crate::testing::Scripted>>>,
 }
 
 impl Script {
     fn new(steps: Vec<Step>) -> Arc<Self> {
         Arc::new(Script { steps: Mutex::new(steps.into()), ..Script::default() })
+    }
+    fn with_side(self: &Arc<Self>, answers: &[&str]) -> Arc<crate::testing::Scripted> {
+        let side = Arc::new(crate::testing::Scripted::new(answers));
+        *self.side.lock().unwrap() = Some(side.clone());
+        side
     }
     fn prompts(&self) -> Vec<String> {
         self.requests.lock().unwrap().iter().map(|r| r.prompt.clone()).collect()
@@ -46,6 +53,9 @@ impl Script {
 
 #[async_trait]
 impl JobRunner for Script {
+    fn side_model(&self) -> Option<Arc<dyn crate::scheduler::SideModel>> {
+        self.side.lock().unwrap().clone().map(|s| s as Arc<dyn crate::scheduler::SideModel>)
+    }
     async fn run(&self, request: RunRequest) -> anyhow::Result<RunResult> {
         self.run_with(request, Arc::new(clite_core::approval::DenyAll)).await
     }
@@ -456,4 +466,84 @@ async fn a_retry_skips_the_outward_action_the_first_run_already_did() {
     assert_eq!(outcomes[0]["status"], "done", "{outcomes:?}");
     let log = std::fs::read_to_string(w.ctx.home.guard.audit_path()).unwrap();
     assert!(log.contains("\"effect_skipped\""));
+}
+
+fn assessed(fields: Value) -> String {
+    let mut data = json!({"difficulty": "medium", "confidence": 0.7, "ambiguous": false, "question": "",
+                          "needs_plan": false});
+    data.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+    data.to_string()
+}
+
+#[tokio::test]
+async fn an_underspecified_task_asks_before_spending_a_run() {
+    let w = World::new(vec![says("booked")]);
+    let assessment =
+        assessed(json!({"ambiguous": true, "confidence": 0.2, "question": "Which date and airline?"}));
+    let side = w.script.with_side(&[&assessment]);
+    let t = w.add("Book the usual flight");
+    let outcomes = w.tick().await;
+    assert_eq!(outcomes[0]["status"], "escalated");
+    assert!(w.script.requests.lock().unwrap().is_empty()); // no agent run happened
+    assert_eq!(text(&w.task(&t), "escalation"), "Which date and airline?");
+    assert_eq!(outcomes[0]["side_tokens"], 50);
+    assert_eq!(side.prompts.lock().unwrap()[0].0, "assess");
+}
+
+#[tokio::test]
+async fn an_owner_decision_is_escalated_with_its_choices() {
+    let w = World::new(vec![says("renewed")]);
+    let assessment = assessed(json!({"owner_decision": "money (paying)", "options": ["annual", "monthly"],
+                                     "recommendation": "annual"}));
+    w.script.with_side(&[&assessment]);
+    let t = w.add("Renew the hosting plan");
+    assert_eq!(w.tick().await[0]["status"], "escalated");
+    let question = text(&w.task(&t), "escalation");
+    assert!(question.starts_with("This is your decision (money (paying))"), "{question}");
+    assert!(question.contains("Option 2: monthly"));
+}
+
+#[tokio::test]
+async fn the_critic_rejects_an_answer_that_does_not_do_the_task() {
+    let w = World::new(vec![says("I will summarise it later.")]);
+    w.script.with_side(&[
+        &assessed(json!({"confidence": 0.8})),
+        r#"{"pass": false, "reason": "it only promises the work"}"#,
+    ]);
+    let t = w.add("Summarise the incident report");
+    let outcomes = w.tick().await;
+    assert_eq!(outcomes[0]["status"], PENDING);
+    assert!(text(&w.task(&t), "feedback").contains("only promises the work"));
+    assert_eq!(outcomes[0]["side_tokens"], 100);
+    let report = crate::metacog::calibration_report(&w.ctx.home.queue.directory, 5);
+    assert_eq!(report["n"], 1); // predicted 0.8, failed
+    // The assessment is kept: the retry does not assess again.
+    assert_eq!(w.task(&t)["assessment"]["confidence"], 0.8);
+}
+
+#[tokio::test]
+async fn a_task_assessed_as_needing_a_plan_is_planned_first() {
+    let plan = r#"{"steps": [{"key": "a", "title": "Collect", "prompt": "Collect the numbers."},
+                             {"key": "b", "title": "Write", "prompt": "Write it up.", "depends_on": ["a"]}]}"#;
+    let w = World::new(vec![says(plan)]);
+    w.script.with_side(&[&assessed(json!({"needs_plan": true, "difficulty": "hard"}))]);
+    let t = w.add("Prepare the quarterly report");
+    let outcomes = w.tick().await;
+    assert_eq!(outcomes[0]["status"], "planned", "{outcomes:?}");
+    assert_eq!(status(&w.task(&t)), WAITING);
+    assert!(w.script.prompts()[0].contains("Plan this task"));
+    // Hard: a bigger step budget.
+    assert_eq!(w.script.requests.lock().unwrap()[0].max_turns, Some(90));
+}
+
+#[tokio::test]
+async fn a_lean_budget_skips_the_side_calls() {
+    let mut w = World::new(vec![says("Disk usage is 40% on every host.")]);
+    w.ctx.home.guard.limits.max_tokens_per_day = 1000;
+    w.ctx.home.guard.record_run_denied("earlier", "done", 900, 0.0, 0, w.now());
+    let side =
+        w.script.with_side(&[&assessed(json!({"ambiguous": true, "question": "?", "confidence": 0.1}))]);
+    w.add("check the disks");
+    assert_eq!(w.tick().await[0]["status"], "done");
+    assert!(side.prompts.lock().unwrap().is_empty());
 }

@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use clite_agent::{Runtime, RuntimeOptions};
 use clite_core::{AgentEvent, Config, EventSink, Paths};
 use clite_cron::scheduler::{
-    Deliverer, GatewayDeliverer, JobRunner, RunRequest, RunResult, Scheduler, TickOptions, ToolUse,
+    Deliverer, GatewayDeliverer, JobRunner, RunRequest, RunResult, Scheduler, SideModel, SideReply,
+    TickOptions, ToolUse,
 };
 use clite_cron::{CronHistory, GoalStore, JobStore, NewJob, local_when};
 use tokio_util::sync::CancellationToken;
@@ -183,6 +184,66 @@ impl AgentRunner {
     }
 }
 
+/// Short side calls (assessment, critic, lessons, ideas, initiative) on the model that
+/// `auxiliary.<task>.provider`/`model` names, else the main one (`--provider` first).
+struct ProviderSide {
+    paths: Paths,
+    provider: Option<String>,
+}
+
+/// How long a side call may take before it is given up.
+const SIDE_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[async_trait]
+impl SideModel for ProviderSide {
+    async fn complete(
+        &self,
+        task: &str,
+        prompt: &str,
+        max_tokens: u64,
+        temperature: f64,
+    ) -> anyhow::Result<SideReply> {
+        let config = Config::load(&self.paths.config_file()).unwrap_or_default();
+        let named = config.get_str(&format!("auxiliary.{task}.provider")).trim().to_string();
+        let model = config.get_str(&format!("auxiliary.{task}.model")).trim().to_string();
+        let model = (!model.is_empty()).then_some(model);
+        let provider = if named.is_empty() || named == "main" { self.provider.clone() } else { Some(named) };
+        let route =
+            clite_providers::resolve_route(&self.paths, &config, provider.as_deref(), model.as_deref())?;
+        let llm = clite_providers::build_provider(&self.paths, &config, &route)?;
+        let request = clite_core::ChatRequest {
+            model: route.model.clone(),
+            messages: vec![clite_core::Message::user(prompt)],
+            tools: Vec::new(),
+            params: clite_core::RequestParams {
+                max_tokens: Some(max_tokens),
+                temperature: Some(temperature),
+                timeout_secs: SIDE_TIMEOUT.as_secs_f64(),
+                ..Default::default()
+            },
+        };
+        let cancel = CancellationToken::new();
+        let noop = |_chunk: clite_core::StreamChunk| {};
+        let response = tokio::time::timeout(SIDE_TIMEOUT, llm.complete(&request, &noop, &cancel))
+            .await
+            .map_err(|_| anyhow::anyhow!("the {task} call timed out"))??;
+        let usage = response.usage.unwrap_or_default();
+        let cost = clite_providers::pricing::estimate_cost(
+            &self.paths,
+            &config,
+            &route.provider,
+            &route.model,
+            &usage,
+        )
+        .unwrap_or(0.0);
+        Ok(SideReply {
+            text: response.content.unwrap_or_default(),
+            tokens: usage.input_tokens + usage.output_tokens,
+            cost_usd: cost,
+        })
+    }
+}
+
 /// Keeps a session registered as running a task for as long as the run lasts.
 struct TaskSession(Option<String>);
 
@@ -218,6 +279,10 @@ impl JobRunner for AgentRunner {
         approver: Arc<dyn clite_core::approval::Approver>,
     ) -> anyhow::Result<RunResult> {
         self.run_turn(request, approver).await
+    }
+
+    fn side_model(&self) -> Option<Arc<dyn SideModel>> {
+        Some(Arc::new(ProviderSide { paths: self.paths.clone(), provider: self.provider.clone() }))
     }
 
     fn skill_message(&self, name: &str) -> Option<String> {
@@ -580,6 +645,16 @@ mod tests {
         assert!(!marker.exists());
         assert!(result.tools[0].result_head.contains("Already done in run 1"), "{result:?}");
         assert!(gate.0.lock().unwrap().is_empty()); // a skipped call is not reported as made
+    }
+
+    #[tokio::test]
+    async fn side_calls_answer_with_the_mock_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = AgentRunner::new(Paths::at(dir.path()), &mock_global());
+        let side = runner.side_model().unwrap();
+        let reply = side.complete("critic", "judge this answer", 50, 0.0).await.unwrap();
+        assert!(reply.text.contains("judge this answer"), "{reply:?}");
+        assert!(reply.tokens > 0);
     }
 
     #[tokio::test]

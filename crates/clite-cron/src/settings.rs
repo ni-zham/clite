@@ -78,6 +78,16 @@ pub struct AutonomySettings {
     pub models_medium: String,
     pub models_hard: String,
     pub limits: Limits,
+    /// `autonomy.assess`: a cheap model assesses a task before its first run.
+    pub assess: bool,
+    /// `autonomy.critic`: a cheap model judges whether an answer does the task.
+    pub critic: bool,
+    /// `autonomy.planning`: a task assessed as needing a plan is planned first.
+    pub planning: bool,
+    /// `autonomy.clarify_below`: an ambiguous task assessed below this confidence asks first.
+    pub clarify_below: f64,
+    /// `autonomy.lessons`: write a lesson after a run that needed retries, failed or escalated.
+    pub lessons: bool,
 }
 
 impl Default for AutonomySettings {
@@ -141,6 +151,11 @@ impl AutonomySettings {
             models_medium: config.get_str("autonomy.models.medium"),
             models_hard: config.get_str("autonomy.models.hard"),
             limits: Limits::from_config(config),
+            assess: config.get_bool("autonomy.assess", true),
+            critic: config.get_bool("autonomy.critic", true),
+            planning: config.get_bool("autonomy.planning", true),
+            clarify_below: config.get_f64("autonomy.clarify_below").unwrap_or(0.4),
+            lessons: config.get_bool("autonomy.lessons", true),
         }
     }
 

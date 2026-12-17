@@ -120,6 +120,68 @@ pub trait JobRunner: Send + Sync {
     fn skill_message(&self, _name: &str) -> Option<String> {
         None
     }
+    /// The side model for short calls around a run (assessment, critic, lessons, ideas,
+    /// initiative): `None` when the runner has none, and those calls are skipped.
+    fn side_model(&self) -> Option<Arc<dyn SideModel>> {
+        None
+    }
+}
+
+/// One answer of a side model, with what it cost.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SideReply {
+    pub text: String,
+    pub tokens: u64,
+    pub cost_usd: f64,
+}
+
+/// A cheap model for short calls around a run (port of `providers/auxiliary.py`'s
+/// `call_auxiliary`): `task` is the `auxiliary.<task>` section that may name its own provider
+/// and model (`assess`, `critic`, `memory`, `ideas`, `initiative`).
+#[async_trait]
+pub trait SideModel: Send + Sync {
+    async fn complete(
+        &self,
+        task: &str,
+        prompt: &str,
+        max_tokens: u64,
+        temperature: f64,
+    ) -> anyhow::Result<SideReply>;
+}
+
+/// A side model that adds up what its calls cost (they count toward the loop's budgets as
+/// much as the run does).
+pub struct Tally {
+    inner: Arc<dyn SideModel>,
+    spent: std::sync::Mutex<(u64, f64)>,
+}
+
+impl Tally {
+    pub fn new(inner: Arc<dyn SideModel>) -> Arc<Self> {
+        Arc::new(Tally { inner, spent: std::sync::Mutex::new((0, 0.0)) })
+    }
+
+    /// `(tokens, cost in USD)` so far.
+    pub fn spent(&self) -> (u64, f64) {
+        *self.spent.lock().unwrap()
+    }
+}
+
+#[async_trait]
+impl SideModel for Tally {
+    async fn complete(
+        &self,
+        task: &str,
+        prompt: &str,
+        max_tokens: u64,
+        temperature: f64,
+    ) -> anyhow::Result<SideReply> {
+        let reply = self.inner.complete(task, prompt, max_tokens, temperature).await?;
+        let mut spent = self.spent.lock().unwrap();
+        spent.0 += reply.tokens;
+        spent.1 += reply.cost_usd;
+        Ok(reply)
+    }
 }
 
 /// Sends a job's output to where the job asked (`origin`, `platform:chat` or a platform's

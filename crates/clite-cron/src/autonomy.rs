@@ -36,9 +36,10 @@ use crate::discovery::{notify_proposals, run_discovery};
 use crate::effects::EffectLedger;
 use crate::goals::GoalStore;
 use crate::jobs::JobStore;
+use crate::metacog::{Assessment, assess, critic, record_calibration};
 use crate::operator::{OperatorChannel, guardrail_text, question_buttons};
 use crate::reports::{Deliver, daily_digest, notify, question_text, settle_escalations};
-use crate::scheduler::{Deliverer, JobRunner, RunGate, RunRequest, RunResult, ToolUse};
+use crate::scheduler::{Deliverer, JobRunner, RunGate, RunRequest, RunResult, Tally, ToolUse};
 use crate::settings::AutonomySettings;
 use crate::spending::{announce_budget_level, climb_ladder, model_for_run};
 use crate::task_prompt::{
@@ -46,7 +47,7 @@ use crate::task_prompt::{
     strip_directives,
 };
 use crate::tasks::{DONE, ESCALATED, Failure, NewTask, Task, clip, id, int, num, text};
-use crate::verify::{Verdict, verify_output};
+use crate::verify::{Verdict, add_judgement, verify_output};
 
 /// How a refused operation reads in a tool result, whichever path refused it.
 pub const REFUSAL_MARKERS: &[&str] = &[
@@ -312,8 +313,15 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
         p if p.is_empty() => "work".to_string(),
         p => p,
     };
-    let difficulty =
-        task.get("assessment").and_then(|a| a.get("difficulty")).and_then(Value::as_str).map(str::to_string);
+    // Side calls (assessment, critic, lesson) count toward the budgets as much as the run does.
+    let side = side_model(ctx);
+    let (assessment, phase, early) = think_first(ctx, &mut task, worker, phase, side.as_deref()).await;
+    if let Some(question) = early {
+        escalate(ctx, &task, worker, &question, "", "", &mut outcome).await;
+        after_run(ctx, &task, &mut outcome, &RunNotes::default(), side.as_deref()).await;
+        return outcome;
+    }
+    let difficulty = assessment.as_ref().map(|a| a.difficulty.clone());
     let mode = settings.mode().to_string();
     let cancel = ctx.shutdown.child_token();
     let mut channel = OperatorChannel::new(
@@ -396,7 +404,8 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
             }
         }
     };
-    let (tokens, cost, denied) = match result {
+    let mut notes = RunNotes::default();
+    match result {
         Err(e) => {
             let error = format!("{e:#}");
             let updated = home.queue.fail(
@@ -414,25 +423,116 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
                 &mut outcome,
                 json!({"status": updated.map_or("stale".to_string(), |t| crate::tasks::status(&t).to_string()), "error": error}),
             );
-            (0, 0.0, u64::from(channel.refused.load(std::sync::atomic::Ordering::SeqCst)))
+            notes.denied = u64::from(channel.refused.load(std::sync::atomic::Ordering::SeqCst));
         }
         Ok(result) => {
-            let tools = result.tools.clone();
-            let record = RunRecord { tools: &tools };
-            let denied = record.denied();
-            let spent = (result.usage.input_tokens + result.usage.output_tokens, result.cost_usd);
-            settle(ctx, &task, worker, &phase, result, &record, channel.question(), &mut outcome).await;
-            (spent.0, spent.1, denied)
+            notes.tools = result.tools.clone();
+            let record = RunRecord { tools: &notes.tools };
+            notes.denied = record.denied();
+            notes.tokens = result.usage.input_tokens + result.usage.output_tokens;
+            notes.cost = result.cost_usd;
+            let judging = Judging { side: side.as_deref(), assessment: assessment.as_ref() };
+            settle(ctx, &task, worker, &phase, result, &record, channel.question(), &judging, &mut outcome)
+                .await;
         }
+    }
+    after_run(ctx, &task, &mut outcome, &notes, side.as_deref()).await;
+    outcome
+}
+
+/// What a finished run spent and did, for the bookkeeping after it.
+#[derive(Default)]
+struct RunNotes {
+    tools: Vec<ToolUse>,
+    tokens: u64,
+    cost: f64,
+    denied: u64,
+}
+
+/// The side model for this run, unless the budget is lean (no assessment, critic or lessons).
+fn side_model(ctx: &LoopContext) -> Option<Arc<Tally>> {
+    if crate::spending::lean(&ctx.home, ctx.now()) {
+        return None;
+    }
+    ctx.runner.side_model().map(Tally::new)
+}
+
+/// Assess the task once (cheap model) and decide: ask first, plan, or just work. Returns the
+/// assessment, the phase and, when the request lacks what only the user can say (or is the
+/// user's decision), the question to escalate before spending a run.
+async fn think_first(
+    ctx: &LoopContext,
+    task: &mut Task,
+    worker: &str,
+    phase: String,
+    side: Option<&Tally>,
+) -> (Option<Assessment>, String, Option<String>) {
+    if task.get("assessment").is_some_and(|a| a.is_object()) {
+        return (Assessment::of_task(task), phase, None);
+    }
+    let settings = &ctx.settings;
+    let Some(side) = side.filter(|_| phase == "work" && settings.assess) else {
+        return (None, phase, None);
     };
+    let Some(assessment) = assess(task, side).await else { return (None, phase, None) };
+    task.insert("assessment".into(), assessment.to_json());
+    ctx.home.queue.annotate(id(task), worker, json!({"assessment": assessment.to_json()}));
+    let answered = !text(task, "human_reply").is_empty();
+    if !assessment.owner_decision.is_empty() && !answered {
+        // The user's decision: escalate before trying, with the choices laid out.
+        let brief = assessment.owner_brief();
+        return (Some(assessment), phase, Some(brief));
+    }
+    if assessment.ambiguous
+        && !assessment.question.is_empty()
+        && assessment.confidence < settings.clarify_below
+        && !answered
+    {
+        let question = assessment.question.clone();
+        return (Some(assessment), phase, Some(question));
+    }
+    let can_plan = settings.planning
+        && !task.get("planned").and_then(Value::as_bool).unwrap_or(false) // a sub-task does not plan again
+        && int(task, "depth") < settings.max_depth;
+    if assessment.needs_plan && can_plan {
+        ctx.home.queue.annotate(id(task), worker, json!({"phase": "plan"}));
+        task.insert("phase".into(), json!("plan"));
+        return (Some(assessment), "plan".into(), None);
+    }
+    (Some(assessment), phase, None)
+}
+
+/// Account everything the run spent (its side calls too) and act on a tripwire.
+async fn after_run(
+    ctx: &LoopContext,
+    task: &Task,
+    outcome: &mut Value,
+    notes: &RunNotes,
+    side: Option<&Tally>,
+) {
+    let (side_tokens, side_cost) = side.map(Tally::spent).unwrap_or_default();
+    outcome["side_tokens"] = json!(side_tokens);
     let status = outcome["status"].as_str().unwrap_or("failed").to_string();
-    if let Some(tripped) = home.guard.record_run_denied(id(&task), &status, tokens, cost, denied, ctx.now()) {
+    let tripped = ctx.home.guard.record_run_denied(
+        id(task),
+        &status,
+        notes.tokens + side_tokens,
+        notes.cost + side_cost,
+        notes.denied,
+        ctx.now(),
+    );
+    if let Some(tripped) = tripped {
         outcome["tripwire"] = json!(tripped);
         let message =
             format!("The autonomous loop stopped itself: {tripped}.\nResume with: clite-rust tasks start");
-        notify(&task, &message, &ctx.deliver, settings, "loop stopped", None).await;
+        notify(task, &message, &ctx.deliver, &ctx.settings, "loop stopped", None).await;
     }
-    outcome
+}
+
+/// What judges a finished run beyond the deterministic verifier.
+struct Judging<'a> {
+    side: Option<&'a Tally>,
+    assessment: Option<&'a Assessment>,
 }
 
 /// Take a finished run to the task's next state.
@@ -445,6 +545,7 @@ async fn settle(
     result: RunResult,
     record: &RunRecord<'_>,
     asked: Option<String>,
+    judging: &Judging<'_>,
     outcome: &mut Value,
 ) {
     let home = &ctx.home;
@@ -494,7 +595,21 @@ async fn settle(
         }
         return;
     }
-    let verdict = verify_output(&answer, task.get("verify").unwrap_or(&Value::Null), false);
+    let mut verdict = verify_output(&answer, task.get("verify").unwrap_or(&Value::Null), false);
+    if let Some(side) = judging.side.filter(|_| settings.critic) {
+        add_judgement(&mut verdict, critic(task, &answer, side).await);
+    }
+    if let Some(assessment) = judging.assessment
+        && int(task, "attempts").max(1) == 1
+    {
+        record_calibration(
+            &home.queue.directory,
+            id(task),
+            assessment,
+            result.completed && verdict.ok(),
+            ctx.now(),
+        );
+    }
     outcome["verification"] = verdict.to_json();
     if !result.completed || !verdict.ok() {
         let error = result

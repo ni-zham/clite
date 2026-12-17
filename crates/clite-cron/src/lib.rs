@@ -22,6 +22,7 @@ pub mod goals;
 pub mod guard;
 pub mod history;
 pub mod jobs;
+pub mod metacog;
 pub mod operator;
 pub mod reports;
 pub mod sandbox;
@@ -31,6 +32,8 @@ pub mod settings;
 pub mod spending;
 pub mod task_prompt;
 pub mod tasks;
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod tool;
 pub mod verify;
 
