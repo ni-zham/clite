@@ -5,8 +5,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# The computer tool's real screen backend (xcap + enigo). Off by default: the tool then runs
+# only on a display given to it (tests) and tells the user to rebuild with this feature.
+computer = ["clite-computer/native"]
+# Wayland input for the computer tool (wlroots compositors), on top of X11.
+computer-wayland = ["computer", "clite-computer/wayland"]
+
 [dependencies]
 clite-core.workspace = true
+clite-computer.workspace = true
 clite-cron.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true

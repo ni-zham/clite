@@ -10,9 +10,9 @@ default = []
 # The real backend: xcap for capture, enigo for input. Off by default so the workspace builds
 # and tests without display libraries. The platform features only pick the native backend's
 # extras; the code path is the same.
-native = ["dep:xcap", "dep:enigo"]
+native = ["dep:xcap", "dep:enigo", "enigo/x11rb"]
 # Linux X11 (needs libxcb, libxrandr, libdbus and libpipewire development files to build).
-x11 = ["native", "enigo/x11rb"]
+x11 = ["native"]
 # Linux Wayland: input through the virtual-pointer/keyboard protocols (wlroots compositors).
 wayland = ["native", "enigo/wayland"]
 windows = ["native"]

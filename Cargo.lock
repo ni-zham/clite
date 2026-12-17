@@ -810,6 +810,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "clite-computer",
  "clite-core",
  "clite-cron",
  "dirs",

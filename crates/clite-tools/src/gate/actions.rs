@@ -1,5 +1,6 @@
 //! Actions a tool classified itself, with no shell text for the gate to read: the router
-//! commands of the `mikrotik` tool.
+//! commands of the `mikrotik` tool, and input to the screen from the `computer` tool
+//! ([`check_input_action`]).
 //!
 //! The tool says what the action is (`matches`, empty for a plain read) and whether it is
 //! strict. The gate then applies the modes as it does to a terminal command:
@@ -19,8 +20,8 @@ use std::collections::BTreeSet;
 use clite_core::{ApprovalChoice, ApprovalRequest, PermissionMode, ToolContext};
 
 use super::{
-    Answer, DangerMatch, GateDecision, PLAN_REFUSAL, ask, effective_mode, remembered_keys, review_then_ask,
-    wait_for_answer,
+    Answer, DangerMatch, GateDecision, PLAN_REFUSAL, ask, ask_offering, effective_mode, remembered_keys,
+    review_then_ask, wait_for_answer,
 };
 
 /// Decide whether a classified tool action may run. `action` is what the approval card shows.
@@ -55,6 +56,44 @@ pub async fn check_tool_action(
         return review_then_ask(action, tool_name, matches, ctx).await;
     }
     ask(action, tool_name, matches, keys, ctx).await
+}
+
+/// Decide whether input to the screen (a click, typed text, a key, a scroll) may happen.
+///
+/// Like [`check_tool_action`] for a non-strict action, with one difference: auto mode never
+/// hands it to the reviewer. A click lands wherever the screen happens to be, which no reviewer
+/// can see, so the user is asked, in auto mode as in normal mode. The prompt offers once /
+/// session / deny: a yes for the session covers later input in this session, and "always" is
+/// not offered (an owner who wants that lists the key in `command_allowlist` by hand).
+pub async fn check_input_action(
+    action: &str,
+    tool_name: &str,
+    matches: Vec<DangerMatch>,
+    ctx: &ToolContext,
+) -> GateDecision {
+    let mode = effective_mode(ctx);
+    if mode == PermissionMode::Bypass {
+        return GateDecision::new(true, "approvals are off", "auto", matches);
+    }
+    if matches.is_empty() {
+        return GateDecision::new(true, "read only", "auto", Vec::new());
+    }
+    if mode == PermissionMode::Plan {
+        return GateDecision::new(false, PLAN_REFUSAL, "plan", matches);
+    }
+    let keys: BTreeSet<String> = matches.iter().map(|m| m.key.clone()).collect();
+    if !ctx.unattended() {
+        let remembered = remembered_keys(ctx);
+        if keys.iter().all(|k| remembered.contains(k)) {
+            return GateDecision::new(true, "previously approved", "auto", matches);
+        }
+    }
+    let choices = if ctx.unattended() {
+        vec![ApprovalChoice::Once, ApprovalChoice::Deny]
+    } else {
+        vec![ApprovalChoice::Once, ApprovalChoice::Session, ApprovalChoice::Deny]
+    };
+    ask_offering(action, tool_name, matches, keys, choices, ctx).await
 }
 
 /// Ask once / deny; nothing is remembered.
