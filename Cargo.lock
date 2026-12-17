@@ -375,6 +375,7 @@ dependencies = [
  "chrono",
  "clite-core",
  "clite-ext",
+ "clite-memory",
  "clite-providers",
  "clite-state",
  "clite-tools",
@@ -545,6 +546,29 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "clite-memory"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "clite-core",
+ "clite-providers",
+ "clite-state",
+ "once_cell",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

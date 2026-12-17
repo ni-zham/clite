@@ -133,6 +133,37 @@ pub struct MemoryStore {
     /// before every turn, and a stat is far cheaper than a read. Writes are renames (a new
     /// inode), so a same-size rewrite inside one mtime tick is never taken for the cache.
     cache: Mutex<[CacheSlot; 2]>,
+    /// Whose `pre_memory_write` hooks guard writes: the home holding `memories/`.
+    hook_home: Option<PathBuf>,
+}
+
+/// Ask the `pre_memory_write` guards of `home` whether a write may happen; their reason when
+/// it may not. The hook is fail-closed: a guard that failed or timed out arrives as a block.
+/// `target` is `memory`, `user` or `vault`.
+pub fn memory_write_guard(
+    home: &Path,
+    action: &str,
+    target: &str,
+    content: &str,
+    old_text: &str,
+) -> Option<String> {
+    use serde_json::{Value, json};
+    let args = clite_core::hooks::hook_args([
+        ("action", json!(action)),
+        ("target", json!(target)),
+        ("content", json!(content)),
+        ("old_text", json!(old_text)),
+    ]);
+    clite_core::hooks::invoke_hook(home, "pre_memory_write", args).into_iter().find_map(|directive| {
+        (directive.get("action").and_then(Value::as_str) == Some("block")).then(|| {
+            directive
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty())
+                .unwrap_or("A plugin blocked this memory write.")
+                .to_string()
+        })
+    })
 }
 
 impl MemoryStore {
@@ -142,9 +173,21 @@ impl MemoryStore {
             limits: [memory_char_limit, user_char_limit],
             snapshot: Mutex::new([Vec::new(), Vec::new()]),
             cache: Mutex::new([None, None]),
+            hook_home: dir.parent().map(Path::to_path_buf),
         };
         store.reload();
         store
+    }
+
+    /// Whose `pre_memory_write` hooks guard writes (`None`: none). Default: `dir`'s parent.
+    pub fn with_hook_home(mut self, home: Option<PathBuf>) -> Self {
+        self.hook_home = home;
+        self
+    }
+
+    fn guard(&self, action: &str, target: MemoryTarget, content: &str, old_text: &str) -> Option<String> {
+        let home = self.hook_home.as_ref()?;
+        memory_write_guard(home, action, target.as_str(), content, old_text)
     }
 
     pub fn dir(&self) -> &Path {
@@ -345,6 +388,9 @@ impl MemoryStore {
         if let Some(rejected) = Self::scan(content) {
             return Self::fail(target, rejected, None);
         }
+        if let Some(blocked) = self.guard("add", target, content, "") {
+            return Self::fail(target, blocked, None);
+        }
         let _guard = match self.lock() {
             Ok(guard) => guard,
             Err(err) => return Self::io_failure(target, err),
@@ -383,6 +429,9 @@ impl MemoryStore {
         if let Some(rejected) = Self::scan(content) {
             return Self::fail(target, rejected, None);
         }
+        if let Some(blocked) = self.guard("replace", target, content, old_text) {
+            return Self::fail(target, blocked, None);
+        }
         let _guard = match self.lock() {
             Ok(guard) => guard,
             Err(err) => return Self::io_failure(target, err),
@@ -414,6 +463,9 @@ impl MemoryStore {
 
     /// Remove the single entry containing `old_text`, with the full structured outcome.
     pub fn remove_detailed(&self, target: MemoryTarget, old_text: &str) -> MemoryOutcome {
+        if let Some(blocked) = self.guard("remove", target, "", old_text) {
+            return Self::fail(target, blocked, None);
+        }
         let _guard = match self.lock() {
             Ok(guard) => guard,
             Err(err) => return Self::io_failure(target, err),
@@ -532,6 +584,51 @@ mod tests {
         assert_eq!(py_repr("it's"), "\"it's\"");
         assert_eq!(py_repr("a'b\"c"), "'a\\'b\"c'");
         assert_eq!(py_repr("x\ny"), "'x\\ny'");
+    }
+
+    #[test]
+    fn pre_memory_write_guards_the_files() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let store = MemoryStore::new(&home.join("memories"), 2200, 1375);
+        let bus = clite_core::hooks::bus_for(&home);
+        let id = bus
+            .register(
+                "pre_memory_write",
+                "guard",
+                "no-cats",
+                Arc::new(|args: &clite_core::hooks::HookArgs| {
+                    let text = format!(
+                        "{}{}",
+                        args["content"].as_str().unwrap_or(""),
+                        args["old_text"].as_str().unwrap_or("")
+                    );
+                    Ok(text
+                        .contains("cat")
+                        .then(|| serde_json::json!({"action": "block", "message": "no cats"})))
+                }),
+            )
+            .unwrap();
+        assert!(store.add(MemoryTarget::User, "Has a dog").is_ok());
+        assert!(store.add(MemoryTarget::User, "Has a cat").unwrap_err().contains("no cats"));
+        assert!(store.replace(MemoryTarget::User, "dog", "Has a cat").unwrap_err().contains("no cats"));
+        bus.unregister(id);
+        let id = bus
+            .register(
+                "pre_memory_write",
+                "guard",
+                "broken",
+                Arc::new(|_: &clite_core::hooks::HookArgs| Err("crashed".into())),
+            )
+            .unwrap();
+        assert!(store.remove(MemoryTarget::User, "dog").unwrap_err().contains("crashed"));
+        assert_eq!(store.entries(MemoryTarget::User), vec!["Has a dog"]);
+        bus.unregister(id);
+        assert!(store.remove(MemoryTarget::User, "dog").is_ok());
+        // No hook home: nothing is asked.
+        let free = MemoryStore::new(&home.join("memories"), 2200, 1375).with_hook_home(None);
+        assert!(free.add(MemoryTarget::User, "Has a cat").is_ok());
     }
 
     #[test]

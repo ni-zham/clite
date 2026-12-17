@@ -11,6 +11,7 @@ clite-providers.workspace = true
 clite-tools.workspace = true
 clite-ext.workspace = true
 clite-state.workspace = true
+clite-memory.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
