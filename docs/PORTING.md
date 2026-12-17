@@ -222,10 +222,11 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
     sesi.
   - Segel integritas deploy (`clite.core.integrity`) belum diport, jadi watchdog melaporkan loop
     yang tidak pernah berdetak hanya setelah loop lain di mesin itu pernah berdetak.
-  - Gateway belum punya `/diam`, `/bicara`, dan kait yang mencatat pesan operator
-    (`InitiativeState::note_user_message` sudah ada); senyap lewat
-    `clite-rust cron initiative --silence 3h` / `--unsilence`. Inisiatif dikirim sebagai pesan
-    biasa ke `autonomy.escalate_to`, belum masuk ke sesi percakapan.
+  - [x] Backlog 12a: gateway punya `/diam [durasi]` (alias `/quiet`) dan `/bicara` (alias
+    `/talk`), juga di menu perintah Telegram. Pesan di chat operator (`autonomy.escalate_to`)
+    dicatat untuk inisiatif lalu dicocokkan dengan jawaban operator ("ya <id>", "#<id> ...") seperti
+    `runner.py`. Inisiatif dikirim sebagai pesan biasa ke `autonomy.escalate_to`, belum masuk ke sesi
+    percakapan; tombol operator (callback `answer_button`) belum disambungkan di gateway.
   - `skill_drafts.rs` hanya membaca skill lokal (`<home>/skills`); kunci dedupe ide dan draf skill
     memakai SHA-256 (Python SHA-1), cukup stabil di satu home.
 - [ ] Konsolidasi memori (ikut item 4.2)

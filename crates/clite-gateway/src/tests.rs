@@ -595,3 +595,44 @@ async fn the_reasoning_picker_sets_or_leaves_the_level() {
     h.local.inject("alice", "/reasoning low");
     h.local.wait_for("Reasoning effort for this session: low", WAIT).await.expect("typed form still works");
 }
+
+#[tokio::test]
+async fn diam_and_bicara_silence_initiative_and_the_operator_chat_is_noted() {
+    let h =
+        harness_with("autonomy:\n  escalate_to: local:alice\n", LocalAdapter::new(&["alice", "bob"])).await;
+    let state = clite_cron::initiative::InitiativeState::for_home(&h.runner.paths);
+    let quiet = || state.read().get("quiet_until").and_then(serde_json::Value::as_f64);
+    h.local.inject("alice", "/diam 3h");
+    h.local.wait_for("Oke, aku diam sampai", WAIT).await.expect("silenced for a while");
+    assert!(quiet().is_some_and(|until| until > clite_cron::now() + 2.0 * 3600.0));
+    assert!(state.read().get("last_user_at").is_some(), "a message in the operator chat is noted");
+    h.local.inject("alice", "/bicara");
+    h.local.wait_for("boleh memulai percakapan lagi", WAIT).await.expect("talking again");
+    assert_eq!(quiet(), None);
+    h.local.inject("alice", "/diam besok");
+    h.local.wait_for("Durasinya tidak terbaca", WAIT).await.expect("bad duration");
+    assert_eq!(quiet(), None);
+    h.local.inject("alice", "/quiet");
+    h.local.wait_for("sampai kamu kirim /bicara", WAIT).await.expect("silenced until /bicara");
+    assert!(quiet().is_some());
+}
+
+#[tokio::test]
+async fn the_operator_answers_a_proposal_from_the_chat() {
+    let h =
+        harness_with("autonomy:\n  escalate_to: local:alice\n", LocalAdapter::new(&["alice", "bob"])).await;
+    let home = clite_cron::Autonomy::for_home(&h.runner.paths, &h.runner.config());
+    let new = clite_cron::tasks::NewTask {
+        title: "Tidy the downloads folder".into(),
+        proposed: true,
+        ..clite_cron::tasks::NewTask::new("Tidy it.")
+    };
+    let task = home.queue.add(new, clite_cron::now()).unwrap().unwrap();
+    let id = clite_cron::tasks::id(&task).to_string();
+    // Outside the operator chat the same words are an ordinary message.
+    h.local.inject("bob", &format!("ya {id}"));
+    h.local.wait_for(&format!("You said: ya {id}"), WAIT).await.expect("ordinary message");
+    h.local.inject("alice", &format!("ya {id}"));
+    h.local.wait_for(&format!("Approved — task {id}"), WAIT).await.expect("approved");
+    assert_eq!(clite_cron::tasks::status(&home.queue.get(&id).unwrap()), "pending");
+}

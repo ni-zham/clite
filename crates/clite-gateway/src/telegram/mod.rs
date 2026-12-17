@@ -193,6 +193,8 @@ pub fn command_menu() -> Vec<Value> {
         ("deny", "Refuse the command that is waiting"),
         ("sethome", "Make this chat the home channel"),
         ("restart", "Restart the gateway"),
+        ("diam", "Stop C-lite from starting conversations (for a while: /diam 3h)"),
+        ("bicara", "Let C-lite start conversations again"),
     ];
     let commands = clite_agent::slash::COMMANDS
         .iter()

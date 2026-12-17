@@ -15,13 +15,14 @@
 //! * never while the user is active (a message from them in the last
 //!   `initiative.active_grace_minutes`);
 //! * a topic is not raised again within a week, or ever after it was raised twice unanswered;
-//! * [`InitiativeState::silence`] (`clite-rust cron initiative --silence 3h`) holds it back.
+//! * [`InitiativeState::silence`] (`/diam` in the chat, `clite-rust cron initiative --silence 3h`)
+//!   holds it back.
 //!
 //! Topics also come from the memory vault ([`Autonomy::memory`]): open loops, facts relied on
 //! that nobody confirmed for long (`initiative.check_stale_facts`), and recent context.
 //!
-//! Not ported: the gateway's `/diam` and `/bicara` commands and its hook that notes the
-//! operator's messages ([`InitiativeState::note_user_message`] is there for it).
+//! The gateway's `/diam [duration]` silences it (until `/bicara` when no duration is given), and
+//! every message in the operator chat is noted ([`InitiativeState::note_user_message`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;

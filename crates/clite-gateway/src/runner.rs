@@ -193,6 +193,38 @@ pub struct Runner {
     stopped: CancellationToken,
 }
 
+/// Who answered, for the audit log: `name (platform:user id)`.
+fn operator_name(source: &SessionSource) -> String {
+    let who =
+        [&source.user_name, &source.user_id].into_iter().find(|s| !s.is_empty()).map_or("operator", |s| s);
+    if source.user_id.is_empty() {
+        format!("{who} ({})", source.platform)
+    } else {
+        format!("{who} ({}:{})", source.platform, source.user_id)
+    }
+}
+
+/// `/diam [duration]`: C-lite starts no conversation for that long, or until `/bicara`.
+fn silence_initiative(paths: &Paths, args: &str, now: f64) -> String {
+    let state = clite_cron::initiative::InitiativeState::for_home(paths);
+    if args.trim().is_empty() {
+        state.silence(None);
+        return "Oke, aku tidak akan memulai percakapan sampai kamu kirim /bicara.".into();
+    }
+    match clite_cron::initiative::parse_duration(args).filter(|s| *s > 0.0) {
+        None => "Durasinya tidak terbaca. Contoh: /diam 30m, /diam 3h, /diam 2d.".into(),
+        Some(seconds) => {
+            let until = now + seconds;
+            state.silence(Some(until));
+            let when = chrono::DateTime::from_timestamp(until as i64, 0)
+                .unwrap_or_default()
+                .with_timezone(&chrono::Local)
+                .format("%d %b %H:%M");
+            format!("Oke, aku diam sampai {when}.")
+        }
+    }
+}
+
 fn now_seconds() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
 }
@@ -480,6 +512,19 @@ impl Runner {
 
     // ── authorization ────────────────────────────────────────────────────────────────────
 
+    /// Whether `source` is the chat the autonomous loop talks to (`autonomy.escalate_to`; a
+    /// bare platform means that platform's home channel, and any chat when none is set).
+    pub fn is_operator_chat(&self, source: &SessionSource) -> bool {
+        let config = self.config();
+        let target = config.get_str("autonomy.escalate_to");
+        let (platform, chat_id) = target.split_once(':').unwrap_or((target.as_str(), ""));
+        if chat_id.is_empty() {
+            let platform = if platform.is_empty() { source.platform.as_str() } else { platform };
+            return self.home_channels.get(platform, &config).is_none_or(|home| home == source.chat_id);
+        }
+        platform == source.platform && chat_id == source.chat_id
+    }
+
     pub fn is_authorized(&self, source: &SessionSource) -> bool {
         if let Some(adapter) = self.adapter(&source.platform)
             && !source.user_id.is_empty()
@@ -653,6 +698,18 @@ impl Runner {
             self.handle_unauthorized(&event.source).await;
             return;
         }
+        // The operator answering an approval request, a proposal or an escalated task
+        // ("ya a1b2c3", "ya <task id>", "#<task id> <answer>"), in the operator chat only.
+        // Matched only against requests that exist; anything else is an ordinary message.
+        if self.is_operator_chat(&event.source) {
+            let now = now_seconds();
+            clite_cron::initiative::InitiativeState::for_home(&self.paths).note_user_message(now);
+            let home = clite_cron::Autonomy::for_home(&self.paths, &self.config());
+            if let Some(answered) = home.handle_operator_message(&text, &operator_name(&event.source), now) {
+                self.reply(&event.source, &answered, None, None).await;
+                return;
+            }
+        }
         match self.session_for(&event.source).await {
             Ok(session) => {
                 let _ = session.messages.send(MessageEvent { text, ..event });
@@ -736,6 +793,18 @@ impl Runner {
             "restart" => {
                 self.reply(source, "Restarting gateway…", reply_to, None).await;
                 self.restart.notify_waiters();
+                return None;
+            }
+            "diam" | "quiet" => {
+                self.reply(source, &silence_initiative(&self.paths, &args, now_seconds()), reply_to, None)
+                    .await;
+                return None;
+            }
+            "bicara" | "talk" => {
+                clite_cron::initiative::InitiativeState::for_home(&self.paths).resume();
+                let text =
+                    "Oke, aku boleh memulai percakapan lagi (paling banyak sesuai initiative.max_per_day).";
+                self.reply(source, text, reply_to, None).await;
                 return None;
             }
             _ => {}
