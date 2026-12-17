@@ -46,6 +46,38 @@ pub struct RunRequest {
     pub origin: Option<Value>,
     /// Interrupt the run after this long without any activity; zero = never.
     pub inactivity_timeout: Duration,
+    /// The run's step budget (`None`: the runner's own).
+    pub max_turns: Option<u32>,
+    /// The queued task this run works on (autonomous runs only): `agent_task` calls made by the
+    /// run queue children of it.
+    pub task_id: Option<String>,
+    /// A wall-clock limit for the whole run (`agent.run_budget_seconds`).
+    pub run_seconds: Option<f64>,
+    /// How long an approval prompt may wait for its answer (`approvals.timeout`).
+    pub approval_timeout: Option<Duration>,
+    /// Cancelled when the run should stop (the loop stopped, or the task was taken away).
+    pub cancel: CancellationToken,
+    /// Sees every tool call of the run (an autonomous task's ledger of outward actions).
+    pub gate: Option<RunGate>,
+}
+
+/// A [`clite_core::approval::ToolGate`] a run carries.
+#[derive(Clone)]
+pub struct RunGate(pub Arc<dyn clite_core::approval::ToolGate>);
+
+impl std::fmt::Debug for RunGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RunGate")
+    }
+}
+
+/// One tool call of a run, as the autonomous loop's bookkeeping needs it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToolUse {
+    pub name: String,
+    pub args: Value,
+    /// The start of the tool's result (at most a few hundred characters).
+    pub result_head: String,
 }
 
 /// How a run ended.
@@ -57,15 +89,98 @@ pub struct RunResult {
     pub error: Option<String>,
     pub session_id: Option<String>,
     pub usage: Usage,
+    /// The run was interrupted (stop switch, shutdown, watchdog).
+    pub interrupted: bool,
+    /// Estimated cost in USD, when the runner knows it.
+    pub cost_usd: f64,
+    /// The tool calls the run made, in order.
+    pub tools: Vec<ToolUse>,
 }
 
 /// Runs one prompt in a fresh unattended agent session.
 #[async_trait]
 pub trait JobRunner: Send + Sync {
     async fn run(&self, request: RunRequest) -> anyhow::Result<RunResult>;
+    /// Run an autonomous task with `approver` answering its approval prompts and its
+    /// `clarify` questions (the operator channel). A runner that cannot take one runs the
+    /// request as an ordinary unattended run, where every approval is refused.
+    async fn run_with(
+        &self,
+        request: RunRequest,
+        approver: Arc<dyn clite_core::approval::Approver>,
+    ) -> anyhow::Result<RunResult> {
+        let _ = approver;
+        self.run(request).await
+    }
+    /// What a task run's prompt may say about the tools and machines `toolsets` give it.
+    fn task_context(&self, _toolsets: &[String]) -> crate::task_prompt::PromptContext {
+        crate::task_prompt::PromptContext::default()
+    }
     /// The message that loads skill `name` into a run, or `None` when there is no such skill.
     fn skill_message(&self, _name: &str) -> Option<String> {
         None
+    }
+    /// The side model for short calls around a run (assessment, critic, lessons, ideas,
+    /// initiative): `None` when the runner has none, and those calls are skipped.
+    fn side_model(&self) -> Option<Arc<dyn SideModel>> {
+        None
+    }
+}
+
+/// One answer of a side model, with what it cost.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SideReply {
+    pub text: String,
+    pub tokens: u64,
+    pub cost_usd: f64,
+}
+
+/// A cheap model for short calls around a run (port of `providers/auxiliary.py`'s
+/// `call_auxiliary`): `task` is the `auxiliary.<task>` section that may name its own provider
+/// and model (`assess`, `critic`, `memory`, `ideas`, `initiative`).
+#[async_trait]
+pub trait SideModel: Send + Sync {
+    async fn complete(
+        &self,
+        task: &str,
+        prompt: &str,
+        max_tokens: u64,
+        temperature: f64,
+    ) -> anyhow::Result<SideReply>;
+}
+
+/// A side model that adds up what its calls cost (they count toward the loop's budgets as
+/// much as the run does).
+pub struct Tally {
+    inner: Arc<dyn SideModel>,
+    spent: std::sync::Mutex<(u64, f64)>,
+}
+
+impl Tally {
+    pub fn new(inner: Arc<dyn SideModel>) -> Arc<Self> {
+        Arc::new(Tally { inner, spent: std::sync::Mutex::new((0, 0.0)) })
+    }
+
+    /// `(tokens, cost in USD)` so far.
+    pub fn spent(&self) -> (u64, f64) {
+        *self.spent.lock().unwrap()
+    }
+}
+
+#[async_trait]
+impl SideModel for Tally {
+    async fn complete(
+        &self,
+        task: &str,
+        prompt: &str,
+        max_tokens: u64,
+        temperature: f64,
+    ) -> anyhow::Result<SideReply> {
+        let reply = self.inner.complete(task, prompt, max_tokens, temperature).await?;
+        let mut spent = self.spent.lock().unwrap();
+        spent.0 += reply.tokens;
+        spent.1 += reply.cost_usd;
+        Ok(reply)
     }
 }
 
@@ -92,7 +207,11 @@ impl Deliverer for GatewayDeliverer {
         } else {
             name.to_string()
         };
-        gateway.deliver_job(target, job.get("origin").filter(|o| !o.is_null()), &label, text).await
+        let origin = job.get("origin").filter(|o| !o.is_null());
+        match job.get("buttons").filter(|b| b.as_array().is_some_and(|rows| !rows.is_empty())) {
+            Some(buttons) => gateway.deliver_job_with_buttons(target, origin, &label, text, buttons).await,
+            None => gateway.deliver_job(target, origin, &label, text).await,
+        }
     }
 }
 
@@ -265,6 +384,7 @@ pub async fn run_job(
         toolsets: job.toolsets.clone().filter(|t| !t.is_empty()),
         origin: job.origin.clone(),
         inactivity_timeout: options.inactivity_timeout,
+        ..RunRequest::default()
     };
     let mut usage = Usage::default();
     match runner.run(request).await {
@@ -540,14 +660,11 @@ impl Scheduler {
     pub async fn tick_once(&self) -> Vec<Value> {
         let config = Config::load(&self.paths.config_file()).unwrap_or_default();
         let store = JobStore::for_home(&self.paths, &config);
-        tick(
-            &store,
-            self.runner.as_ref(),
-            self.deliver.as_ref(),
-            &TickOptions::from_config(&config),
-            crate::now(),
-        )
-        .await
+        let channels = crate::channels::Channels::for_home(&self.paths, &config);
+        channels.beat("cron", self.interval.as_secs_f64(), crate::now());
+        let deliver = crate::channels::resilient(self.deliver.clone(), channels);
+        tick(&store, self.runner.as_ref(), deliver.as_ref(), &TickOptions::from_config(&config), crate::now())
+            .await
     }
 
     /// Tick until `stop` is cancelled.

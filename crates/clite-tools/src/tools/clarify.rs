@@ -52,6 +52,11 @@ impl Tool for ClarifyTool {
             _ => Vec::new(),
         };
         if ctx.unattended() {
+            // An unattended run's approver may take the question for a person to answer later
+            // (the autonomous loop escalates it); the plain unattended approver takes none.
+            if let Some(note) = ctx.approver.clarify(question.clone(), choices).await {
+                return json!({"question": question, "answer": "", "note": note}).to_string();
+            }
             return error(
                 "There is no user to ask in this context. Choose the most reasonable option yourself, \
                  say which one you chose, and continue.",

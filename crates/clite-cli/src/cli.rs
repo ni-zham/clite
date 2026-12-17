@@ -115,7 +115,7 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<HostsAction>,
     },
-    /// Schedule agent tasks: list, add, pause, resume, run, remove, history, tick, daemon.
+    /// Schedule agent tasks: list, add, pause, resume, run, remove, history, tick, daemon; watch the autonomous loop: watchdog, calibration, ideas, lessons, initiative.
     Cron {
         #[command(subcommand)]
         action: Option<CronCommand>,
@@ -195,7 +195,8 @@ pub struct ServeArgs {
     #[arg(long)]
     pub insecure: bool,
     /// Also run the messaging gateway in this process (it then takes Telegram's webhook on
-    /// /api/webhooks/telegram).
+    /// /api/webhooks/telegram, and WhatsApp's on /api/webhooks/whatsapp with
+    /// server.webhooks_enabled).
     #[arg(long)]
     pub gateway: bool,
 }
@@ -295,6 +296,31 @@ pub enum CronCommand {
     Daemon {
         #[arg(long, default_value_t = 60.0)]
         interval: f64,
+    },
+    /// Check the schedulers' heartbeats and the operator channel; report problems through
+    /// `autonomy.fallback_channels` (run it from a system timer).
+    Watchdog,
+    /// How well the autonomous loop's self-assessed confidence matched its results.
+    Calibration {
+        /// Confidence bins.
+        #[arg(long, default_value_t = 5)]
+        bins: usize,
+    },
+    /// What the last overnight ideas session considered and proposed.
+    Ideas,
+    /// Lessons the autonomous loop learned from its runs.
+    Lessons {
+        /// Only lessons about this.
+        query: Option<String>,
+    },
+    /// Conversations C-lite started; silence or resume them.
+    Initiative {
+        /// Start no conversation for this long ('30m', '3h', '2d'; 'off' for until resumed).
+        #[arg(long, conflicts_with = "unsilence")]
+        silence: Option<String>,
+        /// Allow conversations again.
+        #[arg(long)]
+        unsilence: bool,
     },
 }
 

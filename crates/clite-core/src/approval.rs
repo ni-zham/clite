@@ -63,6 +63,15 @@ pub trait Approver: Send + Sync {
     }
 }
 
+/// Looks at each tool call of a run before and after it runs: an autonomous task's ledger of
+/// outward actions (`clite_cron::effects`) skips what an earlier run of the task already did.
+pub trait ToolGate: Send + Sync {
+    /// `Some(result)`: the call is not made and the model reads `result` instead.
+    fn before(&self, name: &str, args: &serde_json::Value) -> Option<String>;
+    /// The call was made and returned `result`.
+    fn after(&self, name: &str, args: &serde_json::Value, result: &str);
+}
+
 /// Denies everything: for batch/unattended runs where nobody can answer.
 pub struct DenyAll;
 

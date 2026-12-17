@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use clite_agent::{Runtime, RuntimeOptions};
 use clite_core::{AgentEvent, Config, EventSink, Paths};
 use clite_cron::scheduler::{
-    Deliverer, GatewayDeliverer, JobRunner, RunRequest, RunResult, Scheduler, TickOptions,
+    Deliverer, GatewayDeliverer, JobRunner, RunRequest, RunResult, Scheduler, SideModel, SideReply,
+    TickOptions, ToolUse,
 };
 use clite_cron::{CronHistory, GoalStore, JobStore, NewJob, local_when};
 use tokio_util::sync::CancellationToken;
@@ -45,25 +46,65 @@ impl AgentRunner {
     }
 }
 
-#[async_trait]
-impl JobRunner for AgentRunner {
-    async fn run(&self, request: RunRequest) -> anyhow::Result<RunResult> {
+/// `provider:model` when `provider` is one this home knows; else the whole text is a model.
+fn split_model(paths: &Paths, config: &Config, entry: &str) -> (Option<String>, Option<String>) {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return (None, None);
+    }
+    if let Some((provider, model)) = entry.split_once(':')
+        && !provider.is_empty()
+        && !provider.contains('/')
+        && (config.get(&format!("providers.{provider}")).is_some()
+            || clite_providers::list_providers(paths, config).iter().any(|p| p.name == provider))
+    {
+        let model = model.trim();
+        return (Some(provider.to_string()), (!model.is_empty()).then(|| model.to_string()));
+    }
+    (None, Some(entry.to_string()))
+}
+
+impl AgentRunner {
+    /// One unattended run with `approver` answering its approval prompts.
+    async fn run_turn(
+        &self,
+        request: RunRequest,
+        approver: Arc<dyn clite_core::approval::Approver>,
+    ) -> anyhow::Result<RunResult> {
+        // The unattended sandbox (`autonomy.terminal_backend`), as for every unattended run.
+        let mut config = clite_cron::sandbox::unattended_config(&self.paths, &self.config());
+        if let Some(seconds) = request.run_seconds.filter(|s| *s > 0.0) {
+            config.set("agent.run_budget_seconds", serde_yaml::Value::from(seconds));
+        }
+        if let Some(timeout) = request.approval_timeout {
+            config.set("approvals.timeout", serde_yaml::Value::from(timeout.as_secs().max(1)));
+        }
+        let (mut provider, mut model) = (request.provider.clone(), request.model.clone());
+        if provider.is_none()
+            && let Some(entry) = model.clone()
+        {
+            (provider, model) = split_model(&self.paths, &config, &entry);
+        }
         let options = RuntimeOptions {
             paths: self.paths.clone(),
-            config: self.config(),
+            config: config.clone(),
             platform: "cron".into(),
-            provider: self.provider.clone().or(request.provider.clone()),
-            model: request.model.clone(),
+            provider: self.provider.clone().or(provider),
+            model,
             toolsets: Some(request.toolsets.clone().unwrap_or_else(|| vec!["clite-cron".into()])),
-            cwd: self.cwd.clone(),
+            cwd: clite_cron::sandbox::unattended_cwd(&self.paths, &config, self.cwd.clone()),
+            // Never bypass; `approvals.mode: plan` keeps the run read only.
             yolo: false,
-            mode: None,
+            mode: Some(clite_cron::sandbox::unattended_mode(&config)),
             resume: None,
-            max_turns: self.max_turns,
+            max_turns: self.max_turns.or(request.max_turns),
         };
-        let runtime = Runtime::new(options, Arc::new(clite_core::approval::DenyAll)).await?;
+        let runtime = Runtime::new(options, approver).await?;
         runtime.agent().set_title(&request.label);
+        runtime.agent().set_tool_gate(request.gate.as_ref().map(|g| g.0.clone()));
         let session_id = runtime.session_id();
+        // agent_task calls from this session queue children of the task it runs.
+        let _registered = TaskSession::register(&session_id, request.task_id.as_deref());
         let (events, mut rx) = EventSink::channel();
         let turn = {
             let runtime = runtime.clone();
@@ -78,10 +119,27 @@ impl JobRunner for AgentRunner {
         } else {
             (timeout / 4).max(Duration::from_millis(10))
         };
+        let mut tools: Vec<ToolUse> = Vec::new();
+        let record = |tools: &mut Vec<ToolUse>, event: &Option<AgentEvent>| {
+            if let Some(AgentEvent::ToolComplete { name, args, result, .. }) = event {
+                tools.push(ToolUse {
+                    name: name.clone(),
+                    args: args.clone(),
+                    result_head: result.chars().take(400).collect(),
+                });
+            }
+        };
+        let mut cancelled = false;
         let outcome = loop {
             tokio::select! {
                 done = &mut turn => break done,
+                _ = request.cancel.cancelled(), if !cancelled => {
+                    cancelled = true;
+                    tracing::info!("run {} was asked to stop; interrupting", request.id);
+                    runtime.interrupt();
+                }
                 event = rx.recv() => {
+                    record(&mut tools, &event);
                     if event.is_some_and(|e| !matches!(e, AgentEvent::Usage { .. })) {
                         last = Instant::now();
                     }
@@ -100,14 +158,131 @@ impl JobRunner for AgentRunner {
                 }
             }
         };
+        // Events the turn sent just before it ended are still in the channel.
+        while let Ok(event) = rx.try_recv() {
+            record(&mut tools, &Some(event));
+        }
         let outcome = outcome??;
+        let cost = clite_providers::pricing::estimate_cost(
+            &self.paths,
+            &config,
+            &runtime.provider(),
+            &runtime.model(),
+            &outcome.usage,
+        )
+        .unwrap_or(0.0);
         Ok(RunResult {
             completed: !outcome.interrupted && outcome.error.is_none(),
             text: outcome.final_text,
             error: outcome.error.or_else(|| outcome.interrupted.then(|| "interrupted".to_string())),
             session_id: Some(session_id),
             usage: outcome.usage,
+            interrupted: outcome.interrupted,
+            cost_usd: cost,
+            tools,
         })
+    }
+}
+
+/// Short side calls (assessment, critic, lessons, ideas, initiative) on the model that
+/// `auxiliary.<task>.provider`/`model` names, else the main one (`--provider` first).
+struct ProviderSide {
+    paths: Paths,
+    provider: Option<String>,
+}
+
+/// How long a side call may take before it is given up.
+const SIDE_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[async_trait]
+impl SideModel for ProviderSide {
+    async fn complete(
+        &self,
+        task: &str,
+        prompt: &str,
+        max_tokens: u64,
+        temperature: f64,
+    ) -> anyhow::Result<SideReply> {
+        let config = Config::load(&self.paths.config_file()).unwrap_or_default();
+        let named = config.get_str(&format!("auxiliary.{task}.provider")).trim().to_string();
+        let model = config.get_str(&format!("auxiliary.{task}.model")).trim().to_string();
+        let model = (!model.is_empty()).then_some(model);
+        let provider = if named.is_empty() || named == "main" { self.provider.clone() } else { Some(named) };
+        let route =
+            clite_providers::resolve_route(&self.paths, &config, provider.as_deref(), model.as_deref())?;
+        let llm = clite_providers::build_provider(&self.paths, &config, &route)?;
+        let request = clite_core::ChatRequest {
+            model: route.model.clone(),
+            messages: vec![clite_core::Message::user(prompt)],
+            tools: Vec::new(),
+            params: clite_core::RequestParams {
+                max_tokens: Some(max_tokens),
+                temperature: Some(temperature),
+                timeout_secs: SIDE_TIMEOUT.as_secs_f64(),
+                ..Default::default()
+            },
+        };
+        let cancel = CancellationToken::new();
+        let noop = |_chunk: clite_core::StreamChunk| {};
+        let response = tokio::time::timeout(SIDE_TIMEOUT, llm.complete(&request, &noop, &cancel))
+            .await
+            .map_err(|_| anyhow::anyhow!("the {task} call timed out"))??;
+        let usage = response.usage.unwrap_or_default();
+        let cost = clite_providers::pricing::estimate_cost(
+            &self.paths,
+            &config,
+            &route.provider,
+            &route.model,
+            &usage,
+        )
+        .unwrap_or(0.0);
+        Ok(SideReply {
+            text: response.content.unwrap_or_default(),
+            tokens: usage.input_tokens + usage.output_tokens,
+            cost_usd: cost,
+        })
+    }
+}
+
+/// Keeps a session registered as running a task for as long as the run lasts.
+struct TaskSession(Option<String>);
+
+impl TaskSession {
+    fn register(session_id: &str, task_id: Option<&str>) -> TaskSession {
+        match task_id {
+            Some(task) => {
+                clite_cron::autonomy::register_task_session(session_id, Some(task));
+                TaskSession(Some(session_id.to_string()))
+            }
+            None => TaskSession(None),
+        }
+    }
+}
+
+impl Drop for TaskSession {
+    fn drop(&mut self) {
+        if let Some(session) = &self.0 {
+            clite_cron::autonomy::register_task_session(session, None);
+        }
+    }
+}
+
+#[async_trait]
+impl JobRunner for AgentRunner {
+    async fn run(&self, request: RunRequest) -> anyhow::Result<RunResult> {
+        self.run_turn(request, Arc::new(clite_core::approval::DenyAll)).await
+    }
+
+    async fn run_with(
+        &self,
+        request: RunRequest,
+        approver: Arc<dyn clite_core::approval::Approver>,
+    ) -> anyhow::Result<RunResult> {
+        self.run_turn(request, approver).await
+    }
+
+    fn side_model(&self) -> Option<Arc<dyn SideModel>> {
+        Some(Arc::new(ProviderSide { paths: self.paths.clone(), provider: self.provider.clone() }))
     }
 
     fn skill_message(&self, name: &str) -> Option<String> {
@@ -146,7 +321,21 @@ pub fn spawn_scheduler(paths: Paths, global: &GlobalArgs, gateway: bool, stop: C
     let runner = Arc::new(AgentRunner::new(paths.clone(), global));
     let deliver: Option<Arc<dyn Deliverer>> =
         gateway.then(|| Arc::new(GatewayDeliverer) as Arc<dyn Deliverer>);
-    Scheduler::new(paths, runner, deliver).spawn(stop);
+    Scheduler::new(paths.clone(), runner.clone(), deliver.clone()).spawn(stop.clone());
+    if let Some(deliver) = &deliver {
+        // C-lite may open a conversation in the operator's chat (`initiative.*`).
+        let config = Config::load(&paths.config_file()).unwrap_or_default();
+        let target = config.get_str("autonomy.escalate_to").trim().to_string();
+        if !target.is_empty() {
+            let channels = clite_cron::channels::Channels::for_home(&paths, &config);
+            let deliver = clite_cron::channels::resilient(Some(deliver.clone()), channels).unwrap();
+            let post = Arc::new(clite_cron::initiative::DeliverPost { deliver, target });
+            clite_cron::initiative::InitiativeLoop { paths: paths.clone(), runner: runner.clone(), post }
+                .spawn(stop.clone());
+        }
+    }
+    // The autonomous task loop reads `autonomy.enabled` on every tick: off, it does nothing.
+    clite_cron::AutonomyLoop::new(paths, runner, deliver).spawn(stop);
 }
 
 fn print_error(e: impl std::fmt::Display) -> i32 {
@@ -269,6 +458,110 @@ pub async fn command(
             let stop = CancellationToken::new();
             crate::gateway::stop_on_signal(stop.clone());
             scheduler.run(stop).await;
+            0
+        }
+        CronCommand::Watchdog => {
+            let channels = clite_cron::channels::Channels::for_home(&paths, &config);
+            let problems = channels.watchdog(now).await;
+            if problems.is_empty() {
+                println!("All good: the schedulers tick and the operator can be reached.");
+                0
+            } else {
+                for problem in &problems {
+                    println!("Problem: {problem}");
+                }
+                1
+            }
+        }
+        CronCommand::Calibration { bins } => {
+            let dir = clite_cron::cron_dir(&paths).join("autonomy");
+            let report = clite_cron::metacog::calibration_report(&dir, bins.clamp(1, 20));
+            if report["n"].as_u64().unwrap_or(0) == 0 {
+                println!("No assessed task has finished yet.");
+            } else {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+            }
+            0
+        }
+        CronCommand::Ideas => {
+            let dir = clite_cron::cron_dir(&paths).join("autonomy");
+            match clite_cron::ideas::last_night(&dir, 0.0) {
+                None => println!("No overnight ideas yet."),
+                Some(night) => {
+                    let at = night.get("at").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                    let considered = night.get("considered").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                    println!("{}: {considered} considered", local_when(Some(at)));
+                    if let Some(reason) =
+                        night.get("reason").and_then(serde_json::Value::as_str).filter(|r| !r.is_empty())
+                    {
+                        println!("  {reason}");
+                    }
+                    for idea in
+                        night.get("proposed").and_then(serde_json::Value::as_array).into_iter().flatten()
+                    {
+                        let field = |k: &str| {
+                            idea.get(k).and_then(serde_json::Value::as_str).unwrap_or("").to_string()
+                        };
+                        println!("  {}  {} ({})", field("id"), field("title"), field("why"));
+                    }
+                }
+            }
+            0
+        }
+        CronCommand::Lessons { query } => {
+            let book = clite_cron::learning::LessonBook::new(clite_cron::cron_dir(&paths).join("autonomy"));
+            let lessons = match query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+                Some(q) => book.search(q, 20, now),
+                None => book.list(),
+            };
+            if lessons.is_empty() {
+                println!("No lessons yet.");
+            }
+            for lesson in lessons {
+                let field = |k: &str| lesson.get(k).cloned().unwrap_or(serde_json::Value::Null);
+                println!(
+                    "#{} [{}] {}",
+                    field("id"),
+                    clite_cron::learning::label(&lesson, now),
+                    field("text").as_str().unwrap_or("")
+                );
+            }
+            0
+        }
+        CronCommand::Initiative { silence, unsilence } => {
+            let state = clite_cron::initiative::InitiativeState::for_home(&paths);
+            if unsilence {
+                state.resume();
+                println!("C-lite may start conversations again.");
+                return Ok(0);
+            }
+            if let Some(duration) = silence {
+                let until = match duration.trim() {
+                    "off" | "" => None,
+                    text => match clite_cron::initiative::parse_duration(text) {
+                        Some(seconds) => Some(now + seconds),
+                        None => return Ok(print_error(format!("not a duration: {text}"))),
+                    },
+                };
+                state.silence(until);
+                match until {
+                    Some(at) => println!("No conversations started until {}.", local_when(Some(at))),
+                    None => println!("No conversations started until resumed."),
+                }
+                return Ok(0);
+            }
+            let data = state.read();
+            let settings = clite_cron::initiative::InitiativeSettings::from_config(&config);
+            match clite_cron::initiative::blocked_reason(now, &data, &settings) {
+                Some(reason) => println!("Not starting a conversation now: {reason}"),
+                None => println!("May start a conversation when something is worth it."),
+            }
+            for entry in data["asked"].as_array().into_iter().flatten().rev().take(10) {
+                let at = entry["at"].as_f64();
+                let answered =
+                    if entry.get("answered_at").is_some_and(|v| !v.is_null()) { "answered" } else { "-" };
+                println!("  {}  {answered:<8} {}", local_when(at), entry["text"].as_str().unwrap_or(""));
+            }
             0
         }
     })
@@ -396,6 +689,89 @@ mod tests {
         let db = clite_state::SessionDb::open(&paths.state_db()).unwrap();
         let info = db.get_session(&session).unwrap().unwrap();
         assert_eq!((info.source.as_str(), info.title.as_str()), ("cron", "nightly check"));
+    }
+
+    #[tokio::test]
+    async fn an_unattended_run_never_gets_past_plan_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path());
+        std::fs::write(paths.config_file(), "approvals:\n  mode: plan\n").unwrap();
+        let mut runner = AgentRunner::new(paths.clone(), &mock_global());
+        runner.cwd = Some(dir.path().to_path_buf());
+        let marker = dir.path().join("made-by-the-run");
+        let prompt =
+            format!("!terminal {}", serde_json::json!({"command": format!("touch {}", marker.display())}));
+        let result = runner
+            .run_with(
+                RunRequest {
+                    id: "plan".into(),
+                    label: "plan".into(),
+                    prompt,
+                    toolsets: Some(vec!["terminal".into()]),
+                    inactivity_timeout: Duration::from_secs(60),
+                    ..RunRequest::default()
+                },
+                Arc::new(clite_core::approval::ApproveAll),
+            )
+            .await
+            .unwrap();
+        assert!(!marker.exists(), "plan mode let a command run: {result:?}");
+        let refused = result
+            .tools
+            .iter()
+            .find(|t| t.name == "terminal")
+            .unwrap_or_else(|| panic!("the terminal was not called: {result:?}"));
+        assert!(refused.result_head.contains("plan"), "{}", refused.result_head);
+    }
+
+    struct SkipTerminal(std::sync::Mutex<Vec<String>>);
+
+    impl clite_core::approval::ToolGate for SkipTerminal {
+        fn before(&self, name: &str, _args: &serde_json::Value) -> Option<String> {
+            (name == "terminal").then(|| "Already done in run 1 of this task".to_string())
+        }
+        fn after(&self, name: &str, _args: &serde_json::Value, _result: &str) {
+            self.0.lock().unwrap().push(name.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_run_gate_can_skip_a_tool_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runner = AgentRunner::new(Paths::at(dir.path()), &mock_global());
+        runner.cwd = Some(dir.path().to_path_buf());
+        let marker = dir.path().join("made-twice");
+        let gate = Arc::new(SkipTerminal(std::sync::Mutex::new(Vec::new())));
+        let prompt =
+            format!("!terminal {}", serde_json::json!({"command": format!("touch {}", marker.display())}));
+        let result = runner
+            .run_with(
+                RunRequest {
+                    id: "gate".into(),
+                    label: "gate".into(),
+                    prompt,
+                    toolsets: Some(vec!["terminal".into()]),
+                    inactivity_timeout: Duration::from_secs(60),
+                    gate: Some(clite_cron::scheduler::RunGate(gate.clone())),
+                    ..RunRequest::default()
+                },
+                Arc::new(clite_core::approval::ApproveAll),
+            )
+            .await
+            .unwrap();
+        assert!(!marker.exists());
+        assert!(result.tools[0].result_head.contains("Already done in run 1"), "{result:?}");
+        assert!(gate.0.lock().unwrap().is_empty()); // a skipped call is not reported as made
+    }
+
+    #[tokio::test]
+    async fn side_calls_answer_with_the_mock_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = AgentRunner::new(Paths::at(dir.path()), &mock_global());
+        let side = runner.side_model().unwrap();
+        let reply = side.complete("critic", "judge this answer", 50, 0.0).await.unwrap();
+        assert!(reply.text.contains("judge this answer"), "{reply:?}");
+        assert!(reply.tokens > 0);
     }
 
     #[tokio::test]
