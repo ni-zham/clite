@@ -33,11 +33,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::answers::Autonomy;
 use crate::discovery::{notify_proposals, run_discovery};
+use crate::effects::EffectLedger;
 use crate::goals::GoalStore;
 use crate::jobs::JobStore;
 use crate::operator::{OperatorChannel, guardrail_text, question_buttons};
 use crate::reports::{Deliver, daily_digest, notify, question_text, settle_escalations};
-use crate::scheduler::{Deliverer, JobRunner, RunRequest, RunResult, ToolUse};
+use crate::scheduler::{Deliverer, JobRunner, RunGate, RunRequest, RunResult, ToolUse};
 use crate::settings::AutonomySettings;
 use crate::spending::{announce_budget_level, climb_ladder, model_for_run};
 use crate::task_prompt::{
@@ -329,6 +330,8 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
     channel.stop = cancel.clone();
     let channel = Arc::new(channel);
 
+    let ledger =
+        Arc::new(EffectLedger::new(&task, worker, home.queue.clone(), home.guard.clone(), ctx.clock.clone()));
     let choice = model_for_run(&task, settings, difficulty.as_deref(), home.guard.budget_level(ctx.now()));
     if let Some(tier) = choice.keep_tier {
         task.insert("model_tier".into(), json!(tier));
@@ -369,6 +372,8 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
         // The gate's own timeout must not cut the operator's answer short.
         approval_timeout: Some(Duration::from_secs_f64(settings.approval_timeout_minutes * 60.0 + 60.0)),
         cancel: cancel.clone(),
+        // An outward action an earlier run already did is skipped before anyone is asked.
+        gate: Some(RunGate(ledger.clone())),
     };
 
     // Renew the lease while the run is alive; a refused renewal means the task was cancelled

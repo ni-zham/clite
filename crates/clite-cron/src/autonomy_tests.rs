@@ -75,6 +75,16 @@ impl JobRunner for Script {
                 ..RunResult::default()
             });
         }
+        // The agent shows each tool call to the run's gate (the effect ledger).
+        let mut tools = step.tools;
+        if let Some(gate) = &request.gate {
+            for tool in &mut tools {
+                match gate.0.before(&tool.name, &tool.args) {
+                    Some(skipped) => tool.result_head = skipped,
+                    None => gate.0.after(&tool.name, &tool.args, &tool.result_head),
+                }
+            }
+        }
         Ok(RunResult {
             text: step.answer,
             completed: !step.incomplete,
@@ -82,7 +92,7 @@ impl JobRunner for Script {
             session_id: Some(format!("s-{}", request.id)),
             usage: Usage { input_tokens: 100, output_tokens: 20, ..Usage::default() },
             cost_usd: 0.01,
-            tools: step.tools,
+            tools,
             ..RunResult::default()
         })
     }
@@ -420,4 +430,30 @@ fn sessions_map_to_their_task() {
     assert_eq!(task_of_session("sess-1").as_deref(), Some("task-1"));
     register_task_session("sess-1", None);
     assert_eq!(task_of_session("sess-1"), None);
+}
+
+#[tokio::test]
+async fn a_retry_skips_the_outward_action_the_first_run_already_did() {
+    let follow_up = ToolUse {
+        name: "agent_task".into(),
+        args: json!({"action": "add", "prompt": "Renew the TLS certificate on vm-web", "title": "Renew TLS"}),
+        result_head: r#"{"queued": "t-1"}"#.into(),
+    };
+    let w = World::new(vec![
+        Step {
+            answer: "Queued it.".into(),
+            tools: vec![follow_up.clone()],
+            incomplete: true,
+            ..Step::default()
+        },
+        Step { answer: "The follow-up was queued before.".into(), tools: vec![follow_up], ..Step::default() },
+    ]);
+    let t = w.add("Queue a follow-up to renew the TLS certificate");
+    w.tick().await;
+    assert!(w.task(&t).get("effects").and_then(Value::as_object).is_some_and(|e| e.len() == 1));
+    w.advance(3600.0);
+    let outcomes = w.tick().await;
+    assert_eq!(outcomes[0]["status"], "done", "{outcomes:?}");
+    let log = std::fs::read_to_string(w.ctx.home.guard.audit_path()).unwrap();
+    assert!(log.contains("\"effect_skipped\""));
 }

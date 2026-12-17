@@ -57,6 +57,18 @@ pub struct RunRequest {
     pub approval_timeout: Option<Duration>,
     /// Cancelled when the run should stop (the loop stopped, or the task was taken away).
     pub cancel: CancellationToken,
+    /// Sees every tool call of the run (an autonomous task's ledger of outward actions).
+    pub gate: Option<RunGate>,
+}
+
+/// A [`clite_core::approval::ToolGate`] a run carries.
+#[derive(Clone)]
+pub struct RunGate(pub Arc<dyn clite_core::approval::ToolGate>);
+
+impl std::fmt::Debug for RunGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RunGate")
+    }
 }
 
 /// One tool call of a run, as the autonomous loop's bookkeeping needs it.

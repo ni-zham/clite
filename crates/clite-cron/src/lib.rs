@@ -16,6 +16,7 @@
 pub mod answers;
 pub mod autonomy;
 pub mod discovery;
+pub mod effects;
 pub mod feedback;
 pub mod goals;
 pub mod guard;

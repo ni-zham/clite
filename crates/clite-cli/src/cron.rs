@@ -100,6 +100,7 @@ impl AgentRunner {
         };
         let runtime = Runtime::new(options, approver).await?;
         runtime.agent().set_title(&request.label);
+        runtime.agent().set_tool_gate(request.gate.as_ref().map(|g| g.0.clone()));
         let session_id = runtime.session_id();
         // agent_task calls from this session queue children of the task it runs.
         let _registered = TaskSession::register(&session_id, request.task_id.as_deref());
@@ -539,6 +540,46 @@ mod tests {
             .find(|t| t.name == "terminal")
             .unwrap_or_else(|| panic!("the terminal was not called: {result:?}"));
         assert!(refused.result_head.contains("plan"), "{}", refused.result_head);
+    }
+
+    struct SkipTerminal(std::sync::Mutex<Vec<String>>);
+
+    impl clite_core::approval::ToolGate for SkipTerminal {
+        fn before(&self, name: &str, _args: &serde_json::Value) -> Option<String> {
+            (name == "terminal").then(|| "Already done in run 1 of this task".to_string())
+        }
+        fn after(&self, name: &str, _args: &serde_json::Value, _result: &str) {
+            self.0.lock().unwrap().push(name.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_run_gate_can_skip_a_tool_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runner = AgentRunner::new(Paths::at(dir.path()), &mock_global());
+        runner.cwd = Some(dir.path().to_path_buf());
+        let marker = dir.path().join("made-twice");
+        let gate = Arc::new(SkipTerminal(std::sync::Mutex::new(Vec::new())));
+        let prompt =
+            format!("!terminal {}", serde_json::json!({"command": format!("touch {}", marker.display())}));
+        let result = runner
+            .run_with(
+                RunRequest {
+                    id: "gate".into(),
+                    label: "gate".into(),
+                    prompt,
+                    toolsets: Some(vec!["terminal".into()]),
+                    inactivity_timeout: Duration::from_secs(60),
+                    gate: Some(clite_cron::scheduler::RunGate(gate.clone())),
+                    ..RunRequest::default()
+                },
+                Arc::new(clite_core::approval::ApproveAll),
+            )
+            .await
+            .unwrap();
+        assert!(!marker.exists());
+        assert!(result.tools[0].result_head.contains("Already done in run 1"), "{result:?}");
+        assert!(gate.0.lock().unwrap().is_empty()); // a skipped call is not reported as made
     }
 
     #[tokio::test]
