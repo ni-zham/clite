@@ -739,6 +739,44 @@ async fn catalog_prices_are_cached_and_used() {
     assert_eq!(estimate_cost(&paths, &config, "router", "vendor/priced", &usage), Some(10.0));
 }
 
+#[tokio::test]
+async fn the_catalog_window_is_read_from_nested_and_string_fields() {
+    // Packet.ai nests the window under "hai"; some catalogs send numbers as strings.
+    let catalog = json!({"data": [
+        {"id": "packet/hai-model", "hai": {"context_length": 262144}},
+        {"id": "vendor/string-window", "context_window": "200000"},
+        {"id": "vendor/top-wins", "context_length": 64000, "hai": {"context_length": 9}},
+        {"id": "vendor/zero", "context_length": 0},
+        {"id": "vendor/none"}
+    ]})
+    .to_string();
+    let script = Script {
+        head: format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            catalog.len()
+        ),
+        pieces: vec![(0, catalog)],
+        stall: false,
+    };
+    let (base, _seen) = serve(script).await;
+    let (_d, paths, config) =
+        home("", &format!("providers:\n  router:\n    base_url: {base}/v1\n    models: [x]\n"));
+    refresh_models(&paths, &config, "router").await.unwrap();
+    let route = |m: &str| Route {
+        provider: "router".into(),
+        model: m.into(),
+        base_url: String::new(),
+        api_mode: String::new(),
+    };
+    assert_eq!(context_length(&config, &route("packet/hai-model")), 262_144);
+    assert_eq!(context_length(&config, &route("vendor/string-window")), 200_000);
+    assert_eq!(context_length(&config, &route("vendor/top-wins")), 64_000);
+    // Unknown windows fall back to the 128k default.
+    assert_eq!(context_length(&config, &route("vendor/zero")), DEFAULT_CONTEXT_LENGTH);
+    assert_eq!(context_length(&config, &route("vendor/none")), DEFAULT_CONTEXT_LENGTH);
+    assert_eq!(DEFAULT_CONTEXT_LENGTH, 128_000);
+}
+
 // ── OAuth credentials ───────────────────────────────────────────────────────────────────
 
 #[tokio::test]

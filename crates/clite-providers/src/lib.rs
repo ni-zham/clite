@@ -597,6 +597,23 @@ pub fn list_models(paths: &Paths, config: &Config, provider: &str) -> Vec<String
 
 const CONTEXT_KEYS: &[&str] =
     &["context_length", "context_window", "max_context_length", "max_input_tokens", "input_token_limit"];
+/// Objects some catalogs nest the window in (Packet.ai: `{"hai": {"context_length": ..}}`).
+const CONTEXT_PARENTS: &[&str] = &["hai"];
+
+/// The context window one `/models` entry reports: a top-level key first, then the same keys
+/// inside a known nested object. A number or a numeric string; zero counts as unknown.
+fn entry_context_length(entry: &serde_json::Map<String, Value>) -> Option<u64> {
+    let read = |m: &serde_json::Map<String, Value>| {
+        CONTEXT_KEYS.iter().find_map(|k| {
+            let v = m.get(*k)?;
+            let n = v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+            (n >= 1.0).then_some(n as u64)
+        })
+    };
+    read(entry).or_else(|| {
+        CONTEXT_PARENTS.iter().find_map(|p| entry.get(*p).and_then(Value::as_object).and_then(read))
+    })
+}
 
 /// Fetch the provider's live `/models` catalog, cache it on disk and return the ids.
 pub async fn refresh_models(paths: &Paths, config: &Config, provider: &str) -> anyhow::Result<Vec<String>> {
@@ -634,8 +651,7 @@ pub async fn refresh_models(paths: &Paths, config: &Config, provider: &str) -> a
             Value::String(s) => (s.clone(), None, String::new(), None),
             Value::Object(m) => {
                 let id = m.get("id").or_else(|| m.get("name")).and_then(Value::as_str).unwrap_or("");
-                let ctx =
-                    CONTEXT_KEYS.iter().find_map(|k| m.get(*k).and_then(Value::as_f64)).map(|v| v as u64);
+                let ctx = entry_context_length(m);
                 let name =
                     m.get("display_name").or_else(|| m.get("name")).and_then(Value::as_str).unwrap_or("");
                 let pricing = m.get("pricing").and_then(Value::as_object).map(ModelPricing::from_map);

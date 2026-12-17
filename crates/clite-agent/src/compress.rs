@@ -490,6 +490,23 @@ mod tests {
         s
     }
 
+    #[test]
+    fn a_threshold_above_the_small_window_floor_is_kept() {
+        let c = Config::from_yaml("compression:\n  threshold: 0.85\n").unwrap();
+        // 128k (the default when the window is unknown): 0.85 is above the 0.75 floor.
+        let s = CompressSettings::from_config(&c, 128_000);
+        assert_eq!(s.threshold_percent, 0.85);
+        assert_eq!(s.threshold_tokens, 108_800);
+        assert!(!s.should_compress(108_799));
+        assert!(s.should_compress(108_800));
+        // A large window keeps it too.
+        assert_eq!(CompressSettings::from_config(&c, 1_000_000).threshold_tokens, 850_000);
+        // Below the floor on a small window, the floor wins.
+        let low = Config::from_yaml("compression:\n  threshold: 0.5\n").unwrap();
+        assert_eq!(CompressSettings::from_config(&low, 128_000).threshold_percent, SMALL_WINDOW_THRESHOLD);
+        assert_eq!(CompressSettings::from_config(&low, 1_000_000).threshold_percent, 0.5);
+    }
+
     fn convo(n: usize) -> Vec<Message> {
         (0..n)
             .map(|i| {
