@@ -1297,4 +1297,14 @@ impl MessageGateway for Runner {
             None => (404, false),
         }
     }
+
+    async fn webhook_verify(&self, platform: &str, query: &HashMap<String, String>) -> (u16, String) {
+        if !self.accepting.load(Ordering::SeqCst) {
+            return (503, String::new());
+        }
+        match self.adapter(platform) {
+            Some(adapter) => adapter.verify_webhook(query),
+            None => (404, String::new()),
+        }
+    }
 }
