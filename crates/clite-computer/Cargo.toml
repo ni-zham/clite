@@ -1,0 +1,26 @@
+[package]
+name = "clite-computer"
+description = "Screen capture and mouse/keyboard input for the clite-rust computer tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# The real backend: xcap for capture, enigo for input. Off by default so the workspace builds
+# and tests without display libraries. The platform features only pick the native backend's
+# extras; the code path is the same.
+native = ["dep:xcap", "dep:enigo"]
+# Linux X11 (needs libxcb, libxrandr, libdbus and libpipewire development files to build).
+x11 = ["native", "enigo/x11rb"]
+# Linux Wayland: input through the virtual-pointer/keyboard protocols (wlroots compositors).
+wayland = ["native", "enigo/wayland"]
+windows = ["native"]
+macos = ["native"]
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+xcap = { version = "0.10", optional = true }
+enigo = { version = "0.6", default-features = false, optional = true }
