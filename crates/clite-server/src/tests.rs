@@ -394,6 +394,51 @@ fn the_built_in_dashboard_keeps_to_this_server() {
     assert!(!style.contains("@import") && !style.contains("url(http"), "the style loads from elsewhere");
 }
 
+#[test]
+fn the_built_in_dashboard_matches_its_sources() {
+    // apps/web/build.mjs records a hash of the sources it bundled; a source change without a
+    // rebuild (npm ci && npm run build --workspace apps/web) fails here instead of shipping stale.
+    use sha2::{Digest, Sha256};
+    fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if [".ts", ".tsx", ".css"].iter().any(|ext| path.to_string_lossy().ends_with(ext)) {
+                out.push(path);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if !root.join("apps/web/src").is_dir() {
+        return; // built outside the repository: there are no sources to compare
+    }
+    let mut files = Vec::new();
+    for dir in ["packages/shared/src", "apps/web/src"] {
+        collect(&root.join(dir), &mut files);
+    }
+    files.push(root.join("apps/web/index.html"));
+    let mut named: Vec<(String, std::path::PathBuf)> = files
+        .into_iter()
+        .map(|path| {
+            let name = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+            (name, path)
+        })
+        .collect();
+    named.sort();
+    let mut hash = Sha256::new();
+    for (name, path) in &named {
+        hash.update(name.as_bytes());
+        hash.update([0]);
+        hash.update(std::fs::read_to_string(path).unwrap().replace("\r\n", "\n").as_bytes());
+        hash.update([0]);
+    }
+    let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let info = std::fs::read_to_string(root.join("crates/clite-server/static/build-info.json")).unwrap();
+    let info: Value = serde_json::from_str(&info).unwrap();
+    assert_eq!(info["source_hash"], json!(actual), "the dashboard bundle is stale: rebuild apps/web");
+}
+
 // ── the OpenAI-compatible API and webhooks ───────────────────────────────────────────────
 
 #[tokio::test]
