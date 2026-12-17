@@ -322,17 +322,12 @@ pub fn spawn_scheduler(paths: Paths, global: &GlobalArgs, gateway: bool, stop: C
     let deliver: Option<Arc<dyn Deliverer>> =
         gateway.then(|| Arc::new(GatewayDeliverer) as Arc<dyn Deliverer>);
     Scheduler::new(paths.clone(), runner.clone(), deliver.clone()).spawn(stop.clone());
-    if let Some(deliver) = &deliver {
-        // C-lite may open a conversation in the operator's chat (`initiative.*`).
-        let config = Config::load(&paths.config_file()).unwrap_or_default();
-        let target = config.get_str("autonomy.escalate_to").trim().to_string();
-        if !target.is_empty() {
-            let channels = clite_cron::channels::Channels::for_home(&paths, &config);
-            let deliver = clite_cron::channels::resilient(Some(deliver.clone()), channels).unwrap();
-            let post = Arc::new(clite_cron::initiative::DeliverPost { deliver, target });
-            clite_cron::initiative::InitiativeLoop { paths: paths.clone(), runner: runner.clone(), post }
-                .spawn(stop.clone());
-        }
+    if gateway {
+        // C-lite may open a conversation in the operator's chat (`initiative.*`), through the
+        // gateway so the message joins that chat's session and its answers are recorded.
+        let post = Arc::new(clite_cron::initiative::GatewayPost);
+        clite_cron::initiative::InitiativeLoop { paths: paths.clone(), runner: runner.clone(), post }
+            .spawn(stop.clone());
     }
     // The autonomous task loop reads `autonomy.enabled` on every tick: off, it does nothing.
     clite_cron::AutonomyLoop::new(paths, runner, deliver).spawn(stop);

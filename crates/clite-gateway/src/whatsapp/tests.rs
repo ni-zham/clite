@@ -356,6 +356,14 @@ async fn media_and_presses_become_attachments_and_callbacks() {
     assert!(
         matches!(adapter.to_inbound(PHONE, &names, &row), Some(Inbound::Callback(c)) if c.data == "rp:k2:set:high")
     );
+    // The autonomous loop's operator buttons go to the runner too.
+    for (id, data) in [("wamid.17", "op:a1b2c3:yes"), ("wamid.18", "pp:t9:no"), ("wamid.19", "fb:r1:never")] {
+        let operator = press(id, data, "wamid.OUT3", false);
+        assert!(
+            matches!(adapter.to_inbound(PHONE, &names, &operator), Some(Inbound::Callback(c)) if c.data == data),
+            "{data}"
+        );
+    }
     // A reply to some other interactive message is just its title.
     let foreign = press("wamid.16", "menu-item-3", "wamid.OUT2", true);
     assert!(

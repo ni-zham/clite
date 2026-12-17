@@ -197,8 +197,19 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       (`stopped_message_generation`) memotong giliran; draft yang ditolak beralih ke edit. Saat
       api.telegram.org tidak bisa di-dial, panggilan yang sama dikirim ke `fallback_ips` (atau IP
       bawaan), lalu ke hasil DoH (cache satu jam), dengan Host dan SNI tetap; alamat yang berhasil
-      dipakai lebih dulu sesudahnya. Catatan: pesan inisiatif di Rust belum dikirim lewat runner,
-      jadi `link_message` belum dipanggil dan reaksi baru berlaku untuk pesan yang sudah ditautkan.
+      dipakai lebih dulu sesudahnya.
+- [x] Backlog 12c: tombol operator dan pesan inisiatif lewat runner. Tombol loop otonom (`op:`,
+      `oq:`, `pp:`, `fb:`) dirute di Telegram, Discord, Slack dan WhatsApp ke runner, yang
+      menolak penekan selain operator (harus diizinkan dan di chat `autonomy.escalate_to`),
+      mencatat jawaban lewat `Autonomy::answer_button`, lalu mengedit pesan dengan pilihannya dan
+      membuang tombolnya (WhatsApp tidak bisa mengedit, jadi hanya balasan singkatnya). Tombol
+      pemilih `/model` dan `/reasoning` di Telegram ikut dirute (sebelumnya dijawab "belum
+      didukung"). Pesan inisiatif dikirim lewat `Runner::post_initiative` seperti `runner.py`:
+      masuk ke sesi chat operator sebagai pesan asisten (hanya saat tidak ada giliran berjalan;
+      ditarik lagi kalau gagal terkirim), membawa tombol "jangan usulkan ini lagi", dan ditautkan
+      ke sarannya (`link_message`) sehingga reaksi 👍/👎 tercatat. Output job dengan
+      `feedback_ref` (usulan discovery, laporan) juga ditautkan. Loop inisiatif jalan setiap
+      gateway jalan; tanpa `escalate_to` ia memakai home channel platform pertama.
 
 ### Fase 5: cron dan otonomi
 - [x] Crate `clite-cron`: jadwal (`30m`, `every 2h`, cron 5 kolom, ISO), `cron/jobs.json` format Python,
@@ -232,8 +243,8 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
   - [x] Backlog 12a: gateway punya `/diam [durasi]` (alias `/quiet`) dan `/bicara` (alias
     `/talk`), juga di menu perintah Telegram. Pesan di chat operator (`autonomy.escalate_to`)
     dicatat untuk inisiatif lalu dicocokkan dengan jawaban operator ("ya <id>", "#<id> ...") seperti
-    `runner.py`. Inisiatif dikirim sebagai pesan biasa ke `autonomy.escalate_to`, belum masuk ke sesi
-    percakapan; tombol operator (callback `answer_button`) belum disambungkan di gateway.
+    `runner.py`. Sejak 12c inisiatif masuk ke sesi percakapan operator dan tombol operator
+    (`answer_button`) disambungkan di gateway (lihat Backlog 12c di fase 4).
   - `skill_drafts.rs` hanya membaca skill lokal (`<home>/skills`); kunci dedupe ide dan draf skill
     memakai SHA-256 (Python SHA-1), cukup stabil di satu home.
 - [ ] Konsolidasi memori (ikut item 4.2)

@@ -40,6 +40,8 @@ pub struct LocalAdapter {
     pub editable: bool,
     pub buttons: bool,
     pub streaming: bool,
+    /// Every send fails while set (a platform that is down).
+    refuse: std::sync::atomic::AtomicBool,
     state: Mutex<State>,
     changed: Notify,
 }
@@ -57,6 +59,7 @@ impl LocalAdapter {
             editable: true,
             buttons,
             streaming,
+            refuse: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(State::default()),
             changed: Notify::new(),
         })
@@ -97,6 +100,11 @@ impl LocalAdapter {
         if let Some(inbox) = &self.state.lock().unwrap().inbox {
             let _ = inbox.send(Inbound::Callback(event));
         }
+    }
+
+    /// Make every send fail (`true`) or work again.
+    pub fn refuse_sends(&self, refuse: bool) {
+        self.refuse.store(refuse, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn outbox(&self) -> Vec<Sent> {
@@ -172,6 +180,9 @@ impl Platform for LocalAdapter {
         self.state.lock().unwrap().inbox = None;
     }
     async fn send(&self, chat_id: &str, text: &str, options: SendOptions) -> SendResult {
+        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+            return SendResult::failed("local is refusing sends");
+        }
         let id = {
             let mut state = self.state.lock().unwrap();
             let id = (state.outbox.len() + 1).to_string();
