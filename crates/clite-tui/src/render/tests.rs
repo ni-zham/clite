@@ -488,33 +488,36 @@ fn exchange(a: &mut App) {
 }
 
 #[test]
-fn each_message_sits_in_its_own_frame() {
+fn each_message_opens_with_a_light_rule() {
     let mut a = app();
     exchange(&mut a);
     let w = 60u16;
     let rows = screen(&mut a, w, 40);
     let s = joined(&rows);
-    let you = rows.iter().position(|r| r.starts_with("╭─ you ")).expect("user frame");
-    let agent = rows.iter().position(|r| r.starts_with("╭─ clite ")).expect("agent frame");
-    assert!(you < agent, "{s}");
-    assert!(rows[you + 1].starts_with("│ ❯ list files"), "{s}");
-    assert!(rows[you + 2].starts_with('╰'), "{s}");
-    // The tool call and the answer share the agent's one frame.
-    assert_eq!(s.matches("╭─ clite").count(), 1, "{s}");
-    let end = rows[agent..].iter().position(|r| r.starts_with('╰')).unwrap() + agent;
-    let inside = joined(&rows[agent..end]);
-    assert!(inside.contains("terminal(ls)") && inside.contains("● There are two files"), "{s}");
-    // Every framed row is closed on the right edge, and the answer wraps inside the frame.
-    for r in &rows[agent..=end] {
-        assert_eq!(width(r), w as usize, "{r:?}");
-        assert!(r.ends_with('│') || r.ends_with('╮') || r.ends_with('╯'), "{r:?}");
+    let you = rows.iter().position(|r| r.starts_with("    ╭─ you ")).expect("user rule");
+    let agent = rows.iter().position(|r| r.starts_with("clite ─")).expect("agent rule");
+    // Tight: text right under the rule, the next speaker's rule right under the text.
+    assert!(rows[you + 1].starts_with("    ❯ list files"), "{s}");
+    assert_eq!(agent, you + 2, "{s}");
+    // The user's rule reaches the right edge; the agent's stops short of it with its tail.
+    assert_eq!(width(&rows[you]), w as usize, "{s}");
+    assert_eq!(width(&rows[agent]), w as usize - 4, "{s}");
+    assert!(rows[agent].ends_with('╮'), "{s}");
+    // The tool call and the answer share the agent's one rule.
+    assert_eq!(s.matches("clite ─").count(), 1, "{s}");
+    let after = joined(&rows[agent..]);
+    assert!(after.contains("terminal(ls)") && after.contains("● There are two files"), "{s}");
+    // The answer wraps inside the agent's column.
+    for r in &rows[agent + 1..] {
+        if r.starts_with('─') {
+            break;
+        }
+        assert!(width(r) <= w as usize - 4, "{r:?}");
     }
-    // Frames stand a row apart.
-    assert_eq!(rows[you + 3], "", "{s}");
 }
 
 #[test]
-fn a_second_message_opens_a_new_frame() {
+fn a_second_message_opens_a_new_rule() {
     let mut a = app();
     exchange(&mut a);
     typ(&mut a, "and the third?");
@@ -522,10 +525,8 @@ fn a_second_message_opens_a_new_frame() {
     agent(&mut a, AgentEvent::Delta { text: "There is none.".into() });
     let s = joined(&screen(&mut a, 60, 60));
     assert_eq!(s.matches("╭─ you").count(), 2, "{s}");
-    assert_eq!(s.matches("╭─ clite").count(), 2, "{s}");
-    // While the answer streams its frame is already closed below it.
-    let last = s.rfind("There is none.").unwrap();
-    assert!(s[last..].contains('╯'), "{s}");
+    assert_eq!(s.matches("clite ─").count(), 2, "{s}");
+    assert!(s.find("and the third?").unwrap() < s.rfind("clite ─").unwrap(), "{s}");
 }
 
 #[test]
@@ -534,18 +535,18 @@ fn frames_follow_a_resize_and_drop_when_too_narrow() {
     exchange(&mut a);
     for w in [80u16, 40, 24] {
         let rows = screen(&mut a, w, 40);
-        let top = rows.iter().find(|r| r.starts_with("╭─ clite")).unwrap_or_else(|| panic!("{w}: {rows:#?}"));
-        assert_eq!(width(top), w as usize, "{w}");
+        let top = rows.iter().find(|r| r.starts_with("clite ─")).unwrap_or_else(|| panic!("{w}: {rows:#?}"));
+        assert_eq!(width(top), w as usize - 4, "{w}");
         assert!(rows.iter().all(|r| width(r) <= w as usize), "{w}: {rows:#?}");
     }
     let rows = screen(&mut a, 20, 40);
     let s = joined(&rows);
-    assert!(!s.contains("╭─ you") && !s.contains("╭─ clite"), "{s}");
+    assert!(!s.contains("╭─ you") && !s.contains("clite ─"), "{s}");
     assert!(rows.iter().any(|r| r.starts_with("❯ list files")), "{s}");
 }
 
 #[test]
-fn user_and_agent_frames_differ_in_colour() {
+fn user_and_agent_rules_differ_in_colour() {
     let mut a = app();
     exchange(&mut a);
     let theme = Theme::default_dark();
@@ -564,15 +565,15 @@ fn user_and_agent_frames_differ_in_colour() {
             })
             .unwrap()
     };
-    let you = buf[(0, row("╭─ you"))].fg;
-    let clite = buf[(0, row("╭─ clite"))].fg;
+    let you = buf[(4, row("    ╭─ you"))].fg;
+    let clite = buf[(0, row("clite ─"))].fg;
     assert_eq!(you, theme.frame_user.fg.unwrap());
     assert_eq!(clite, theme.frame_agent.fg.unwrap());
     assert_ne!(you, clite);
 }
 
 #[test]
-fn scrolling_up_keeps_the_frames_whole() {
+fn scrolling_up_keeps_rows_in_bounds() {
     let mut a = app();
     for _ in 0..4 {
         exchange(&mut a);
@@ -582,7 +583,7 @@ fn scrolling_up_keeps_the_frames_whole() {
     a.scroll_up(7);
     let rows = screen(&mut a, 50, 20);
     let s = joined(&rows);
-    assert!(s.contains("╭─") || s.contains('│'), "{s}");
+    assert!(s.contains("clite ─") || s.contains("╭─ you"), "{s}");
     assert!(rows.iter().all(|r| width(r) <= 50), "{s}");
 }
 
