@@ -29,7 +29,25 @@ fn unavailable(what: &str, e: impl std::fmt::Display) -> ComputerError {
     ComputerError::Unavailable(format!("{what}: {e}"))
 }
 
+/// Run `f` up to three times: an X server may drop a brand-new connection while it is still
+/// closing the last one (seen with Xvfb), and xcap opens one per call.
+fn retry<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut last = f();
+    for _ in 0..2 {
+        if last.is_ok() {
+            break;
+        }
+        sleep(Duration::from_millis(50));
+        last = f();
+    }
+    last
+}
+
 fn primary() -> Result<Monitor> {
+    retry(primary_once)
+}
+
+fn primary_once() -> Result<Monitor> {
     let monitors = Monitor::all().map_err(|e| unavailable("no screen to capture", e))?;
     let primary = monitors.iter().position(|m| m.is_primary().unwrap_or(false)).unwrap_or(0);
     monitors.into_iter().nth(primary).ok_or_else(|| ComputerError::Unavailable("no screen found".into()))
@@ -108,15 +126,13 @@ impl NativeDisplay {
             "windows"
         } else if cfg!(target_os = "macos") {
             "macos"
-        } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        } else if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
             "wayland"
         } else {
             "x11"
         };
-        if cfg!(all(unix, not(target_os = "macos")))
-            && std::env::var_os("DISPLAY").is_none()
-            && std::env::var_os("WAYLAND_DISPLAY").is_none()
-        {
+        let unset = |name: &str| std::env::var_os(name).is_none_or(|v| v.is_empty());
+        if cfg!(all(unix, not(target_os = "macos"))) && unset("DISPLAY") && unset("WAYLAND_DISPLAY") {
             return Err(ComputerError::Unavailable(
                 "no graphical session: neither DISPLAY nor WAYLAND_DISPLAY is set".into(),
             ));
@@ -138,7 +154,8 @@ impl Display for NativeDisplay {
     }
 
     fn capture(&self) -> Result<Frame> {
-        let image = primary()?.capture_image().map_err(|e| ComputerError::Capture(e.to_string()))?;
+        let monitor = primary()?;
+        let image = retry(|| monitor.capture_image().map_err(|e| ComputerError::Capture(e.to_string())))?;
         let (width, height) = image.dimensions();
         Ok(Frame { width, height, rgba: image.into_raw() })
     }

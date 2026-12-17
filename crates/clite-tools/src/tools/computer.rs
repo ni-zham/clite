@@ -59,6 +59,13 @@ pub fn is_local(platform: &str) -> bool {
     LOCAL_PLATFORMS.contains(&platform)
 }
 
+/// For `doctor`: the screen backend this machine would use, or why there is none.
+pub fn backend_status() -> Result<String, String> {
+    let display = clite_computer::native().map_err(|e| e.to_string())?;
+    let size = display.screen_size().map_err(|e| e.to_string())?;
+    Ok(format!("{} backend, screen {}x{}", display.name(), size.width, size.height))
+}
+
 fn picture_limit(config: &Config) -> Size {
     let side = |key: &str, default: u64| config.get_u64(key).unwrap_or(default).min(u32::MAX as u64) as u32;
     Size::new(

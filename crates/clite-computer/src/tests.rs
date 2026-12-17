@@ -126,3 +126,30 @@ fn without_the_feature_there_is_no_native_backend() {
         assert!(err.to_string().contains("computer"), "{err}");
     }
 }
+
+/// The native backend against a real X server. Ignored and only built with a backend feature:
+/// run it under a virtual display, never on a desktop in use:
+/// `xvfb-run -s "-screen 0 1280x800x24" cargo test -p clite-computer --features x11 -- --ignored`
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "needs a (virtual) display; moves its pointer"]
+fn native_backend_on_a_virtual_display() {
+    let display = native().expect("a display");
+    let size = display.screen_size().unwrap();
+    assert!(size.width > 0 && size.height > 0);
+    let shot = screenshot(display.as_ref(), Size::new(640, 640)).unwrap();
+    assert_eq!(&shot.png[..4], b"\x89PNG");
+    assert!(shot.scale.image.width <= 640 && shot.scale.image.height <= 640);
+    let target = Point::new(size.width as i32 / 3, size.height as i32 / 4);
+    display.input(&Input::MoveTo(target)).unwrap();
+    // Not compared with `target`: some virtual servers keep their pointer still under XTest.
+    let _ = display.cursor_position().unwrap();
+    for _ in 0..10 {
+        let _ = screenshot(display.as_ref(), Size::new(320, 320)).unwrap();
+    }
+    display.input(&Input::Click { button: Button::Left, count: 2 }).unwrap();
+    display.input(&Input::Keys(parse_combo("shift+a").unwrap())).unwrap();
+    display.input(&Input::Text("ok".into())).unwrap();
+    display.input(&Input::Scroll { direction: ScrollDirection::Down, amount: 2 }).unwrap();
+    let _ = display.focus().unwrap();
+}
