@@ -70,7 +70,8 @@ impl AgentRunner {
         request: RunRequest,
         approver: Arc<dyn clite_core::approval::Approver>,
     ) -> anyhow::Result<RunResult> {
-        let mut config = self.config();
+        // The unattended sandbox (`autonomy.terminal_backend`), as for every unattended run.
+        let mut config = clite_cron::sandbox::unattended_config(&self.paths, &self.config());
         if let Some(seconds) = request.run_seconds.filter(|s| *s > 0.0) {
             config.set("agent.run_budget_seconds", serde_yaml::Value::from(seconds));
         }
@@ -90,9 +91,10 @@ impl AgentRunner {
             provider: self.provider.clone().or(provider),
             model,
             toolsets: Some(request.toolsets.clone().unwrap_or_else(|| vec!["clite-cron".into()])),
-            cwd: self.cwd.clone(),
+            cwd: clite_cron::sandbox::unattended_cwd(&self.paths, &config, self.cwd.clone()),
+            // Never bypass; `approvals.mode: plan` keeps the run read only.
             yolo: false,
-            mode: None,
+            mode: Some(clite_cron::sandbox::unattended_mode(&config)),
             resume: None,
             max_turns: self.max_turns.or(request.max_turns),
         };
@@ -116,6 +118,15 @@ impl AgentRunner {
             (timeout / 4).max(Duration::from_millis(10))
         };
         let mut tools: Vec<ToolUse> = Vec::new();
+        let record = |tools: &mut Vec<ToolUse>, event: &Option<AgentEvent>| {
+            if let Some(AgentEvent::ToolComplete { name, args, result, .. }) = event {
+                tools.push(ToolUse {
+                    name: name.clone(),
+                    args: args.clone(),
+                    result_head: result.chars().take(400).collect(),
+                });
+            }
+        };
         let mut cancelled = false;
         let outcome = loop {
             tokio::select! {
@@ -126,13 +137,7 @@ impl AgentRunner {
                     runtime.interrupt();
                 }
                 event = rx.recv() => {
-                    if let Some(AgentEvent::ToolComplete { name, args, result, .. }) = &event {
-                        tools.push(ToolUse {
-                            name: name.clone(),
-                            args: args.clone(),
-                            result_head: result.chars().take(400).collect(),
-                        });
-                    }
+                    record(&mut tools, &event);
                     if event.is_some_and(|e| !matches!(e, AgentEvent::Usage { .. })) {
                         last = Instant::now();
                     }
@@ -151,6 +156,10 @@ impl AgentRunner {
                 }
             }
         };
+        // Events the turn sent just before it ended are still in the channel.
+        while let Ok(event) = rx.try_recv() {
+            record(&mut tools, &Some(event));
+        }
         let outcome = outcome??;
         let cost = clite_providers::pricing::estimate_cost(
             &self.paths,
@@ -497,6 +506,39 @@ mod tests {
         let db = clite_state::SessionDb::open(&paths.state_db()).unwrap();
         let info = db.get_session(&session).unwrap().unwrap();
         assert_eq!((info.source.as_str(), info.title.as_str()), ("cron", "nightly check"));
+    }
+
+    #[tokio::test]
+    async fn an_unattended_run_never_gets_past_plan_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path());
+        std::fs::write(paths.config_file(), "approvals:\n  mode: plan\n").unwrap();
+        let mut runner = AgentRunner::new(paths.clone(), &mock_global());
+        runner.cwd = Some(dir.path().to_path_buf());
+        let marker = dir.path().join("made-by-the-run");
+        let prompt =
+            format!("!terminal {}", serde_json::json!({"command": format!("touch {}", marker.display())}));
+        let result = runner
+            .run_with(
+                RunRequest {
+                    id: "plan".into(),
+                    label: "plan".into(),
+                    prompt,
+                    toolsets: Some(vec!["terminal".into()]),
+                    inactivity_timeout: Duration::from_secs(60),
+                    ..RunRequest::default()
+                },
+                Arc::new(clite_core::approval::ApproveAll),
+            )
+            .await
+            .unwrap();
+        assert!(!marker.exists(), "plan mode let a command run: {result:?}");
+        let refused = result
+            .tools
+            .iter()
+            .find(|t| t.name == "terminal")
+            .unwrap_or_else(|| panic!("the terminal was not called: {result:?}"));
+        assert!(refused.result_head.contains("plan"), "{}", refused.result_head);
     }
 
     #[tokio::test]

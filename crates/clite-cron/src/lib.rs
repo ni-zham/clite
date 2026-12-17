@@ -23,6 +23,7 @@ pub mod history;
 pub mod jobs;
 pub mod operator;
 pub mod reports;
+pub mod sandbox;
 pub mod schedule;
 pub mod scheduler;
 pub mod settings;
