@@ -353,7 +353,8 @@ impl<'a> SkillHub<'a> {
         Ok(Installed { name, path: directory, source: bundle.source, report })
     }
 
-    /// Delete a local skill (only the local tier is writable) and its lock entry.
+    /// Delete a local skill (only the local tier is writable) and its lock entry, and tell
+    /// `on_skill_lifecycle` listeners (as `skills remove` does in the Python build).
     pub fn remove(&self, name: &str) -> anyhow::Result<PathBuf> {
         let Some(skill) = self.find_skill(name) else {
             bail!("skill {name:?} does not exist");
@@ -372,6 +373,15 @@ impl<'a> SkillHub<'a> {
         if lock.remove(name).is_some() {
             write_json(&self.lock_path(), &Value::Object(lock))?;
         }
+        clite_core::hooks::invoke_hook(
+            &self.paths.home,
+            "on_skill_lifecycle",
+            clite_core::hooks::hook_args([
+                ("action", serde_json::json!("delete")),
+                ("skill_name", serde_json::json!(name)),
+                ("origin", serde_json::json!("user")),
+            ]),
+        );
         Ok(skill.directory)
     }
 

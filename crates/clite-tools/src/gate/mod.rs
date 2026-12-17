@@ -374,7 +374,39 @@ enum Answer {
     Cancelled,
 }
 
+/// The arguments `pre_approval_request` and `post_approval_response` share (observers only:
+/// a plugin that wants to veto uses `pre_tool_call`).
+fn approval_hook_args(ctx: &ToolContext, request: &ApprovalRequest) -> clite_core::hooks::HookArgs {
+    clite_core::hooks::hook_args([
+        ("command", serde_json::json!(request.command)),
+        ("description", serde_json::json!(request.description)),
+        ("pattern_keys", serde_json::json!(request.pattern_keys)),
+        ("session_key", serde_json::json!(ctx.session_id)),
+        ("surface", serde_json::json!(ctx.platform)),
+    ])
+}
+
 async fn wait_for_answer(ctx: &ToolContext, request: ApprovalRequest) -> Answer {
+    let home = ctx.paths.home.clone();
+    let mut hook_args = approval_hook_args(ctx, &request);
+    clite_core::hooks::invoke_hook_async(&home, "pre_approval_request", hook_args.clone()).await;
+    let offered = request.choices.clone();
+    let answer = ask_approver(ctx, request).await;
+    if clite_core::hooks::has_hook(&home, "post_approval_response") {
+        let choice = match &answer {
+            Answer::Choice(ApprovalChoice::Deny) | Answer::TimedOut(_) | Answer::Cancelled => {
+                ApprovalChoice::Deny
+            }
+            Answer::Choice(choice) if offered.contains(choice) => *choice,
+            Answer::Choice(_) => ApprovalChoice::Once,
+        };
+        hook_args.insert("choice".into(), serde_json::json!(choice.as_str()));
+        clite_core::hooks::invoke_hook_async(&home, "post_approval_response", hook_args).await;
+    }
+    answer
+}
+
+async fn ask_approver(ctx: &ToolContext, request: ApprovalRequest) -> Answer {
     let seconds = ctx.config.get_u64("approvals.timeout").unwrap_or(DEFAULT_TIMEOUT_SECONDS);
     // A panicking prompt must fail closed.
     let asking = std::panic::AssertUnwindSafe(ctx.approver.approve(request)).catch_unwind();

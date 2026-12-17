@@ -595,3 +595,87 @@ async fn the_reasoning_picker_sets_or_leaves_the_level() {
     h.local.inject("alice", "/reasoning low");
     h.local.wait_for("Reasoning effort for this session: low", WAIT).await.expect("typed form still works");
 }
+
+#[tokio::test]
+async fn diam_and_bicara_silence_initiative_and_the_operator_chat_is_noted() {
+    let h =
+        harness_with("autonomy:\n  escalate_to: local:alice\n", LocalAdapter::new(&["alice", "bob"])).await;
+    let state = clite_cron::initiative::InitiativeState::for_home(&h.runner.paths);
+    let quiet = || state.read().get("quiet_until").and_then(serde_json::Value::as_f64);
+    h.local.inject("alice", "/diam 3h");
+    h.local.wait_for("Oke, aku diam sampai", WAIT).await.expect("silenced for a while");
+    assert!(quiet().is_some_and(|until| until > clite_cron::now() + 2.0 * 3600.0));
+    assert!(state.read().get("last_user_at").is_some(), "a message in the operator chat is noted");
+    h.local.inject("alice", "/bicara");
+    h.local.wait_for("boleh memulai percakapan lagi", WAIT).await.expect("talking again");
+    assert_eq!(quiet(), None);
+    h.local.inject("alice", "/diam besok");
+    h.local.wait_for("Durasinya tidak terbaca", WAIT).await.expect("bad duration");
+    assert_eq!(quiet(), None);
+    h.local.inject("alice", "/quiet");
+    h.local.wait_for("sampai kamu kirim /bicara", WAIT).await.expect("silenced until /bicara");
+    assert!(quiet().is_some());
+}
+
+#[tokio::test]
+async fn the_operator_answers_a_proposal_from_the_chat() {
+    let h =
+        harness_with("autonomy:\n  escalate_to: local:alice\n", LocalAdapter::new(&["alice", "bob"])).await;
+    let home = clite_cron::Autonomy::for_home(&h.runner.paths, &h.runner.config());
+    let new = clite_cron::tasks::NewTask {
+        title: "Tidy the downloads folder".into(),
+        proposed: true,
+        ..clite_cron::tasks::NewTask::new("Tidy it.")
+    };
+    let task = home.queue.add(new, clite_cron::now()).unwrap().unwrap();
+    let id = clite_cron::tasks::id(&task).to_string();
+    // Outside the operator chat the same words are an ordinary message.
+    h.local.inject("bob", &format!("ya {id}"));
+    h.local.wait_for(&format!("You said: ya {id}"), WAIT).await.expect("ordinary message");
+    h.local.inject("alice", &format!("ya {id}"));
+    h.local.wait_for(&format!("Approved — task {id}"), WAIT).await.expect("approved");
+    assert_eq!(clite_cron::tasks::status(&home.queue.get(&id).unwrap()), "pending");
+}
+
+#[tokio::test]
+async fn dispatch_hooks_may_drop_or_rewrite_a_message() {
+    let h = harness().await;
+    let bus = clite_core::hooks::bus_for(&h.runner.paths.home);
+    bus.register(
+        "pre_gateway_dispatch",
+        "filter",
+        "filter",
+        Arc::new(|args| {
+            let event = &args["event"];
+            assert_eq!(event["source"]["platform"], "local");
+            Ok(match event["text"].as_str().unwrap_or("") {
+                "spam" => Some(serde_json::json!({"action": "skip"})),
+                "hi" => Some(serde_json::json!({"action": "rewrite", "text": "hello there"})),
+                _ => None,
+            })
+        }),
+    )
+    .unwrap();
+    h.local.inject("alice", "spam");
+    h.local.inject("alice", "hi");
+    let texts = h.local.wait_for("You said: hello there", WAIT).await.expect("rewritten");
+    bus.unregister_plugin("filter");
+    assert!(!has(&texts, "spam"), "{texts:?}");
+}
+
+#[tokio::test]
+async fn a_reaction_in_the_operator_chat_is_feedback_on_a_suggestion() {
+    let h =
+        harness_with("autonomy:\n  escalate_to: local:alice\n", LocalAdapter::new(&["alice", "bob"])).await;
+    let home = clite_cron::Autonomy::for_home(&h.runner.paths, &h.runner.config());
+    let reference = home.feedback.remember("proposal:idea", "Archive old mail", None, clite_cron::now());
+    let source = alice();
+    home.feedback.link_message(&reference, "local", &source.chat_id, "77");
+    let like = vec!["👍".to_string()];
+    let bob = LocalAdapter::source("bob", ChatType::Dm, None);
+    assert_eq!(h.runner.handle_reaction(&bob, "77", &like), None, "not the operator chat");
+    assert_eq!(h.runner.handle_reaction(&source, "78", &like), None, "not a suggestion");
+    assert_eq!(h.runner.handle_reaction(&source, "77", &["🤔".to_string()]), None);
+    assert_eq!(h.runner.handle_reaction(&source, "77", &like), Some("liked"));
+    assert_eq!(home.feedback.stats("proposal:idea", 30.0, clite_cron::now())["liked"], 1.0);
+}

@@ -190,8 +190,15 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 - [x] Fase 4d: WhatsApp Cloud API (adapter gateway; webhook di `/api/webhooks/whatsapp` dari
       `clite-rust serve --gateway` dengan `server.webhooks_enabled`, token verifikasi dan tanda tangan
       `x-hub-signature-256` diperiksa)
-- Menunggu fase berikutnya: transkripsi suara (fase 9), reaksi dan streaming draft, IP cadangan
-  saat api.telegram.org diblokir
+- [x] Backlog 12a: Telegram reaksi, streaming draft dan IP cadangan. Reaksi (`message_reaction`)
+      diteruskan ke runner; di chat operator 👍/👎 pada pesan saran dicatat lewat
+      `Feedback::react`. Di chat pribadi jawaban tampil sebagai draft `sendMessageDraft` (maks. satu
+      per detik, `draft_streaming: false` mematikannya) lalu dikirim sekali; tombol stop draft
+      (`stopped_message_generation`) memotong giliran; draft yang ditolak beralih ke edit. Saat
+      api.telegram.org tidak bisa di-dial, panggilan yang sama dikirim ke `fallback_ips` (atau IP
+      bawaan), lalu ke hasil DoH (cache satu jam), dengan Host dan SNI tetap; alamat yang berhasil
+      dipakai lebih dulu sesudahnya. Catatan: pesan inisiatif di Rust belum dikirim lewat runner,
+      jadi `link_message` belum dipanggil dan reaksi baru berlaku untuk pesan yang sudah ditautkan.
 
 ### Fase 5: cron dan otonomi
 - [x] Crate `clite-cron`: jadwal (`30m`, `every 2h`, cron 5 kolom, ISO), `cron/jobs.json` format Python,
@@ -211,16 +218,22 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       (C-lite membuka percakapan, dengan batas harian, jeda berlipat, jam tenang, senyap)
 - [x] `clite-rust cron watchdog|calibration|ideas|lessons|initiative`
 - Beda dengan Python dan yang belum diport (alasan):
-  - Vault memori belum diport (item 4.2), jadi `learning.rs` menyimpan pelajaran di
-    `cron/autonomy/lessons.json`; `ideas.rs` memakai entri `MEMORY.md`/`USER.md` sebagai fakta dan
-    judul sesi terbaru sebagai permintaan; `initiative.rs` belum punya topik dari vault (open loop,
-    fakta basi, konteks terbaru); discoverer open loop dari vault belum ada.
+  - [x] Backlog 12a: pelajaran pindah ke vault memori (kind `lesson`, lewat trait
+    `clite_cron::memory::CronMemory` yang diimplementasikan `clite-memory`; binary memasang
+    opener-nya saat start). `lessons.json` lama diimpor sekali ke vault saat home pertama dibuka
+    lalu diganti nama `lessons.json.imported`. Dari vault juga: open loop, fakta 30 hari, dan
+    pelajaran untuk ide semalam; topik inisiatif (open loop, fakta basi
+    `initiative.check_stale_facts`, konteks 14 hari); discoverer open loop (`open_loop:<id>`); bagian
+    "Coming up" di brief pagi (tanggal 7 hari ke depan di open loop dan fakta). Beda: home tanpa
+    vault tetap memakai `MEMORY.md`/`USER.md` sebagai fakta ide; permintaan terbaru tetap judul
+    sesi.
   - Segel integritas deploy (`clite.core.integrity`) belum diport, jadi watchdog melaporkan loop
     yang tidak pernah berdetak hanya setelah loop lain di mesin itu pernah berdetak.
-  - Gateway belum punya `/diam`, `/bicara`, dan kait yang mencatat pesan operator
-    (`InitiativeState::note_user_message` sudah ada); senyap lewat
-    `clite-rust cron initiative --silence 3h` / `--unsilence`. Inisiatif dikirim sebagai pesan
-    biasa ke `autonomy.escalate_to`, belum masuk ke sesi percakapan.
+  - [x] Backlog 12a: gateway punya `/diam [durasi]` (alias `/quiet`) dan `/bicara` (alias
+    `/talk`), juga di menu perintah Telegram. Pesan di chat operator (`autonomy.escalate_to`)
+    dicatat untuk inisiatif lalu dicocokkan dengan jawaban operator ("ya <id>", "#<id> ...") seperti
+    `runner.py`. Inisiatif dikirim sebagai pesan biasa ke `autonomy.escalate_to`, belum masuk ke sesi
+    percakapan; tombol operator (callback `answer_button`) belum disambungkan di gateway.
   - `skill_drafts.rs` hanya membaca skill lokal (`<home>/skills`); kunci dedupe ide dan draf skill
     memakai SHA-256 (Python SHA-1), cukup stabil di satu home.
 - [ ] Konsolidasi memori (ikut item 4.2)
@@ -235,8 +248,17 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 - [x] `clite-rust skills list|search|view`
 - [x] Fase 6b: hub plugin dan skill dari jaringan (sumber, taps, indeks), pemindai ancaman, curator,
       salin skill bawaan
-- [ ] Sampling dan OAuth MCP, hook yang belum dipanggil (transform_terminal_output,
-      transform_llm_output, pre_memory_write)
+- [ ] Sampling dan OAuth MCP
+- [x] Backlog 12a: hook yang terdaftar tetapi belum dipicu sekarang dipicu di titik yang sama
+      dengan Python: `transform_terminal_output` (tool terminal, lokal dan jarak jauh),
+      `transform_llm_output` (jawaban akhir), `pre_api_request`/`post_api_request`/
+      `api_request_error` (tiap panggilan model; `reason` memakai nilai `FailoverReason`),
+      `on_compaction` (setelah transkrip ditulis ulang), `pre_approval_request`/
+      `post_approval_response` (gate persetujuan), `on_skill_lifecycle` (`skills remove`, aksi
+      `delete`, origin `user`), `pre_gateway_dispatch` (gateway, `skip`/`rewrite`).
+      `pre_memory_write` sudah dipicu sejak 8b. Belum: `subagent_result` (hanya untuk delegasi
+      latar belakang, yang belum diport) dan `on_skill_lifecycle` untuk create/edit/patch dari
+      tool `skill_manage` (tool itu belum diport)
 
 ### Fase 7: lingkungan eksekusi
 - [x] Backend docker (termasuk mode strict) dan ssh (ControlMaster), `hosts`, `/hosts`,
@@ -257,8 +279,9 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       `evolve run|list|show|promote|rollback`; suite `core` dan `injection` ikut binary, percobaan eval
       di home dan workspace sementara, arsip `evolve/archive.json`, promosi hanya lewat gerbang)
 - [ ] Tidak diport: `evals/evolve_code.py` (`evolve code|export`, agent menambal kodenya sendiri di
-      worktree) kecuali pemilik minta. Skill dari varian evolve baru diperiksa pemindai ancaman; pemindai
-      bundel skill menyusul setelah ditumpuk dengan `fase-6b-skill-hub`
+      worktree) kecuali pemilik minta.
+- [x] Backlog 12a: skill dari varian evolve diperiksa pemindai ancaman lalu pemindai bundel skill
+      `clite-ext` (`SKILL.md` seperti yang akan ditulis; ditolak bila `blocked`), sama dengan Python
 
 ### Fase 9: media
 - [x] Browser, vision, pembuat gambar, TTS/STT; ACP

@@ -5,9 +5,10 @@
 //! Proposals are made through [`propose`] (skill drafts: [`crate::skill_drafts`]; overnight
 //! ideas: [`crate::ideas`]).
 //!
-//! Not ported: the proposal discoverers that read the memory vault and past sessions (open
-//! loops, repeated requests), failing skills (needs the skills curator) and plugin
-//! discoverers.
+//! Open loops in the memory vault become proposals too ([`discover_open_loops`]).
+//!
+//! Not ported: the proposal discoverers that read past sessions (repeated requests), failing
+//! skills (needs the skills curator) and plugin discoverers.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -132,6 +133,29 @@ pub fn discover_inbox(home: &Autonomy, settings: &AutonomySettings, now: f64) ->
         }
     }
     added
+}
+
+/// Things someone said would be done later (found by memory consolidation).
+pub fn discover_open_loops(home: &Autonomy, settings: &AutonomySettings, now: f64) -> usize {
+    let Some(memory) = home.memory() else { return 0 };
+    let mut made = 0;
+    for item in memory.items(&["open_loop"], 50, now) {
+        let source = if item.source.is_empty() { "a past session" } else { item.source.as_str() };
+        made += propose(
+            home,
+            settings,
+            &format!(
+                "Follow up on something left open in an earlier conversation: {}\n\
+                 Check whether it is still needed (memory, session_search), do it if it is, and report.",
+                item.text
+            ),
+            &format!("Follow up: {}", crate::tasks::clip(&item.text, 80)),
+            &format!("said in {source}"),
+            &format!("open_loop:{}", item.id),
+            now,
+        );
+    }
+    made
 }
 
 /// Which kinds of proposal run without waiting, per mode (`autonomy.auto_approve` overrides).
@@ -275,6 +299,7 @@ pub fn run_discovery(
         added += discover_inbox(home, settings, now);
     }
     if settings.proposals {
+        added += discover_open_loops(home, settings, now);
         if scan_due(home, "skill_drafts", now, REPEAT_SCAN_SECONDS) {
             added += crate::skill_drafts::discover_skill_drafts(home, settings, now);
         }
@@ -350,5 +375,23 @@ mod tests {
         assert_eq!(expire_proposals(&a, &s, 9.0 * 86400.0), 1);
         assert_eq!(status(&a.queue.get(id(&task)).unwrap()), "cancelled");
         assert_eq!(a.feedback.stats("proposal:idea", 60.0, 9.0 * 86400.0)["ignored"], 1.0);
+    }
+
+    #[test]
+    fn open_loops_in_memory_become_follow_ups_once() {
+        let (_d, a) = home();
+        let memory = crate::testing::FakeMemory::default();
+        let id = memory.push("open_loop", "Send the signed lease back to the landlord", 0.7, 5.0);
+        let a = a.with_memory(Some(std::sync::Arc::new(memory)));
+        let manual = AutonomySettings::from_config(
+            &clite_core::Config::from_yaml("autonomy:\n  mode: manual\n").unwrap(),
+        );
+        assert_eq!(discover_open_loops(&a, &manual, 10.0), 1);
+        assert_eq!(discover_open_loops(&a, &manual, 11.0), 0);
+        let task = &a.queue.list(Some(PROPOSED))[0];
+        assert_eq!(text(task, "title"), "Follow up: Send the signed lease back to the landlord");
+        assert_eq!(text(task, "dedupe_key"), format!("open_loop:{id}"));
+        assert!(text(task, "prompt").starts_with("Follow up on something left open"));
+        assert_eq!(text(task, "reason"), "said in a past session");
     }
 }

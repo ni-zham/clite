@@ -509,22 +509,19 @@ pub async fn command(
             0
         }
         CronCommand::Lessons { query } => {
-            let book = clite_cron::learning::LessonBook::new(clite_cron::cron_dir(&paths).join("autonomy"));
+            let Some(memory) = clite_cron::memory::open_memory(&paths, &config) else {
+                println!("The memory vault is off or could not be opened: no lessons.");
+                return Ok(0);
+            };
             let lessons = match query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
-                Some(q) => book.search(q, 20, now),
-                None => book.list(),
+                Some(q) => memory.search(q, &["lesson"], 20, now),
+                None => memory.items(&["lesson"], 200, now),
             };
             if lessons.is_empty() {
                 println!("No lessons yet.");
             }
             for lesson in lessons {
-                let field = |k: &str| lesson.get(k).cloned().unwrap_or(serde_json::Value::Null);
-                println!(
-                    "#{} [{}] {}",
-                    field("id"),
-                    clite_cron::learning::label(&lesson, now),
-                    field("text").as_str().unwrap_or("")
-                );
+                println!("#{} [{}] {}", lesson.id, lesson.label.trim(), lesson.text);
             }
             0
         }

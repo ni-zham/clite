@@ -158,7 +158,25 @@ async fn install_from_a_directory_then_remove() {
     let bad_category = InstallOptions { category: Some("Bad Cat".into()), ..Default::default() };
     assert!(hub.install(src.to_str().unwrap(), &bad_category, &mut yes()).await.is_err());
 
+    let bus = clite_core::hooks::bus_for(&h.paths.home);
+    let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let log = told.clone();
+    bus.register(
+        "on_skill_lifecycle",
+        "skill-watch",
+        "watch",
+        std::sync::Arc::new(move |args| {
+            log.lock().unwrap().push(Value::Object(args.clone()));
+            Ok(None)
+        }),
+    )
+    .unwrap();
     let removed = hub.remove("demo").unwrap();
+    bus.unregister_plugin("skill-watch");
+    assert_eq!(
+        *told.lock().unwrap(),
+        vec![json!({"action": "delete", "skill_name": "demo", "origin": "user"})]
+    );
     assert_eq!(removed, h.paths.skills_dir().join("tools/demo"));
     assert!(!removed.exists());
     assert!(hub.installed().get("demo").is_none());

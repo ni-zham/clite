@@ -17,9 +17,9 @@
 //!
 //! What the night produced goes into the morning brief ([`crate::reports::morning_brief`]).
 //!
-//! Differences from the Python module: the memory vault is not ported, so "facts" are the
-//! entries of `MEMORY.md`/`USER.md` and "lessons" come from `lessons.json`; there are no "open
-//! loops" yet. Recent requests are the titles of recent non-cron sessions. Dedupe keys use a
+//! Open loops, recent facts and lessons come from the memory vault ([`Autonomy::memory`]).
+//! Differences from the Python module: a home without a vault takes its "facts" from the
+//! entries of `MEMORY.md`/`USER.md`. Recent requests are the titles of recent non-cron sessions. Dedupe keys use a
 //! SHA-256 digest where Python used SHA-1 (the keys only need to be stable within one home).
 
 use std::path::{Path, PathBuf};
@@ -33,7 +33,6 @@ use crate::answers::Autonomy;
 use crate::discovery::propose;
 use crate::feedback::similar;
 use crate::goals::{ACTIVE, GoalStore};
-use crate::learning::LessonBook;
 use crate::metacog::assess;
 use crate::reports::{in_quiet_hours, local_time};
 use crate::scheduler::SideModel;
@@ -183,16 +182,25 @@ pub fn gather_material(home: &Autonomy, sources: &Sources, now: f64) -> Material
         .map(|g| format!("{} (latest: {})", clip(&g.title, 160), clip(&g.latest_progress(), 160)))
         .collect();
     material.push(("goals".into(), goals));
-    if let Some(dir) = &sources.memory_dir {
+    if let Some(memory) = home.memory() {
+        let texts = |items: Vec<crate::memory::MemoryItem>| -> Vec<String> {
+            items.iter().map(|i| clip(&i.text, 240)).collect()
+        };
+        material.push(("open loops".into(), texts(memory.items(&["open_loop"], 10, now))));
+        let recent = memory
+            .items(&["fact"], 80, now)
+            .into_iter()
+            .filter(|i| now - i.changed_at() < 30.0 * 86400.0)
+            .take(20)
+            .collect();
+        material.push(("facts".into(), texts(recent)));
+        material.push(("lessons".into(), texts(memory.items(&["lesson"], 8, now))));
+    } else if let Some(dir) = &sources.memory_dir {
         let mut facts = memory_entries(dir, "USER.md");
         facts.extend(memory_entries(dir, "MEMORY.md"));
         facts.truncate(20);
         material.push(("facts".into(), facts));
     }
-    let mut lessons: Vec<_> = LessonBook::new(&home.queue.directory).list();
-    let updated = |l: &Task| l.get("updated_at").and_then(Value::as_f64).unwrap_or(0.0);
-    lessons.sort_by(|a, b| updated(b).total_cmp(&updated(a)));
-    material.push(("lessons".into(), lessons.iter().take(8).map(|l| clip(&text(l, "text"), 240)).collect()));
     if let Some(db) = &sources.state_db {
         material.push(("recent requests".into(), recent_requests(db, now)));
     }
@@ -778,5 +786,21 @@ mod tests {
             w.home.queue.list(None).into_iter().filter(|t| text(t, "source") == "idea:pilot").collect();
         assert_eq!(pilots.len(), 1);
         assert_eq!(pilots[0]["toolsets"], json!(["web", "session_search"]));
+    }
+
+    #[test]
+    fn material_comes_from_the_vault_when_there_is_one() {
+        let w = world("");
+        let memory = crate::testing::FakeMemory::default();
+        memory.push("open_loop", "Send the signed lease back to the landlord", 0.7, NIGHT - 86400.0);
+        memory.push("fact", "The user moved to Bandung in March", 0.7, NIGHT - 3.0 * 86400.0);
+        memory.push("fact", "An old fact from last year", 0.7, NIGHT - 400.0 * 86400.0);
+        memory.push("lesson", "Ask before renaming shared folders", 0.7, NIGHT - 86400.0);
+        let home = w.home.clone().with_memory(Some(std::sync::Arc::new(memory)));
+        let material = gather_material(&home, &w.sources, NIGHT);
+        let section = |name: &str| material.iter().find(|(n, _)| n == name).map(|(_, l)| l.clone());
+        assert_eq!(section("open loops").unwrap(), vec!["Send the signed lease back to the landlord"]);
+        assert_eq!(section("facts").unwrap(), vec!["The user moved to Bandung in March"]);
+        assert_eq!(section("lessons").unwrap(), vec!["Ask before renaming shared folders"]);
     }
 }

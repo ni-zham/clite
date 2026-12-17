@@ -7,6 +7,8 @@
 //!       enabled: true
 //!       allowed_users: [123456789]   # Telegram user ids; others go through pairing
 //!       streaming: false             # grow answers in place by edits
+//!       draft_streaming: true        # in private chats, show the answer as a live draft
+//!       fallback_ips: [149.154.166.110]  # used when api.telegram.org cannot be dialled
 //!       webhook:                     # optional; without it the bot long-polls
 //!         url: https://example.com/api/webhooks/telegram
 //!         secret_env: CLITE_TELEGRAM_WEBHOOK_SECRET
@@ -18,13 +20,17 @@
 //! On top of the transport: a flood-control `429` is waited out and the same call repeated, a
 //! `409 Conflict` on the long poll backs off instead of killing the bot, a MarkdownV2 text the
 //! parser refuses goes out plain, and a redelivered update is dropped rather than answered twice.
-//! Not ported yet: the fallback addresses for a blocked `api.telegram.org`, native draft
-//! streaming, voice replies and reactions.
+//! When `api.telegram.org` cannot be dialled the same call goes to known addresses of the Bot
+//! API ([`network`]). In a private chat the answer is shown as a native draft
+//! (`sendMessageDraft`) while it is written, with a stop button that interrupts the turn; a
+//! refused draft falls back to edits. A reaction on a message goes to the runner, which reads
+//! a thumbs up or down on one of C-lite's suggestions as feedback.
 
 pub mod markdown;
+pub mod network;
 pub mod receipts;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -193,6 +199,8 @@ pub fn command_menu() -> Vec<Value> {
         ("deny", "Refuse the command that is waiting"),
         ("sethome", "Make this chat the home channel"),
         ("restart", "Restart the gateway"),
+        ("diam", "Stop C-lite from starting conversations (for a while: /diam 3h)"),
+        ("bicara", "Let C-lite start conversations again"),
     ];
     let commands = clite_agent::slash::COMMANDS
         .iter()
@@ -221,6 +229,12 @@ pub struct TelegramAdapter {
     base_url: String,
     poll_timeout: u64,
     streaming: bool,
+    draft_streaming: bool,
+    /// Drafts being streamed now: (chat, draft id) -> the chat whose turn their stop button ends.
+    drafts: Mutex<HashMap<(String, i64), SessionSource>>,
+    /// The Bot API refused `sendMessageDraft` as unknown: edits from now on.
+    drafts_unsupported: AtomicBool,
+    network: network::Fallback,
     allowed: HashSet<String>,
     home: PathBuf,
     webhook_url: String,
@@ -273,6 +287,10 @@ impl TelegramAdapter {
             base_url: base_url.trim_end_matches('/').to_string(),
             poll_timeout: section.get("poll_timeout").and_then(Value::as_u64).unwrap_or(POLL_TIMEOUT_SECONDS),
             streaming: section.get("streaming").and_then(Value::as_bool).unwrap_or(false),
+            draft_streaming: section.get("draft_streaming").and_then(Value::as_bool).unwrap_or(true),
+            drafts: Mutex::new(HashMap::new()),
+            drafts_unsupported: AtomicBool::new(false),
+            network: network::Fallback::for_base_url(&parsed, section.get("fallback_ips")),
             allowed: allowed_users_of(section),
             home: paths.home.clone(),
             webhook_url: hook("url"),
@@ -312,9 +330,16 @@ impl TelegramAdapter {
 
     async fn post(&self, method: &str, payload: &Value, timeout: Duration) -> Result<Value, CallError> {
         let url = format!("{}/bot{}/{method}", self.base_url, self.token);
-        let response = self.client.post(url).timeout(timeout).json(payload).send().await.map_err(|e| {
-            CallError::Api(format!("Telegram {method} failed: {}", self.scrub(&e.without_url().to_string())))
-        })?;
+        let response = self
+            .network
+            .send(&self.client, |client| client.post(&url).timeout(timeout).json(payload))
+            .await
+            .map_err(|e| {
+                CallError::Api(format!(
+                    "Telegram {method} failed: {}",
+                    self.scrub(&e.without_url().to_string())
+                ))
+            })?;
         let status = response.status();
         let bytes = response.bytes().await.map_err(|e| {
             CallError::Api(format!("Telegram {method} failed: {}", self.scrub(&e.without_url().to_string())))
@@ -414,15 +439,30 @@ impl TelegramAdapter {
         }
         if let Some(callback) = update.get("callback_query") {
             self.handle_callback(callback).await;
-        } else if update.get("message_reaction").is_some()
-            || update.get("stopped_message_generation").is_some()
-        {
-            // Reactions (feedback on suggestions) and draft stops come with later phases.
+        } else if let Some(reaction) = update.get("message_reaction") {
+            if let Some(inbound) = reaction_inbound(reaction) {
+                self.deliver(inbound).await;
+            }
+        } else if let Some(stopped) = update.get("stopped_message_generation") {
+            self.generation_stopped(stopped).await;
         } else if let Some(event) = self.to_event(update) {
             self.deliver(Inbound::Message(event)).await;
         }
         self.receipts.lock().unwrap().record(&bot_id, update_id);
         true
+    }
+
+    /// The user pressed a draft's stop button (`stopped_message_generation`). The update carries
+    /// no sender, so only a draft this adapter is streaming now can be stopped: its id ties it
+    /// to the turn that showed the button.
+    async fn generation_stopped(&self, stopped: &Value) {
+        let chat_id = id_text(stopped.pointer("/chat/id"));
+        let Some(draft_id) = stopped.get("draft_id").and_then(Value::as_i64) else { return };
+        let source = self.drafts.lock().unwrap().remove(&(chat_id.clone(), draft_id));
+        if let Some(source) = source {
+            tracing::info!("telegram: the user stopped the answer being written in {chat_id}");
+            self.deliver(Inbound::Stop { source }).await;
+        }
     }
 
     async fn handle_callback(&self, callback: &Value) {
@@ -639,13 +679,16 @@ impl TelegramAdapter {
             fields.push(("duration", seconds.to_string()));
         }
         let (boundary, body) = self.multipart(&fields, field, name, &data);
+        let url = format!("{}/bot{}/{method}", self.base_url, self.token);
         let response = self
-            .client
-            .post(format!("{}/bot{}/{method}", self.base_url, self.token))
-            .timeout(Duration::from_secs(120))
-            .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
-            .body(body)
-            .send()
+            .network
+            .send(&self.client, |client| {
+                client
+                    .post(&url)
+                    .timeout(Duration::from_secs(120))
+                    .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+                    .body(body.clone())
+            })
             .await;
         let parsed = match response {
             Ok(r) => r.json::<Value>().await.map_err(|e| self.scrub(&e.without_url().to_string())),
@@ -661,6 +704,39 @@ impl TelegramAdapter {
             Err(e) => SendResult::failed(e),
         }
     }
+}
+
+/// A reaction on a message (`message_reaction`) for the runner; `None` for a bot's reaction,
+/// an anonymous one, or one taken back (it says nothing new).
+pub fn reaction_inbound(reaction: &Value) -> Option<Inbound> {
+    let chat = reaction.get("chat").filter(|c| c.is_object())?;
+    let user = reaction.get("user").filter(|u| u.is_object())?;
+    if user.get("is_bot").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let emojis: Vec<String> = reaction
+        .get("new_reaction")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("emoji"))
+        .filter_map(|item| item.get("emoji").and_then(Value::as_str))
+        .filter(|emoji| !emoji.is_empty())
+        .map(str::to_string)
+        .collect();
+    if emojis.is_empty() {
+        return None;
+    }
+    let source = SessionSource {
+        platform: "telegram".into(),
+        chat_id: id_text(chat.get("id")),
+        user_id: id_text(user.get("id")),
+        user_name: person_name(user),
+        chat_type: chat_type(chat.get("type").and_then(Value::as_str).unwrap_or("")),
+        thread_id: None,
+        chat_name: chat.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
+    };
+    Some(Inbound::Reaction { source, message_id: id_text(reaction.get("message_id")), emojis })
 }
 
 fn attachments_of(message: &Value) -> Vec<Attachment> {
@@ -801,6 +877,58 @@ impl Platform for TelegramAdapter {
     fn streams_answers(&self) -> bool {
         self.streaming
     }
+    /// Drafts work in private chats only, whose id is the user's and so positive;
+    /// `draft_streaming: false` turns them off (then `streaming` decides about edits).
+    fn can_draft(&self, chat_id: &str) -> bool {
+        self.draft_streaming
+            && !self.drafts_unsupported.load(Ordering::SeqCst)
+            && chat_id.parse::<i64>().is_ok_and(|id| id > 0)
+    }
+
+    async fn send_draft(&self, source: &SessionSource, draft_id: i64, text: &str) -> bool {
+        let Ok(chat) = source.chat_id.parse::<i64>() else { return false };
+        let mut payload = json!({
+            "chat_id": chat,
+            "draft_id": draft_id,
+            "text": markdown::format(text),
+            "parse_mode": "MarkdownV2",
+            "can_stop": true,
+            "keep_on_stop": true,
+        });
+        if let Some(thread) = source.thread_id.as_deref().and_then(|t| t.parse::<i64>().ok()) {
+            payload["message_thread_id"] = json!(thread);
+        }
+        self.drafts.lock().unwrap().insert((source.chat_id.clone(), draft_id), source.clone());
+        let timeout = Duration::from_secs(10);
+        let mut outcome = self.call("sendMessageDraft", payload.clone(), timeout, false).await;
+        if let Err(CallError::Api(e)) = &outcome
+            && markdown::is_parse_error(e)
+        {
+            payload.as_object_mut().unwrap().remove("parse_mode");
+            payload["text"] = json!(text);
+            outcome = self.call("sendMessageDraft", payload, timeout, false).await;
+        }
+        match outcome {
+            Ok(_) => true,
+            // Over the draft rate limit: the rest grows by edits.
+            Err(CallError::Flood { .. }) => false,
+            Err(e) => {
+                let error = e.to_string();
+                if error.trim_end().ends_with(": Not Found") {
+                    // A Bot API without drafts: stop trying.
+                    self.drafts_unsupported.store(true, Ordering::SeqCst);
+                }
+                tracing::info!("telegram draft refused ({error}); streaming by edits instead");
+                self.end_draft(&source.chat_id, draft_id);
+                false
+            }
+        }
+    }
+
+    fn end_draft(&self, chat_id: &str, draft_id: i64) {
+        self.drafts.lock().unwrap().remove(&(chat_id.to_string(), draft_id));
+    }
+
     fn can_send_buttons(&self) -> bool {
         true
     }
@@ -897,11 +1025,10 @@ impl Platform for TelegramAdapter {
         let Some(file_path) = info.get("file_path").and_then(Value::as_str).filter(|p| !p.is_empty()) else {
             anyhow::bail!("Telegram did not return a path for the file");
         };
+        let url = format!("{}/file/bot{}/{file_path}", self.base_url, self.token);
         let response = self
-            .client
-            .get(format!("{}/file/bot{}/{file_path}", self.base_url, self.token))
-            .timeout(Duration::from_secs(60))
-            .send()
+            .network
+            .send(&self.client, |client| client.get(&url).timeout(Duration::from_secs(60)))
             .await
             .map_err(|e| {
                 anyhow::anyhow!("could not download the file: {}", self.scrub(&e.without_url().to_string()))

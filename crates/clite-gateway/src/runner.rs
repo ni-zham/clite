@@ -193,6 +193,38 @@ pub struct Runner {
     stopped: CancellationToken,
 }
 
+/// Who answered, for the audit log: `name (platform:user id)`.
+fn operator_name(source: &SessionSource) -> String {
+    let who =
+        [&source.user_name, &source.user_id].into_iter().find(|s| !s.is_empty()).map_or("operator", |s| s);
+    if source.user_id.is_empty() {
+        format!("{who} ({})", source.platform)
+    } else {
+        format!("{who} ({}:{})", source.platform, source.user_id)
+    }
+}
+
+/// `/diam [duration]`: C-lite starts no conversation for that long, or until `/bicara`.
+fn silence_initiative(paths: &Paths, args: &str, now: f64) -> String {
+    let state = clite_cron::initiative::InitiativeState::for_home(paths);
+    if args.trim().is_empty() {
+        state.silence(None);
+        return "Oke, aku tidak akan memulai percakapan sampai kamu kirim /bicara.".into();
+    }
+    match clite_cron::initiative::parse_duration(args).filter(|s| *s > 0.0) {
+        None => "Durasinya tidak terbaca. Contoh: /diam 30m, /diam 3h, /diam 2d.".into(),
+        Some(seconds) => {
+            let until = now + seconds;
+            state.silence(Some(until));
+            let when = chrono::DateTime::from_timestamp(until as i64, 0)
+                .unwrap_or_default()
+                .with_timezone(&chrono::Local)
+                .format("%d %b %H:%M");
+            format!("Oke, aku diam sampai {when}.")
+        }
+    }
+}
+
 fn now_seconds() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
 }
@@ -480,6 +512,19 @@ impl Runner {
 
     // ── authorization ────────────────────────────────────────────────────────────────────
 
+    /// Whether `source` is the chat the autonomous loop talks to (`autonomy.escalate_to`; a
+    /// bare platform means that platform's home channel, and any chat when none is set).
+    pub fn is_operator_chat(&self, source: &SessionSource) -> bool {
+        let config = self.config();
+        let target = config.get_str("autonomy.escalate_to");
+        let (platform, chat_id) = target.split_once(':').unwrap_or((target.as_str(), ""));
+        if chat_id.is_empty() {
+            let platform = if platform.is_empty() { source.platform.as_str() } else { platform };
+            return self.home_channels.get(platform, &config).is_none_or(|home| home == source.chat_id);
+        }
+        platform == source.platform && chat_id == source.chat_id
+    }
+
     pub fn is_authorized(&self, source: &SessionSource) -> bool {
         if let Some(adapter) = self.adapter(&source.platform)
             && !source.user_id.is_empty()
@@ -637,7 +682,64 @@ impl Runner {
                     session.runtime().interrupt();
                 }
             }
+            Inbound::Reaction { source, message_id, emojis } => {
+                self.handle_reaction(&source, &message_id, &emojis);
+            }
         }
+    }
+
+    /// A reaction in the operator chat on one of C-lite's own suggestions: a thumbs up or down
+    /// tells it whether more like that is wanted. Anyone else's reaction is ignored.
+    pub fn handle_reaction(
+        &self,
+        source: &SessionSource,
+        message_id: &str,
+        emojis: &[String],
+    ) -> Option<&'static str> {
+        if !self.is_authorized(source) || !self.is_operator_chat(source) {
+            return None;
+        }
+        let config = self.config();
+        let autonomy = clite_cron::Autonomy::for_home(&self.paths, &config);
+        let emojis: Vec<&str> = emojis.iter().map(String::as_str).collect();
+        let now = now_seconds();
+        autonomy.feedback.react(
+            &source.platform,
+            &source.chat_id,
+            message_id,
+            &emojis,
+            &operator_name(source),
+            now,
+        )
+    }
+
+    /// The message text after plugins had their say (`pre_gateway_dispatch`): `None` when one
+    /// dropped it (`{"action": "skip"}`), the new text when one rewrote it
+    /// (`{"action": "rewrite", "text": ...}`).
+    async fn apply_dispatch_hooks(&self, event: &MessageEvent) -> Option<String> {
+        let mut text = event.text.trim().to_string();
+        let home = &self.paths.home;
+        if !clite_core::hooks::has_hook(home, "pre_gateway_dispatch") {
+            return Some(text);
+        }
+        let described = serde_json::json!({
+            "text": event.text,
+            "source": event.source,
+            "message_id": event.message_id,
+            "reply_to": event.reply_to,
+            "attachments": event.attachments,
+        });
+        let call = clite_core::hooks::hook_args([("event", described)]);
+        for directive in clite_core::hooks::invoke_hook_async(home, "pre_gateway_dispatch", call).await {
+            match directive.get("action").and_then(Value::as_str) {
+                Some("skip") => return None,
+                Some("rewrite") => {
+                    text = directive.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                }
+                _ => {}
+            }
+        }
+        Some(text)
     }
 
     /// Handle one inbound message: authorize it, then hand it to its session in order.
@@ -645,13 +747,25 @@ impl Runner {
         if !self.accepting.load(Ordering::SeqCst) {
             return;
         }
-        let text = event.text.trim().to_string();
+        let Some(text) = self.apply_dispatch_hooks(&event).await else { return };
         if text.is_empty() && event.attachments.is_empty() {
             return;
         }
         if !self.is_authorized(&event.source) {
             self.handle_unauthorized(&event.source).await;
             return;
+        }
+        // The operator answering an approval request, a proposal or an escalated task
+        // ("ya a1b2c3", "ya <task id>", "#<task id> <answer>"), in the operator chat only.
+        // Matched only against requests that exist; anything else is an ordinary message.
+        if self.is_operator_chat(&event.source) {
+            let now = now_seconds();
+            clite_cron::initiative::InitiativeState::for_home(&self.paths).note_user_message(now);
+            let home = clite_cron::Autonomy::for_home(&self.paths, &self.config());
+            if let Some(answered) = home.handle_operator_message(&text, &operator_name(&event.source), now) {
+                self.reply(&event.source, &answered, None, None).await;
+                return;
+            }
         }
         match self.session_for(&event.source).await {
             Ok(session) => {
@@ -736,6 +850,18 @@ impl Runner {
             "restart" => {
                 self.reply(source, "Restarting gateway…", reply_to, None).await;
                 self.restart.notify_waiters();
+                return None;
+            }
+            "diam" | "quiet" => {
+                self.reply(source, &silence_initiative(&self.paths, &args, now_seconds()), reply_to, None)
+                    .await;
+                return None;
+            }
+            "bicara" | "talk" => {
+                clite_cron::initiative::InitiativeState::for_home(&self.paths).resume();
+                let text =
+                    "Oke, aku boleh memulai percakapan lagi (paling banyak sesuai initiative.max_per_day).";
+                self.reply(source, text, reply_to, None).await;
                 return None;
             }
             _ => {}
@@ -905,6 +1031,9 @@ impl Runner {
         let typing = start_typing(adapter.clone(), source.chat_id.clone(), source.thread_id.clone());
         let level = runtime.tool_progress();
         let can_edit = adapter.can_edit();
+        // A native draft where the platform has one (Telegram private chats), else edits when
+        // `streaming` is on.
+        let drafting = can_edit && adapter.can_draft(&source.chat_id);
         let streaming = can_edit && adapter.streams_answers();
         let min_interval =
             config.get_f64("display.stream_min_edit_interval").unwrap_or(DEFAULT_MIN_EDIT_INTERVAL);
@@ -925,8 +1054,13 @@ impl Runner {
             let this = self.me.clone();
             tokio::spawn(async move {
                 let mut progress = Progress::new(adapter.clone(), source.clone());
-                let mut stream = streaming
-                    .then(|| Stream::new(adapter.clone(), source.clone(), reply_to, min_interval, min_first));
+                let mut stream = if drafting {
+                    Some(Stream::drafting(adapter.clone(), source.clone(), reply_to, min_interval, min_first))
+                } else {
+                    streaming.then(|| {
+                        Stream::new(adapter.clone(), source.clone(), reply_to, min_interval, min_first)
+                    })
+                };
                 let mut seen = std::collections::HashSet::new();
                 let mut ending = false;
                 loop {

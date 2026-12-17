@@ -40,7 +40,7 @@ use crate::discovery::{notify_proposals, run_discovery};
 use crate::effects::EffectLedger;
 use crate::goals::GoalStore;
 use crate::jobs::JobStore;
-use crate::learning::{Ended, Learning, LessonBook, learn, lessons_for};
+use crate::learning::{Ended, Learning, learn, lessons_for};
 use crate::metacog::{Assessment, assess, critic, record_calibration};
 use crate::operator::{OperatorChannel, guardrail_text, question_buttons};
 use crate::reports::{Deliver, daily_digest, notify, question_text, settle_escalations};
@@ -367,7 +367,7 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
     };
     let subresults = if phase == "synthesize" { subtask_results(ctx, &task) } else { Vec::new() };
     let (lessons, lesson_ids) = if settings.vault_enabled {
-        lessons_for(&LessonBook::new(&home.queue.directory), &task, ctx.now())
+        lessons_for(home.memory(), &task, ctx.now())
     } else {
         (Vec::new(), Vec::new())
     };
@@ -529,7 +529,6 @@ async fn after_run(
     side: Option<&Tally>,
 ) {
     let status = outcome["status"].as_str().unwrap_or("failed").to_string();
-    let book = LessonBook::new(&ctx.home.queue.directory);
     // `<home>/skills`: the queue lives in `<home>/cron/autonomy`.
     let skills_dir = ctx
         .home
@@ -540,7 +539,7 @@ async fn after_run(
         .map(|home| home.join("skills"))
         .unwrap_or_else(|| ctx.home.queue.directory.join("skills"));
     let learning = Learning {
-        book: &book,
+        memory: ctx.home.memory(),
         skills_dir: &skills_dir,
         lessons: ctx.settings.lessons && ctx.settings.vault_enabled && side.is_some(),
         side: side.map(|s| s as &dyn crate::scheduler::SideModel),

@@ -139,7 +139,8 @@ impl World {
         let home = Autonomy::new(
             dir.path().join("autonomy"),
             Limits { tripwire_failures: 5, tripwire_denials: 3, ..Limits::default() },
-        );
+        )
+        .with_memory(Some(Arc::new(crate::testing::FakeMemory::default())));
         let mut settings = AutonomySettings {
             enabled: true,
             escalate_to: "telegram:42".into(),

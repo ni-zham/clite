@@ -96,6 +96,57 @@ pub(crate) async fn pre_llm_call(
     hooks::context_texts(&hooks::invoke_hook_async(home, "pre_llm_call", call).await)
 }
 
+/// `transform_llm_output`: a hook's replacement for the model's final answer, if any.
+pub(crate) async fn transform_llm_output(
+    home: &Path,
+    session_id: &str,
+    text: &str,
+    platform: &str,
+    model: &str,
+) -> Option<String> {
+    if !hooks::has_hook(home, "transform_llm_output") {
+        return None;
+    }
+    let call = hook_args([
+        ("session_id", json!(session_id)),
+        ("text", json!(text)),
+        ("platform", json!(platform)),
+        ("model", json!(model)),
+    ]);
+    hooks::first_string(&hooks::invoke_hook_async(home, "transform_llm_output", call).await)
+}
+
+/// Why a model call failed, in the words `api_request_error` hooks get (the Python build's
+/// `FailoverReason` values).
+pub(crate) fn error_reason(error: &clite_core::ProviderError) -> &'static str {
+    use clite_core::ProviderError as E;
+    match error {
+        E::Cancelled => "cancelled",
+        E::ContextTooLong(_) => "context_overflow",
+        E::Config(_) => "auth",
+        E::BadResponse(_) => "format_error",
+        E::Connection(message) => {
+            if message.to_lowercase().contains("timed out") || message.to_lowercase().contains("timeout") {
+                "timeout"
+            } else {
+                "unknown"
+            }
+        }
+        E::Http { status, .. } => match status {
+            401 | 403 => "auth",
+            402 => "billing",
+            404 => "model_not_found",
+            408 => "timeout",
+            413 => "payload_too_large",
+            429 => "rate_limit",
+            503 | 529 => "overloaded",
+            500..=599 => "server_error",
+            400 | 422 => "format_error",
+            _ => "unknown",
+        },
+    }
+}
+
 /// Fire an observer hook from async code and wait for it.
 pub(crate) async fn fire(home: &Path, name: &str, pairs: Vec<(&str, Value)>) {
     if hooks::has_hook(home, name) {
