@@ -69,8 +69,8 @@ Status: **ada** (sudah di Rust), **sebagian**, **belum**.
 
 | Tool | Status |
 | --- | --- |
-| read_file, write_file, patch, search_files, terminal, process, execute_code, todo, clarify, delegate_task, web_fetch, web_search (Tavily), skills_list, skill_view, memory, session_search | ada |
-| recall, agent_task, cronjob, send_message, send_file, skill_manage | belum |
+| read_file, write_file, patch, search_files, terminal, process, execute_code, todo, clarify, delegate_task (juga `background`), web_fetch, web_search (Tavily), skills_list, skill_view, skill_manage, memory, session_search | ada |
+| recall, agent_task, cronjob, send_message, send_file | belum |
 | browser, vision_analyze, image_generate, text_to_speech | ada |
 | computer (baru, tanpa acuan Python; mati secara bawaan) | ada |
 | Gate persetujuan (shell, python, file_safety, self_access, redaksi) | ada |
@@ -154,6 +154,11 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 - [x] Checkpoint per turn sebelum file ditulis; `/checkpoints` dan `/rollback` (write_file dan
       patch; edit subagent dan satu run `/goal` masuk turn yang sama; dipangkas menurut
       `sessions.retention_days` dan `checkpoints.max_bytes`)
+- [x] Delegasi latar belakang (fase 12e): `delegate_task` dengan `background: true` langsung
+      mengembalikan id per tugas; tiap laporan masuk ke induk sebagai catatan
+      `[Background delegation finished] ...` sebelum panggilan model berikutnya. Subagent latar
+      punya token berhenti sendiri (turn induk boleh selesai dulu); `interrupt` dan ganti sesi
+      menghentikannya. Panel TUI-nya tetap hidup melewati turn yang memulainya
 
 ### Fase 3: server RPC dan HTTP
 - [x] Crate `clite-rpc`: kontrak dari `contracts.generated.ts`, dispatch, replay event,
@@ -267,9 +272,18 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       `on_compaction` (setelah transkrip ditulis ulang), `pre_approval_request`/
       `post_approval_response` (gate persetujuan), `on_skill_lifecycle` (`skills remove`, aksi
       `delete`, origin `user`), `pre_gateway_dispatch` (gateway, `skip`/`rewrite`).
-      `pre_memory_write` sudah dipicu sejak 8b. Belum: `subagent_result` (hanya untuk delegasi
-      latar belakang, yang belum diport) dan `on_skill_lifecycle` untuk create/edit/patch dari
-      tool `skill_manage` (tool itu belum diport)
+      `pre_memory_write` sudah dipicu sejak 8b
+- [x] Fase 12e: `subagent_result` dipicu saat subagent latar belakang selesai, dengan payload
+      Python (`parent_session_id`, `spawn_id`, `report`: index, goal, status, summary, model,
+      provider, api_calls, duration_seconds, session_id, error); `on_skill_lifecycle` dipicu oleh
+      tool `skill_manage` untuk create, edit, patch, delete, write_file dan remove_file (origin
+      `agent`). Semua hook yang terdaftar kini punya pemicu
+- [x] Tool `skill_manage` (`clite-ext/src/skills/manage.rs`, port `skills/manager.py`): hanya tier
+      lokal yang ditulis (skill dari tier lain disalin ke sana dulu), isi diperiksa pemindai bundle
+      6b (yang diblokir hub ditolak juga di sini), batas keras `write_denied` gate berlaku, file
+      pendukung hanya di bawah references/, templates/, scripts/, assets/. Hapus skill atau file
+      pendukung dalam run tanpa pengawasan menunggu approver (operator), seperti `_critical` di
+      operator Python; di sesi interaktif tidak bertanya (sama dengan Python)
 
 ### Fase 7: lingkungan eksekusi
 - [x] Backend docker (termasuk mode strict) dan ssh (ControlMaster), `hosts`, `/hosts`,
