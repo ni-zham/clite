@@ -10,6 +10,7 @@ pub mod concepts;
 pub mod consolidate;
 pub mod corrections;
 pub mod evals;
+pub mod evolve;
 pub mod guard;
 pub mod keywords;
 pub mod suite;
