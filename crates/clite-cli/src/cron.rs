@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use clite_agent::{Runtime, RuntimeOptions};
 use clite_core::{AgentEvent, Config, EventSink, Paths};
 use clite_cron::scheduler::{
-    Deliverer, GatewayDeliverer, JobRunner, RunRequest, RunResult, Scheduler, TickOptions,
+    Deliverer, GatewayDeliverer, JobRunner, RunRequest, RunResult, Scheduler, TickOptions, ToolUse,
 };
 use clite_cron::{CronHistory, GoalStore, JobStore, NewJob, local_when};
 use tokio_util::sync::CancellationToken;
@@ -45,25 +45,62 @@ impl AgentRunner {
     }
 }
 
-#[async_trait]
-impl JobRunner for AgentRunner {
-    async fn run(&self, request: RunRequest) -> anyhow::Result<RunResult> {
+/// `provider:model` when `provider` is one this home knows; else the whole text is a model.
+fn split_model(paths: &Paths, config: &Config, entry: &str) -> (Option<String>, Option<String>) {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return (None, None);
+    }
+    if let Some((provider, model)) = entry.split_once(':')
+        && !provider.is_empty()
+        && !provider.contains('/')
+        && (config.get(&format!("providers.{provider}")).is_some()
+            || clite_providers::list_providers(paths, config).iter().any(|p| p.name == provider))
+    {
+        let model = model.trim();
+        return (Some(provider.to_string()), (!model.is_empty()).then(|| model.to_string()));
+    }
+    (None, Some(entry.to_string()))
+}
+
+impl AgentRunner {
+    /// One unattended run with `approver` answering its approval prompts.
+    async fn run_turn(
+        &self,
+        request: RunRequest,
+        approver: Arc<dyn clite_core::approval::Approver>,
+    ) -> anyhow::Result<RunResult> {
+        let mut config = self.config();
+        if let Some(seconds) = request.run_seconds.filter(|s| *s > 0.0) {
+            config.set("agent.run_budget_seconds", serde_yaml::Value::from(seconds));
+        }
+        if let Some(timeout) = request.approval_timeout {
+            config.set("approvals.timeout", serde_yaml::Value::from(timeout.as_secs().max(1)));
+        }
+        let (mut provider, mut model) = (request.provider.clone(), request.model.clone());
+        if provider.is_none()
+            && let Some(entry) = model.clone()
+        {
+            (provider, model) = split_model(&self.paths, &config, &entry);
+        }
         let options = RuntimeOptions {
             paths: self.paths.clone(),
-            config: self.config(),
+            config: config.clone(),
             platform: "cron".into(),
-            provider: self.provider.clone().or(request.provider.clone()),
-            model: request.model.clone(),
+            provider: self.provider.clone().or(provider),
+            model,
             toolsets: Some(request.toolsets.clone().unwrap_or_else(|| vec!["clite-cron".into()])),
             cwd: self.cwd.clone(),
             yolo: false,
             mode: None,
             resume: None,
-            max_turns: self.max_turns,
+            max_turns: self.max_turns.or(request.max_turns),
         };
-        let runtime = Runtime::new(options, Arc::new(clite_core::approval::DenyAll)).await?;
+        let runtime = Runtime::new(options, approver).await?;
         runtime.agent().set_title(&request.label);
         let session_id = runtime.session_id();
+        // agent_task calls from this session queue children of the task it runs.
+        let _registered = TaskSession::register(&session_id, request.task_id.as_deref());
         let (events, mut rx) = EventSink::channel();
         let turn = {
             let runtime = runtime.clone();
@@ -78,10 +115,24 @@ impl JobRunner for AgentRunner {
         } else {
             (timeout / 4).max(Duration::from_millis(10))
         };
+        let mut tools: Vec<ToolUse> = Vec::new();
+        let mut cancelled = false;
         let outcome = loop {
             tokio::select! {
                 done = &mut turn => break done,
+                _ = request.cancel.cancelled(), if !cancelled => {
+                    cancelled = true;
+                    tracing::info!("run {} was asked to stop; interrupting", request.id);
+                    runtime.interrupt();
+                }
                 event = rx.recv() => {
+                    if let Some(AgentEvent::ToolComplete { name, args, result, .. }) = &event {
+                        tools.push(ToolUse {
+                            name: name.clone(),
+                            args: args.clone(),
+                            result_head: result.chars().take(400).collect(),
+                        });
+                    }
                     if event.is_some_and(|e| !matches!(e, AgentEvent::Usage { .. })) {
                         last = Instant::now();
                     }
@@ -101,14 +152,62 @@ impl JobRunner for AgentRunner {
             }
         };
         let outcome = outcome??;
+        let cost = clite_providers::pricing::estimate_cost(
+            &self.paths,
+            &config,
+            &runtime.provider(),
+            &runtime.model(),
+            &outcome.usage,
+        )
+        .unwrap_or(0.0);
         Ok(RunResult {
             completed: !outcome.interrupted && outcome.error.is_none(),
             text: outcome.final_text,
             error: outcome.error.or_else(|| outcome.interrupted.then(|| "interrupted".to_string())),
             session_id: Some(session_id),
             usage: outcome.usage,
-            ..RunResult::default()
+            interrupted: outcome.interrupted,
+            cost_usd: cost,
+            tools,
         })
+    }
+}
+
+/// Keeps a session registered as running a task for as long as the run lasts.
+struct TaskSession(Option<String>);
+
+impl TaskSession {
+    fn register(session_id: &str, task_id: Option<&str>) -> TaskSession {
+        match task_id {
+            Some(task) => {
+                clite_cron::autonomy::register_task_session(session_id, Some(task));
+                TaskSession(Some(session_id.to_string()))
+            }
+            None => TaskSession(None),
+        }
+    }
+}
+
+impl Drop for TaskSession {
+    fn drop(&mut self) {
+        if let Some(session) = &self.0 {
+            clite_cron::autonomy::register_task_session(session, None);
+        }
+    }
+}
+
+#[async_trait]
+impl JobRunner for AgentRunner {
+    async fn run(&self, request: RunRequest) -> anyhow::Result<RunResult> {
+        self.run_turn(request, Arc::new(clite_core::approval::DenyAll)).await
+    }
+
+    async fn run_with(
+        &self,
+        request: RunRequest,
+        approver: Arc<dyn clite_core::approval::Approver>,
+    ) -> anyhow::Result<RunResult> {
+        self.run_turn(request, approver).await
     }
 
     fn skill_message(&self, name: &str) -> Option<String> {
@@ -146,7 +245,9 @@ pub fn spawn_scheduler(paths: Paths, global: &GlobalArgs, gateway: bool, stop: C
     let runner = Arc::new(AgentRunner::new(paths.clone(), global));
     let deliver: Option<Arc<dyn Deliverer>> =
         gateway.then(|| Arc::new(GatewayDeliverer) as Arc<dyn Deliverer>);
-    Scheduler::new(paths, runner, deliver).spawn(stop);
+    Scheduler::new(paths.clone(), runner.clone(), deliver.clone()).spawn(stop.clone());
+    // The autonomous task loop reads `autonomy.enabled` on every tick: off, it does nothing.
+    clite_cron::AutonomyLoop::new(paths, runner, deliver).spawn(stop);
 }
 
 fn print_error(e: impl std::fmt::Display) -> i32 {
