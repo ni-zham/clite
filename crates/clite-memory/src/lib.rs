@@ -12,6 +12,7 @@ pub mod corrections;
 pub mod evals;
 pub mod guard;
 pub mod keywords;
+pub mod suite;
 pub mod vault;
 
 pub use vault::{Item, MemoryVault, NewItem, SearchOptions, VaultError};

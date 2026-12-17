@@ -9,6 +9,7 @@ license.workspace = true
 clite-core.workspace = true
 clite-state.workspace = true
 clite-providers.workspace = true
+clite-cron.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
@@ -20,9 +21,10 @@ chrono.workspace = true
 tracing.workspace = true
 tokio.workspace = true
 serde_yaml.workspace = true
+async-trait.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
 sha1 = "0.10"
 
 [dev-dependencies]
-async-trait.workspace = true
-tempfile.workspace = true
 axum.workspace = true

@@ -558,6 +558,7 @@ dependencies = [
  "axum",
  "chrono",
  "clite-core",
+ "clite-cron",
  "clite-providers",
  "clite-state",
  "once_cell",
@@ -571,6 +572,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
