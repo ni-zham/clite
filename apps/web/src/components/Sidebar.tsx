@@ -69,7 +69,7 @@ export function Sidebar() {
               className={session.id === info?.stored_session_id ? "current" : ""}
               onClick={() => dashboard.openSession({ resume: session.id }).catch(report)}
             >
-              {session.title || "(untitled)"}
+              <span className="title">{session.title || "(untitled)"}</span>
               <span className="meta">{`${session.message_count} messages · ${session.source}`}</span>
             </button>
           </li>

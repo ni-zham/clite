@@ -149,6 +149,12 @@ button.danger {
 #sessions button.current {
   background: var(--user);
 }
+#sessions .title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 #sessions .meta {
   display: block;
   color: var(--muted);
