@@ -4,6 +4,7 @@ description = "Screen capture and mouse/keyboard input for the clite-rust comput
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [features]
 default = []

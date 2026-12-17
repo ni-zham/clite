@@ -4,6 +4,7 @@ description = "Long-term memory for clite-rust: the vault (facts, episodes, less
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 clite-core.workspace = true

@@ -4,6 +4,7 @@ description = "Extensions for clite-rust: MCP client, plugins, shell hooks and t
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 clite-core.workspace = true

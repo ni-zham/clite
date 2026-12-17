@@ -18,7 +18,7 @@ cargo install --path crates/clite-cli      # memasang binary clite-rust ke ~/.ca
 alias clite-tui='clite --tui'
 ```
 
-Butuh Rust 1.88 atau lebih baru. Build rilis memakai LTO penuh (`cargo build --release`).
+Butuh Rust 1.97 atau lebih baru. Build rilis memakai LTO penuh (`cargo build --release`).
 
 ## Pakai
 

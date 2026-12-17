@@ -4,6 +4,7 @@ description = "Scheduled jobs, goals and the unattended scheduler for clite-rust
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 clite-core.workspace = true

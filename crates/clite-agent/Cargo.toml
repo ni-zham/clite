@@ -4,6 +4,7 @@ description = "Agent loop, context compression, delegation and the session runti
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 clite-core.workspace = true

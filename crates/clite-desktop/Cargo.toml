@@ -4,6 +4,7 @@ description = "Desktop app for clite-rust: starts `clite-rust serve` and shows i
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 # The window needs the system webview (WebKitGTK on Linux, WebView2 on Windows, WKWebView on
 # macOS), so it sits behind the `window` feature: `cargo test --workspace` builds and tests the
