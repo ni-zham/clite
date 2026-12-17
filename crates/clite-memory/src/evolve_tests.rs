@@ -33,6 +33,11 @@ fn a_variant_cannot_touch_safety_settings_or_leave_its_ranges() {
     let four: Vec<Value> =
         (0..4).map(|i| json!({"name": format!("skill-{i}"), "description": "d", "body": "b"})).collect();
     assert!(variant(json!({"skills": four})).unwrap_err().contains("at most 3"));
+    // A skill must also pass the skill bundle scanner: a SKILL.md that is not text is refused.
+    let err = variant(json!({"skills": [{"name": "nul-skill", "description": "Clean up logs",
+                                         "body": "Remove old logs.\u{0}"}]}))
+    .unwrap_err();
+    assert_eq!(err, "skill nul-skill was rejected by the skill scanner");
     assert!(variant(json!("nope")).unwrap_err().contains("JSON object"));
     assert!(
         variant(json!({"prompt_append": "x".repeat(MAX_PROMPT_CHARS + 1)})).unwrap_err().contains("longer")

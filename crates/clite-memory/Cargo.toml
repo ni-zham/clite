@@ -10,6 +10,7 @@ clite-core.workspace = true
 clite-state.workspace = true
 clite-providers.workspace = true
 clite-cron.workspace = true
+clite-ext.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

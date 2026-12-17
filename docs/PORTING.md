@@ -258,8 +258,9 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       `evolve run|list|show|promote|rollback`; suite `core` dan `injection` ikut binary, percobaan eval
       di home dan workspace sementara, arsip `evolve/archive.json`, promosi hanya lewat gerbang)
 - [ ] Tidak diport: `evals/evolve_code.py` (`evolve code|export`, agent menambal kodenya sendiri di
-      worktree) kecuali pemilik minta. Skill dari varian evolve baru diperiksa pemindai ancaman; pemindai
-      bundel skill menyusul setelah ditumpuk dengan `fase-6b-skill-hub`
+      worktree) kecuali pemilik minta.
+- [x] Backlog 12a: skill dari varian evolve diperiksa pemindai ancaman lalu pemindai bundel skill
+      `clite-ext` (`SKILL.md` seperti yang akan ditulis; ditolak bila `blocked`), sama dengan Python
 
 ### Fase 9: media
 - [x] Browser, vision, pembuat gambar, TTS/STT; ACP

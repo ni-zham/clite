@@ -8,7 +8,7 @@
 //!   tuning knobs ([`TUNABLE`]), each with a type and a range; extra instructions for
 //!   unattended runs (`platform_hints.cron.append`); up to three new skills. No key that
 //!   decides what the agent is *allowed* to do ([`LOCKED_SETTINGS`]) can appear. Every text
-//!   passes the threat scan.
+//!   passes the threat scan; skills also pass the skill bundle scanner of `clite-ext`.
 //! * **How a variant is judged**: the suite runs with the variant applied to each attempt's
 //!   throwaway home, so the user's setup is never touched during the search. Scores, cost and
 //!   lineage go to `<home>/evolve/archive.json`.
@@ -194,6 +194,16 @@ fn scan(text: &str, place: &str) -> Result<(), EvalError> {
     }
 }
 
+/// A new skill goes through the same scanner as a skill installed from outside: its
+/// `SKILL.md`, as it would be written, must not be blocked.
+fn scan_bundle(skill: &Skill) -> Result<(), EvalError> {
+    let files = std::collections::BTreeMap::from([("SKILL.md".to_string(), skill_text(skill).into_bytes())]);
+    if clite_ext::skills::scanner::scan_bundle(&files).blocked() {
+        return eerr(format!("skill {} was rejected by the skill scanner", skill.name));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Skill {
     pub name: String,
@@ -261,7 +271,9 @@ impl Variant {
                 ));
             }
             scan(&format!("{body}\n{description}"), &format!("skill {name}"))?;
-            skills.push(Skill { name, description, body });
+            let skill = Skill { name, description, body };
+            scan_bundle(&skill)?;
+            skills.push(skill);
         }
         if skills.len() > MAX_SKILLS {
             return eerr(format!("at most {MAX_SKILLS} skills per variant"));

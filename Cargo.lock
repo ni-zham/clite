@@ -784,6 +784,7 @@ dependencies = [
  "chrono",
  "clite-core",
  "clite-cron",
+ "clite-ext",
  "clite-providers",
  "clite-state",
  "once_cell",
