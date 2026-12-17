@@ -158,11 +158,12 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       `clite-rust rpc` (stdio)
 - [x] Crate `clite-server` (axum): WebSocket RPC, token (`serve token create`), cek Host/Origin,
       batas pesan, API kompatibel OpenAI, webhook, audit, TLS (`--tls-cert`/`--tls-key`)
-- [x] `clite-rust serve` dan `clite-rust dashboard` menyajikan build dashboard web
-      (`server.dashboard_dir`, bawaan `<home>/dashboard`)
+- [x] `clite-rust serve` dan `clite-rust dashboard` menyajikan build dashboard web (tertanam di
+      binary sejak fase 11; folder `server.dashboard_dir`, `dashboard/` di samping binary, atau
+      `<home>/dashboard` menggantikannya bila berisi `index.html`)
 - [x] Uji silang: TUI Node (mode plain) ke `clite-rust rpc`; dashboard web dan klien WebSocket ke
       `clite-rust serve` lewat TLS
-- [ ] Uji silang Android ke server Rust (butuh perangkat; dicoba di fase aplikasi)
+- [ ] Uji silang Android ke server Rust (butuh perangkat; lihat fase 11: belum diuji di perangkat)
 - Menunggu fase berikutnya: daftar halaman plugin (fase 6), cron di RPC (fase 5), webhook
   Telegram/WhatsApp dan pengiriman jawaban webhook ke channel (fase 4)
 
@@ -271,9 +272,40 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 - [ ] Computer use
 
 ### Fase 11: aplikasi
-- [ ] Cangkang desktop Rust (pengganti Electron) yang menjalankan `serve` dan membuka dashboard
-- [ ] Restyle dashboard web tanpa gaya "AI"
-- [ ] Android diuji ke server Rust; paket rilis Linux, Windows, macOS
+- [x] Tes kontrak `crates/clite-rpc/tests/contract.rs`: membaca salinan utuh
+      `contracts.generated.ts` (`tests/fixtures/`), memastikan 53/53 method punya handler (bukan
+      stub), 14/14 event dan 2/2 request server dikirim dari kode server, dan hasil method serta
+      payload event dari giliran nyata (provider mock) cocok dengan field dan tipe di kontrak.
+      `plugins.list`, `plugins.set_enabled`, `hooks.status`, `mcp.status` kini membaca
+      `clite-ext` (sebelumnya daftar kosong/stub)
+- [x] Dashboard web: build siap pakai dari `src/clite/server/static` mirror (Vite 5.4.21) disalin ke
+      `crates/clite-server/static/` dan ditanam dengan `include_dir`; tidak memuat rahasia, pelacak,
+      atau alamat luar (dijaga tes). Paletnya sudah netral hangat dengan aksen teal, tanpa gradien
+- [x] Cangkang desktop `crates/clite-desktop` (wry + tao; Electron tidak diport): menjalankan
+      `clite-rust serve --host 127.0.0.1 --port 0` dengan token sekali pakai lewat environment,
+      membaca `CLITE_BACKEND_READY`, membuka `http://127.0.0.1:<port>/#token=...`; tautan luar ke
+      browser sistem, skema lain ditolak; menutup jendela, Ctrl-C, atau SIGTERM menghentikan server.
+      Jendela di balik fitur `window` (`cargo build -p clite-desktop --features window`), jadi
+      `cargo test --workspace` tidak butuh pustaka webview. Diuji di Linux (WebKitGTK 2.52, Xvfb):
+      dashboard termuat, prompt ke provider mock dijawab (`docs/img/desktop-mock-chat.png`).
+      Windows dan macOS belum dibangun. Belum ada ikon jendela, menu, dan pemilih profil di awal
+      (pakai `--profile`)
+- [x] Android `apps/android` disalin (tanpa keystore, kunci, atau `google-services.json`; tidak ada
+      di mirror). Protokolnya sudah sama dengan server Rust (`/api/ws`, `Authorization: Bearer`,
+      tanpa Origin), jadi hanya README dan `scripts/smoke_backend.py` yang diarahkan ke
+      `clite-rust serve`; warna biru diganti palet dashboard
+- [ ] Android **belum diuji di perangkat** maupun emulator, dan `./gradlew` belum pernah jalan di
+      sini (tanpa Android SDK; unduhan Gradle diblokir jaringan). Harness smoke sudah dicoba sampai
+      server Rust siap. `gradle-wrapper.jar` disalin apa adanya dari mirror (sha256 `2db75c40...`),
+      belum dicocokkan dengan checksum resmi Gradle
+- [x] `scripts/package.sh`: arsip per target (Linux/macOS tar.gz, Windows zip) berisi `clite-rust`,
+      `clite-desktop` (host saja), README, PORTING, plus `SHA256SUMS`; tanpa tanda tangan, tanpa
+      unggah. Di mesin ini hanya `x86_64-unknown-linux-gnu` yang terbangun; Windows (MinGW) dan
+      macOS (osxcross/zigbuild) dilewati karena toolchain-nya tidak ada
+- [ ] Restyle dashboard web dari sumber `apps/web`: menunggu persetujuan pemilik untuk
+      `npm install` (Vite/React). Sampai itu, yang disajikan adalah build mirror apa adanya
+- [ ] Halaman dashboard milik plugin (`/api/plugin-pages`, listener terpisah di Python) masih
+      daftar kosong
 
 ## Cara memeriksa
 
