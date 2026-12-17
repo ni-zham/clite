@@ -265,6 +265,13 @@ impl Agent {
                 if memory.active() && !existing.contains("memory") {
                     tools.push(Arc::new(crate::tools::MemoryTool { manager: memory.clone() }));
                 }
+                if memory.vault_enabled() && !existing.contains("recall") {
+                    tools.push(Arc::new(crate::tools::RecallTool::new(
+                        memory.clone(),
+                        &setup.paths,
+                        &setup.config,
+                    )));
+                }
                 if let Some(store) = &setup.store
                     && !existing.contains("session_search")
                 {
@@ -1279,6 +1286,7 @@ impl Agent {
             }
             None => st.partial_text.clone(),
         };
+        self.memory.after_turn(user_text, &final_text);
         crate::ext::fire(
             &self.setup.paths.home,
             "post_llm_call",
