@@ -166,8 +166,8 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
 - [x] Uji silang: TUI Node (mode plain) ke `clite-rust rpc`; dashboard web dan klien WebSocket ke
       `clite-rust serve` lewat TLS
 - [ ] Uji silang Android ke server Rust (butuh perangkat; lihat fase 11: belum diuji di perangkat)
-- Menunggu fase berikutnya: daftar halaman plugin (fase 6), cron di RPC (fase 5), webhook
-  Telegram/WhatsApp dan pengiriman jawaban webhook ke channel (fase 4)
+- Menunggu fase berikutnya: cron di RPC (fase 5), webhook Telegram/WhatsApp dan pengiriman
+  jawaban webhook ke channel (fase 4). Daftar halaman plugin sudah ada (lihat fase 11)
 
 ### Fase 4: gateway pesan
 - [x] Crate `clite-gateway`: runner (sesi per chat, antrean dan mode sibuk, `/new`, `/approve`,
@@ -311,9 +311,15 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       - Setiap input lewat gate (`gate::check_input_action`, kunci `computer_input`): `plan` menolak,
         `normal`/`accept-edits` bertanya (sekali / sesi / tolak; "selalu" tidak ditawarkan), `auto`
         juga bertanya ke pengguna dan tidak menyerahkannya ke model pemeriksa, `bypass` tidak bertanya.
-      - `type` ditolak bila fokus ada di kolom kata sandi: dari API aksesibilitas bila backend bisa
-        membacanya (belum ada backend native yang membacanya), atau dari jendela yang terfokus (judul/aplikasi
-        seperti pinentry, polkit, keyring, "password"). Diperiksa sebelum bertanya dan lagi sesudah disetujui.
+      - `type` ditolak bila fokus ada di kolom kata sandi: dari API aksesibilitas (`clite-computer/src/a11y.rs`:
+        AT-SPI lewat D-Bus di Linux, peran `PASSWORD_TEXT` pada node berstatus FOCUSED di jendela ACTIVE,
+        paling banyak 4000 node, tanpa masuk ke daftar MANAGES_DESCENDANTS; UI Automation
+        `CurrentIsPassword` di Windows; subrole `AXSecureTextField` di macOS, butuh izin Accessibility),
+        tiap probe di thread sendiri dengan batas 400 ms; bila platform tidak bisa menjawab, dari jendela
+        yang terfokus (judul/aplikasi seperti pinentry, polkit, keyring, "password"). Diperiksa sebelum
+        bertanya dan lagi sesudah disetujui. Pencarian AT-SPI diuji pada pohon tiruan; tes `#[ignore]`
+        `real_atspi_answers_within_the_timeout` butuh sesi dengan bus aksesibilitas (di mesin uji tidak ada
+        `at-spi-bus-launcher`, jadi belum dijalankan). Windows dan macOS hanya lolos clippy lintas target
       - Sesi selain `cli`, `tui`, `desktop` (Telegram, Discord, Slack, WhatsApp, cron, api, web ...) hanya
         boleh melihat; input ditolak kecuali `tools.computer.allow_remote: true` (gate tetap bertanya).
       - Config: `tools.computer.enabled` (false), `tools.computer.allow_remote` (false),
@@ -331,8 +337,7 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
         hanya lolos `cargo clippy --target x86_64-pc-windows-gnu|x86_64-apple-darwin` untuk
         `clite-computer`); posisi pointer setelah `move` belum terverifikasi karena Xvfb di mesin uji tidak
         menggerakkan pointernya (xdotool juga tidak).
-- [ ] Computer use: deteksi kolom kata sandi lewat aksesibilitas (AT-SPI, UI Automation, AX) belum ada;
-      hanya monitor utama; gambar dikirim sebagai file untuk `vision_analyze`, belum sebagai lampiran
+- [ ] Computer use: hanya monitor utama; gambar dikirim sebagai file untuk `vision_analyze`, belum sebagai lampiran
       hasil tool
 
 ### Fase 11: aplikasi
@@ -352,8 +357,15 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       Jendela di balik fitur `window` (`cargo build -p clite-desktop --features window`), jadi
       `cargo test --workspace` tidak butuh pustaka webview. Diuji di Linux (WebKitGTK 2.52, Xvfb):
       dashboard termuat, prompt ke provider mock dijawab (`docs/img/desktop-mock-chat.png`).
-      Windows dan macOS belum dibangun. Belum ada ikon jendela, menu, dan pemilih profil di awal
-      (pakai `--profile`)
+      Windows dan macOS belum dibangun. Belum ada pemilih profil di awal (pakai `--profile`)
+- [x] Ikon dan menu desktop: ikon asli (huruf "C-" teal `#0b6e69` di persegi membulat netral hangat,
+      datar, tanpa gradien) di `crates/clite-desktop/assets/icon.svg` plus PNG 16-512; `src/icon.rs`
+      menggambar bentuk yang sama untuk ikon jendela dan tes memastikan PNG yang di-commit sama persis.
+      Menu seperti `apps/desktop/src/menu.ts` (File, Edit, View, Window, Help; menu aplikasi di macOS)
+      lewat `muda`: salin/tempel/undo milik platform, sisanya ditangani aplikasi (Quit selalu
+      menghentikan server dulu, zoom bertingkat 20 % seperti Chromium, layar penuh, Help membuka README
+      di browser). Developer Tools hanya di build debug. Electron tidak punya tray, jadi ini juga tidak.
+      Diuji di Xvfb: menu tampil, zoom, Ctrl+0, Ctrl+Q menghentikan server, Help ke browser
 - [x] Android `apps/android` disalin (tanpa keystore, kunci, atau `google-services.json`; tidak ada
       di mirror). Protokolnya sudah sama dengan server Rust (`/api/ws`, `Authorization: Bearer`,
       tanpa Origin), jadi hanya README dan `scripts/smoke_backend.py` yang diarahkan ke
@@ -380,8 +392,16 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       ikut disamakan. Tangkapan layar: `docs/img/dashboard-light.png`, `docs/img/dashboard-dark.png`.
       Membangun ulang dashboard (Node 22+): `npm ci && npm run build --workspace apps/web`; tes web:
       `npm test --workspaces`
-- [ ] Halaman dashboard milik plugin (`/api/plugin-pages`, listener terpisah di Python) masih
-      daftar kosong
+- [x] Halaman dashboard milik plugin: `clite-ext/src/plugins/pages.rs` (manifest `dashboard:`,
+      hanya plugin yang loaded, `resolve_asset` menolak `..`, symlink keluar, dotfile, dan sufiks selain
+      aset web; plugin yang hanya membawa halaman kini loaded walau ada kode Python di sebelahnya) dan
+      `clite-server/src/plugin_pages.rs`: listener kedua di host yang sama, port sendiri (origin
+      lain, jadi WebSocket dashboard menolaknya), tanpa token, semua penolakan 404 yang sama. Dimulai saat
+      `serve` bila ada halaman, atau saat `/api/plugin-pages` diminta setelah plugin diaktifkan (Python
+      perlu restart). Dashboard web tidak berubah (frame sandbox tanpa `allow-same-origin`). Cangkang desktop
+      mengizinkan origin halaman plugin di frame (navigasi webview tidak membedakan frame dari jendela).
+      Listener halaman selalu HTTP, juga di bawah `serve --tls-cert` (sama dengan Python). Tangkapan
+      layar: `docs/img/desktop-plugin-page.png`
 
 ## Cara memeriksa
 
