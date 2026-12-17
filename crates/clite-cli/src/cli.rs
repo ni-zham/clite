@@ -158,6 +158,16 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<crate::memory::MemoryAction>,
     },
+    /// Measure the agent on checked tasks, and the offline memory benchmarks.
+    Eval {
+        #[command(subcommand)]
+        action: Option<crate::evals::EvalAction>,
+    },
+    /// Improve the harness settings, measured on evals; applied only by `evolve promote`.
+    Evolve {
+        #[command(subcommand)]
+        action: Option<crate::evals::EvolveAction>,
+    },
     /// Show usage analytics, tokens and costs.
     Insights {
         /// Number of days to analyze (0: all time).

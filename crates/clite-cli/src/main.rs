@@ -4,6 +4,7 @@ mod auth;
 mod cli;
 mod commands;
 mod cron;
+mod evals;
 mod ext;
 mod gateway;
 mod hosts;
@@ -132,6 +133,8 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(Command::Skills { action }) => Ok(ext::skills(&paths, &config, &global, action)),
         Some(Command::Memory { action }) => Ok(memory::command(&paths, &config, action).await),
         Some(Command::Insights { days, json }) => Ok(memory::insights(&paths, days, json)),
+        Some(Command::Eval { action }) => Ok(evals::eval(&paths, &global, action).await),
+        Some(Command::Evolve { action }) => Ok(evals::evolve(&paths, &config, &global, action).await),
         Some(Command::Doctor) | Some(Command::Config { .. }) => unreachable!("handled above"),
     }
 }

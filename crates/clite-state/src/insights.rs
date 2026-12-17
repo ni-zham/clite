@@ -64,7 +64,7 @@ pub struct Insights {
     pub tokens: Tokens,
     pub cost: Cost,
     pub models: Vec<ModelUsage>,
-    /// Root sessions per platform (source), most first.
+    /// Root sessions per platform (source), by name.
     pub platforms: Vec<(String, u64)>,
     pub tools: Vec<ToolUsage>,
     pub daily: Vec<DayUsage>,
@@ -93,7 +93,8 @@ fn collect(conn: &Connection, days: i64, cutoff: f64) -> Result<Insights> {
         )?
         .query_map([cutoff], |r| Ok((r.get::<_, String>(0)?, n(r.get(1)?))))?
         .collect::<rusqlite::Result<_>>()?;
-    platforms.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    // In the order SQLite groups them (by source), as the Python build lists them.
+    platforms.sort_by(|a, b| a.0.cmp(&b.0));
     let subagents: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sessions WHERE created_at >= ?1 AND parent_id IS NOT NULL",
         [cutoff],
@@ -317,6 +318,16 @@ mod tests {
         let json = insights_json(&data);
         assert_eq!(json["platforms"]["cli"], 1);
         assert_eq!(json["tokens"]["total"], 1215);
+    }
+
+    #[test]
+    fn platforms_are_listed_by_name_like_the_python_build() {
+        let db = SessionDb::open_in_memory().unwrap();
+        db.create_session("t1", "telegram", "m", None).unwrap();
+        db.create_session("t2", "telegram", "m", None).unwrap();
+        db.create_session("c1", "cli", "m", None).unwrap();
+        let text = format_insights(&db.insights(30).unwrap());
+        assert!(text.contains("Sessions:     3 (cli: 1, telegram: 2)"), "{text}");
     }
 
     #[test]

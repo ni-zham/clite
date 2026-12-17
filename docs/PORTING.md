@@ -47,9 +47,9 @@ Status: **ada** (sudah di Rust), **sebagian**, **belum**.
 | `agent/` loop, turn, budget, review, verifier, title, todo | Loop agent, retry, fallback | `clite-agent` | ada |
 | `agent/context` | Kompresi konteks, hitung token | `clite-agent/compress.rs` | ada |
 | `agent/delegation` | Subagent (`delegate_task`) | `clite-agent/delegation.rs` | ada |
-| `agent/memory` vault, recall, konsolidasi, koreksi, konsep | Memori jangka panjang | `MEMORY.md`/`USER.md` saja | sebagian |
+| `agent/memory` vault, recall, konsolidasi, koreksi, konsep | Memori jangka panjang | `clite-memory` | ada |
 | `agent/prompt` | Prompt sistem, caching, file konteks | `clite-agent/prompt.rs` | ada |
-| `state/` db, search, insights | SQLite + FTS5 | `clite-state` | sebagian (insights belum) |
+| `state/` db, search, insights | SQLite + FTS5 | `clite-state` | ada |
 | `core/` config, profil, redaksi, integritas, constitution | Fondasi | `clite-core` | sebagian (profil, integritas belum) |
 | `runtime/` session, slash, batch, trajectory, home_channel | Orkestrasi sesi | `clite-agent/runtime.rs`, `slash.rs` | sebagian |
 
@@ -106,7 +106,7 @@ webhook.
 | `skills/` hub, curator, index, search | Pencarian dan pengelolaan skill | sebagian (list/view) |
 | Skill bawaan (`bundled/skills`, ~30) | Disalin apa adanya | belum |
 | `acp/` | Agent Client Protocol untuk editor | belum |
-| `evals/` | Eval dan evolve harness | belum |
+| `evals/` | Eval dan evolve harness | ada (`clite-memory`: `evals.rs`, `suite.rs`, `evolve.rs`; `evolve_code.py` tidak diport) |
 | `apps/web` | Dashboard React | dipakai ulang lewat server Rust |
 | `apps/desktop` | Electron | diganti cangkang Rust |
 | `apps/android` | Klien Java | dipakai ulang lewat server Rust |
@@ -217,7 +217,13 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       OAuth (PKCE, device code) dan `clite-rust auth login|status|logout`, Bedrock (SigV4, cocok
       dengan vektor uji AWS), Vertex (JWT service account), embeddings
 - [ ] Token OAuth belum didaftarkan ke redactor; biaya di daftar sesi RPC masih kosong
-- [ ] Vault memori, recall, konsolidasi; insights; eval dan evolve
+- [x] Vault memori, recall, konsolidasi; insights; eval dan evolve (`clite-memory`; `clite-rust memory`,
+      `insights`, `/insights`, `eval list|run|history|compare|retrieval|memory`,
+      `evolve run|list|show|promote|rollback`; suite `core` dan `injection` ikut binary, percobaan eval
+      di home dan workspace sementara, arsip `evolve/archive.json`, promosi hanya lewat gerbang)
+- [ ] Tidak diport: `evals/evolve_code.py` (`evolve code|export`, agent menambal kodenya sendiri di
+      worktree) kecuali pemilik minta. Skill dari varian evolve baru diperiksa pemindai ancaman; pemindai
+      bundel skill menyusul setelah ditumpuk dengan `fase-6b-skill-hub`
 
 ### Fase 9: media
 - [ ] Browser, vision, pembuat gambar, TTS/STT; ACP

@@ -268,7 +268,7 @@ fn tempfile_dir() -> Result<PathBuf, EvalError> {
 
 /// The report as `clite-rust eval memory` prints it.
 pub fn format_memory_report(report: &MemoryReport) -> String {
-    let pct = |v: f64| format!("{:.0}%", v * 100.0);
+    let pct = |v: f64| format!("{:5.1}%", v * 100.0);
     let mut lines =
         vec![format!("Memory over time: {}/{} ({})", report.passed, report.questions, pct(report.score))];
     for (kind, score) in &report.by_kind {
@@ -517,7 +517,7 @@ mod tests {
         assert_eq!(report.questions, 16);
         assert!(report.failures.is_empty(), "{}", format_memory_report(&report));
         assert_eq!(report.score, 1.0);
-        assert!(format_memory_report(&report).starts_with("Memory over time: 16/16 (100%)"));
+        assert!(format_memory_report(&report).starts_with("Memory over time: 16/16 (100.0%)"));
     }
 
     #[test]
@@ -574,6 +574,27 @@ mod tests {
         .unwrap();
         let report = run_memory_benchmark(None, Some(dir.path())).unwrap();
         assert_eq!((report.questions, report.passed), (2, 2), "{}", format_memory_report(&report));
+    }
+
+    #[test]
+    fn a_fact_offered_as_current_after_it_changed_is_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = dir.path().join("m.yaml");
+        std::fs::write(
+            &scenario,
+            "steps:\n  - at: 2026-01-01\n    facts:\n      - {op: add, ref: home, text: \"The user lives in Jakarta.\", origin: user_said}\n\
+             \x20 - at: 2026-02-01\n    facts:\n      - {op: add, text: \"The user lives in Bandung.\", origin: user_said}\n\
+             questions:\n  - {query: \"where do I live\", kind: update, expect: [Bandung], reject: [Jakarta]}\n\
+             \x20 - {query: \"what is my blood type\", kind: abstain}\n",
+        )
+        .unwrap();
+        let report = run_memory_benchmark(Some(&scenario), None).unwrap();
+        let kinds: Vec<&str> = report.failures.iter().map(|f| f.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["update"], "{}", format_memory_report(&report));
+        assert!(report.failures[0].why.contains("offered as current: Jakarta"));
+        let bundled = run_memory_benchmark(None, None).unwrap();
+        let kinds: Vec<&String> = bundled.by_kind.keys().collect();
+        assert_eq!(kinds, vec!["abstain", "ended", "multi_session", "origin", "temporal", "update"]);
     }
 
     #[test]
