@@ -51,6 +51,7 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(crate::media::speech::TextToSpeechTool),
         Arc::new(crate::media::image::ImageGenerateTool),
         Arc::new(crate::media::vision::VisionAnalyzeTool),
+        Arc::new(crate::media::browser::BrowserTool),
         Arc::new(crate::mikrotik::MikrotikTool),
         Arc::new(clite_cron::tool::CronjobTool),
         Arc::new(clite_cron::tool::AgentTaskTool),

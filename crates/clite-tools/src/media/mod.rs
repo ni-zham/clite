@@ -9,6 +9,7 @@
 //! order). Every endpoint can be pointed elsewhere with a `base_url` setting, which is also how
 //! the tests reach their local fakes.
 
+pub mod browser;
 pub mod image;
 pub mod speech;
 pub mod vision;

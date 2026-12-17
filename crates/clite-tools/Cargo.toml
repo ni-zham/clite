@@ -38,6 +38,8 @@ rustls-native-certs = "0.8"
 # approval gate (gate/): lookaround patterns, NFKC
 fancy-regex = "0.14"
 unicode-normalization = "0.1"
+# media/browser/: the Chrome DevTools Protocol over a WebSocket
+tokio-tungstenite.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

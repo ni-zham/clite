@@ -1,0 +1,16 @@
+{"id":1,"result":{"browserContextId":"fake-context-1"}}
+{"id":2,"result":{"targetId":"fake-target-1"}}
+{"method":"Target.attachedToTarget","params":{"sessionId":"fake-session-1","targetInfo":{"targetId":"fake-target-1","type":"page","url":"about:blank"},"waitingForDebugger":false}}
+{"id":3,"result":{"sessionId":"fake-session-1"}}
+{"id":4,"result":{},"sessionId":"fake-session-1"}
+{"id":5,"result":{},"sessionId":"fake-session-1"}
+{"method":"Fetch.requestPaused","params":{"requestId":"interception-1","request":{"url":"http://site.test/","method":"GET","headers":{}},"frameId":"frame-1","resourceType":"Document"},"sessionId":"fake-session-1"}
+{"id":6,"result":{"frameId":"frame-1","loaderId":"loader-1"},"sessionId":"fake-session-1"}
+{"method":"Page.loadEventFired","params":{"timestamp":1234.5},"sessionId":"fake-session-1"}
+{"id":7,"result":{"result":{"type":"string","value":"complete"}},"sessionId":"fake-session-1"}
+{"id":8,"result":{"result":{"type":"object","value":{"url":"http://site.test/","title":"Site","text":"Hello","elements":[{"ref":1,"tag":"a","type":"","label":"Home"}]}}},"sessionId":"fake-session-1"}
+{"id":9,"result":{"result":{"type":"object","subtype":"error"},"exceptionDetails":{"exceptionId":1,"text":"Uncaught","lineNumber":0,"columnNumber":0,"exception":{"type":"object","description":"ReferenceError: nope is not defined"}}},"sessionId":"fake-session-1"}
+{"id":10,"error":{"code":-32000,"message":"No target with given id found"}}
+{"id":11,"error":{"code":-32601}}
+not json at all
+{"jsonrpc":"2.0"}
