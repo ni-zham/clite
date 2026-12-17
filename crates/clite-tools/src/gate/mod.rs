@@ -1,6 +1,6 @@
 //! The approval gate (port of tools/approval.py, command_patterns.py, shell_reading.py,
-//! self_access.py, file_safety.py, python_reading.py). OWNER: gate subagent.
-//! Keep these public signatures; the tools subagent calls them.
+//! self_access.py, file_safety.py, python_reading.py). The tools call it through the public
+//! functions below.
 //!
 //! Order of checks, most absolute first:
 //!

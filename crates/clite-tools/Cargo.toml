@@ -1,10 +1,12 @@
 [package]
 name = "clite-tools"
-description = "Tools and the approval gate for clite-rust"
+description = "Built-in tools and the approval gate for clite-rust"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [features]
 default = []

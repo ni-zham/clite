@@ -1,4 +1,4 @@
-//! Tools and the approval gate. OWNER: tools subagents. Keep the public signatures below.
+//! Tools and the approval gate.
 //!
 //! Built-in tools (port of C-lite's `tools/builtin/*`): `read_file`, `write_file`, `patch`,
 //! `search_files`, `terminal`, `process`, `execute_code`, `todo`, `clarify`, `delegate_task`,

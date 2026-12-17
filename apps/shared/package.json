@@ -3,7 +3,7 @@
   "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "Protocol client shared by the terminal UI and the desktop app.",
+  "description": "JSON-RPC protocol client for the clite-rust dashboard.",
   "exports": {
     ".": "./src/index.ts"
   },
