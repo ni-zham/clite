@@ -13,6 +13,7 @@ pub mod presentation;
 pub mod prompt;
 pub mod reviewer;
 pub mod runtime;
+mod sampling;
 pub mod settings;
 pub mod slash;
 pub mod store;

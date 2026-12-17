@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use super::http::{DEFAULT_HTTP_TIMEOUT_SECONDS, HttpTransport, clip};
+use super::sampling::{self, SamplingSettings};
 use super::tool::{McpTool, ToolKind};
 use super::{McpPrompt, PROTOCOL_VERSION, py_str, tool_name, truthy};
 
@@ -41,14 +42,28 @@ type Reply = Arc<dyn Fn(Value) + Send + Sync>;
 /// State the transports' reader tasks share with the server.
 struct Shared {
     name: String,
+    home: PathBuf,
     pending: Pending,
     tools_changed: AtomicBool,
     resources_stale: AtomicBool,
+    sampling: SamplingSettings,
+    /// Sampling requests answered (or refused) on this connection.
+    sampling_used: AtomicU32,
+    /// Sampling requests being answered now: a request of ours that waits on the server is not
+    /// timed out while the server waits on us (the user may be reading an approval card).
+    sampling_in_flight: Arc<AtomicUsize>,
+    sampling_last: Mutex<Option<Instant>>,
 }
 
 impl Shared {
+    /// Whether a sampling request is being answered, or was answered within `window`.
+    fn sampling_busy(&self, window: Duration) -> bool {
+        self.sampling_in_flight.load(Ordering::SeqCst) > 0
+            || self.sampling_last.lock().unwrap().is_some_and(|at| at.elapsed() < window)
+    }
+
     /// A message from the server: a reply, a request, or a notification.
-    fn handle_incoming(&self, message: Value, reply: &Reply) {
+    fn handle_incoming(self: &Arc<Self>, message: Value, reply: &Reply) {
         if message.get("method").is_some() {
             self.handle_server_message(message, reply);
             return;
@@ -59,7 +74,7 @@ impl Shared {
         }
     }
 
-    fn handle_server_message(&self, message: Value, reply: &Reply) {
+    fn handle_server_message(self: &Arc<Self>, message: Value, reply: &Reply) {
         let method = message.get("method").map(py_str).unwrap_or_default();
         let Some(id) = message.get("id").cloned() else {
             if method == "notifications/tools/list_changed" {
@@ -76,6 +91,8 @@ impl Shared {
         };
         if method == "ping" {
             reply(json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+        } else if method == "sampling/createMessage" && self.sampling.enabled {
+            self.answer_sampling(id, message.get("params").cloned().unwrap_or_else(|| json!({})), reply);
         } else {
             // sampling, roots, elicitation: capabilities this client did not announce
             reply(json!({
@@ -84,6 +101,43 @@ impl Shared {
                 "error": {"code": -32601, "message": format!("{method} is not supported by this client")},
             }));
         }
+    }
+
+    /// Answer a sampling request in the background: the model call (and the user's approval)
+    /// must not hold up the reader, which also carries the replies we wait for.
+    fn answer_sampling(self: &Arc<Self>, id: Value, params: Value, reply: &Reply) {
+        let error = |code: i64, message: String| json!({"jsonrpc": "2.0", "id": id.clone(), "error": {"code": code, "message": message}});
+        if self.sampling_used.fetch_add(1, Ordering::SeqCst) >= self.sampling.max_requests {
+            reply(error(
+                -32603,
+                format!(
+                    "this client answers at most {} sampling requests per connection",
+                    self.sampling.max_requests
+                ),
+            ));
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            reply(error(-32603, "sampling is not available right now".into()));
+            return;
+        };
+        self.sampling_in_flight.fetch_add(1, Ordering::SeqCst);
+        let shared = self.clone();
+        let reply = reply.clone();
+        handle.spawn(async move {
+            let outcome =
+                sampling::create_message(&shared.home, &shared.name, &shared.sampling, &params).await;
+            *shared.sampling_last.lock().unwrap() = Some(Instant::now());
+            let answer = match outcome {
+                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                Err((code, message)) => {
+                    tracing::info!("mcp server {}: sampling request refused: {message}", shared.name);
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+                }
+            };
+            reply(answer);
+            shared.sampling_in_flight.fetch_sub(1, Ordering::SeqCst);
+        });
     }
 
     fn fail_pending(&self) {
@@ -304,9 +358,14 @@ impl McpServer {
             config: config.clone(),
             shared: Arc::new(Shared {
                 name: name.to_string(),
+                home: paths.home.clone(),
                 pending: Arc::default(),
                 tools_changed: AtomicBool::new(false),
                 resources_stale: AtomicBool::new(false),
+                sampling: SamplingSettings::from_spec(&spec),
+                sampling_used: AtomicU32::new(0),
+                sampling_in_flight: Arc::new(AtomicUsize::new(0)),
+                sampling_last: Mutex::new(None),
             }),
             transport: Mutex::new(None),
             next_id: AtomicI64::new(0),
@@ -354,7 +413,13 @@ impl McpServer {
     /// Connect, shake hands and read the tools, resources and prompts.
     pub async fn start(self: &Arc<Self>) -> Result<(), McpError> {
         let transport = if self.is_http() {
-            Transport::Http(HttpTransport::start(&self.name, &self.spec, &self.paths, self.timeout)?)
+            Transport::Http(HttpTransport::start(
+                &self.name,
+                &self.spec,
+                &self.paths,
+                self.timeout,
+                self.shared.sampling_in_flight.clone(),
+            )?)
         } else {
             Transport::Stdio(StdioTransport::start(self, self.shared.clone())?)
         };
@@ -364,7 +429,7 @@ impl McpServer {
                 "initialize",
                 json!({
                     "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {},
+                    "capabilities": self.client_capabilities(),
                     "clientInfo": {"name": "clite", "version": clite_core::VERSION},
                 }),
                 Some(STARTUP_TIMEOUT),
@@ -409,6 +474,16 @@ impl McpServer {
         self.shared.tools_changed.store(false, Ordering::SeqCst);
         self.shared.resources_stale.store(false, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// What this client offers the server: sampling, when it is enabled for the server.
+    pub fn client_capabilities(&self) -> Value {
+        if self.shared.sampling.enabled { json!({"sampling": {}}) } else { json!({}) }
+    }
+
+    /// The server's `sampling:` settings.
+    pub fn sampling_settings(&self) -> &SamplingSettings {
+        &self.shared.sampling
     }
 
     fn transport(&self) -> Option<Arc<Transport>> {
@@ -463,19 +538,19 @@ impl McpServer {
                 Err(e) => Err(McpError(format!("{e}{}", stdio.stderr_hint().await))),
             },
             Transport::Http(http) => {
-                if let Some(reply) = http.send(&message).await? {
-                    let transport = transport.clone();
-                    let reply_fn: Reply = Arc::new(move |answer: Value| {
-                        let transport = transport.clone();
-                        tokio::spawn(async move {
-                            if let Transport::Http(http) = transport.as_ref() {
-                                let _ = http.send(&answer).await;
-                            }
-                        });
+                let answer_transport = transport.clone();
+                let reply_fn: Reply = Arc::new(move |answer: Value| {
+                    let transport = answer_transport.clone();
+                    tokio::spawn(async move {
+                        if let Transport::Http(http) = transport.as_ref() {
+                            let _ = http.send(&answer, &|_| {}).await;
+                        }
                     });
-                    self.shared.handle_incoming(reply, &reply_fn);
-                }
-                Ok(())
+                });
+                let shared = self.shared.clone();
+                // Every message the reply carries (a stream may hold server requests before the
+                // answer) is handled as it arrives.
+                http.send(&message, &move |incoming| shared.handle_incoming(incoming, &reply_fn)).await
             }
         }
     }
@@ -502,16 +577,27 @@ impl McpServer {
         let wait = timeout.unwrap_or(self.timeout);
         let outcome = async {
             self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
-            match tokio::time::timeout(wait, rx).await {
-                Err(_) => Err(McpError(format!(
-                    "mcp server '{}' did not answer {method} within {:.0}s",
-                    self.name,
-                    wait.as_secs_f64()
-                ))),
-                Ok(Err(_)) => {
-                    Err(McpError(format!("mcp server '{}' exited{}", self.name, self.stderr_hint().await)))
+            let mut rx = rx;
+            loop {
+                match tokio::time::timeout(wait, &mut rx).await {
+                    // The server is waiting on a sampling answer of ours: keep waiting too.
+                    Err(_) if self.shared.sampling_busy(wait) => continue,
+                    Err(_) => {
+                        break Err(McpError(format!(
+                            "mcp server '{}' did not answer {method} within {:.0}s",
+                            self.name,
+                            wait.as_secs_f64()
+                        )));
+                    }
+                    Ok(Err(_)) => {
+                        break Err(McpError(format!(
+                            "mcp server '{}' exited{}",
+                            self.name,
+                            self.stderr_hint().await
+                        )));
+                    }
+                    Ok(Ok(message)) => break Ok(message),
                 }
-                Ok(Ok(message)) => Ok(message),
             }
         }
         .await;

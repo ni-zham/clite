@@ -242,7 +242,9 @@ impl Runtime {
         };
         let agent = runtime.make_agent(session_id, parts.route, parts.provider);
         *runtime.agent.write().unwrap() = agent;
-        Ok(Arc::new(runtime))
+        let runtime = Arc::new(runtime);
+        crate::sampling::register(&runtime);
+        Ok(runtime)
     }
 
     pub(crate) fn setup(&self) -> AgentSetup {

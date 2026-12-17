@@ -7,7 +7,8 @@
 //! * **Streamable HTTP**: JSON-RPC in POSTs to one URL, with an `Mcp-Session-Id` header.
 //!
 //! The protocol subset spoken is `initialize`, `tools/list`, `tools/call`, `resources/list`,
-//! `resources/read`, `prompts/list` and `prompts/get`.
+//! `resources/read`, `prompts/list` and `prompts/get`; from the server side `ping` and
+//! `sampling/createMessage` (see [`sampling`]) are answered.
 //!
 //! Each configured server becomes a toolset named `mcp-<server>`, with tools named
 //! `mcp_<server>_<tool>`. A server that declares resource capabilities also gets
@@ -31,11 +32,15 @@
 //!   remote:
 //!     url: https://mcp.example.com/mcp
 //!     headers: {Authorization: "Bearer ${REMOTE_MCP_TOKEN}"}
+//!     sampling: {enabled: true, require_approval: true, max_tokens: 4096}
 //! ```
+//!
+//! `sampling` is clite-rust's own addition (C-lite refuses sampling requests); see [`sampling`].
 
 mod client;
 mod http;
 mod manager;
+pub mod sampling;
 mod tool;
 
 pub use client::{McpError, McpServer, render_prompt_messages};
@@ -45,6 +50,7 @@ pub use manager::{
     mcp_prompt_error, mcp_servers_snapshot, mcp_tools, read_mcp_prompt, render_mcp_prompt, server,
     shutdown_mcp_servers, stop_servers,
 };
+pub use sampling::{SamplingHost, SamplingSettings, clear_sampling_host, set_sampling_host};
 pub use tool::McpTool;
 
 use serde_json::Value;
@@ -134,5 +140,7 @@ pub(crate) fn py_str(v: &Value) -> String {
     }
 }
 
+#[cfg(test)]
+mod sampling_tests;
 #[cfg(test)]
 mod tests;

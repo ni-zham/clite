@@ -3,14 +3,15 @@
 //! * the first `initialize` POST gets an `Mcp-Session-Id` response header, which every later
 //!   request echoes back;
 //! * a POST whose body is a request returns either a plain `application/json` body or a
-//!   `text/event-stream` whose first `data:` line holds the reply;
+//!   `text/event-stream`, read event by event as it arrives: the server may send requests of
+//!   its own (a ping, a sampling request) before the reply, and waits for their answers;
 //! * a POST whose body is only a notification is answered with `202 Accepted` and no body.
 //!
 //! `${NAME}` (or `$NAME`) in a header value is read from the environment or `.env`, and the
 //! resolved value is registered as a credential, so it is redacted from what the model reads.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clite_core::Paths;
@@ -91,7 +92,12 @@ pub(crate) struct HttpTransport {
     pub(crate) protocol_version: Mutex<Option<String>>,
     closed: AtomicBool,
     reachable: AtomicBool,
+    /// Sampling requests the client is answering: a stream that waits on one is not timed out.
+    sampling_in_flight: Arc<AtomicUsize>,
 }
+
+/// Receives each message a reply carries.
+pub(crate) type OnMessage<'a> = &'a (dyn Fn(Value) + Send + Sync);
 
 impl HttpTransport {
     pub(crate) fn start(
@@ -99,6 +105,7 @@ impl HttpTransport {
         spec: &Value,
         paths: &Paths,
         timeout: Duration,
+        sampling_in_flight: Arc<AtomicUsize>,
     ) -> Result<Self, McpError> {
         let url = spec.get("url").map(super::py_str).unwrap_or_default();
         let url = url.trim_end_matches('/').to_string();
@@ -119,16 +126,19 @@ impl HttpTransport {
             protocol_version: Mutex::new(None),
             closed: AtomicBool::new(false),
             reachable: AtomicBool::new(true),
+            sampling_in_flight,
         })
     }
 
-    /// Post one message; the reply object, or None for a notification (202, no body).
-    pub(crate) async fn send(&self, message: &Value) -> Result<Option<Value>, McpError> {
+    /// Post one message. Every message the reply carries (a JSON body, or each event of a
+    /// `text/event-stream`, read as it arrives) goes to `on_message`; a notification's 202
+    /// carries none.
+    pub(crate) async fn send(&self, message: &Value, on_message: OnMessage<'_>) -> Result<(), McpError> {
         let name = &self.name;
         if self.closed.load(Ordering::SeqCst) {
             return Err(McpError(format!("mcp server '{name}' is not connected")));
         }
-        let mut request = self.client.post(&self.url).timeout(self.timeout);
+        let mut request = self.client.post(&self.url);
         for (header, value) in build_headers(&self.paths, &self.spec, name, true)? {
             request = request.header(header, value);
         }
@@ -139,11 +149,15 @@ impl HttpTransport {
             request = request.header("mcp-protocol-version", version);
         }
         let body = serde_json::to_vec(message).unwrap_or_default();
-        let response = match request.body(body).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                self.reachable.store(false, Ordering::SeqCst);
-                return Err(McpError(format!("mcp server '{name}' is unreachable: {e}")));
+        let unreachable = |e: String| {
+            self.reachable.store(false, Ordering::SeqCst);
+            McpError(format!("mcp server '{name}' is unreachable: {e}"))
+        };
+        let mut response = match tokio::time::timeout(self.timeout, request.body(body).send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(unreachable(e.to_string())),
+            Err(_) => {
+                return Err(unreachable(format!("no answer within {:.0}s", self.timeout.as_secs_f64())));
             }
         };
         if let Some(id) = response.headers().get("mcp-session-id").and_then(|v| v.to_str().ok())
@@ -155,15 +169,18 @@ impl HttpTransport {
         // An answer of any status means the endpoint is up.
         self.reachable.store(true, Ordering::SeqCst);
         if status.as_u16() == 202 {
-            return Ok(None);
+            return Ok(());
         }
         let content_type =
             response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-        let raw = match response.text().await {
-            Ok(t) => t,
-            Err(e) => {
-                self.reachable.store(false, Ordering::SeqCst);
-                return Err(McpError(format!("mcp server '{name}' is unreachable: {e}")));
+        if status.is_success() && content_type.contains("text/event-stream") {
+            return self.read_stream(&mut response, on_message).await;
+        }
+        let raw = match tokio::time::timeout(self.timeout, response.text()).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => return Err(unreachable(e.to_string())),
+            Err(_) => {
+                return Err(unreachable(format!("no answer within {:.0}s", self.timeout.as_secs_f64())));
             }
         };
         if !status.is_success() {
@@ -178,40 +195,94 @@ impl HttpTransport {
             return Err(McpError(format!("mcp server '{name}' returned HTTP {code}{hint}")));
         }
         if raw.trim().is_empty() {
-            return Ok(None);
-        }
-        if content_type.contains("text/event-stream") {
-            return self.parse_sse(&raw);
+            return Ok(());
         }
         match serde_json::from_str::<Value>(&raw) {
-            Ok(v) if v.is_object() => Ok(Some(v)),
-            Ok(_) => Ok(None),
+            Ok(v) if v.is_object() => {
+                on_message(v);
+                Ok(())
+            }
+            Ok(Value::Array(batch)) => {
+                batch.into_iter().filter(Value::is_object).for_each(on_message);
+                Ok(())
+            }
+            Ok(_) => Ok(()),
             Err(_) => {
                 Err(McpError(format!("mcp server '{name}' sent a non-JSON reply: {}", clip(&raw, 200))))
             }
         }
     }
 
-    /// The first `data:` payload of an event-stream body.
-    fn parse_sse(&self, raw: &str) -> Result<Option<Value>, McpError> {
-        for line in raw.lines() {
-            let line = line.trim();
-            let Some(payload) = line.strip_prefix("data:") else { continue };
-            let payload = payload.trim();
-            if payload.is_empty() {
-                continue;
-            }
-            return match serde_json::from_str::<Value>(payload) {
-                Ok(v) if v.is_object() => Ok(Some(v)),
-                Ok(_) => Ok(None),
-                Err(_) => Err(McpError(format!(
-                    "mcp server '{}' sent a non-JSON event: {}",
-                    self.name,
-                    clip(payload, 200)
-                ))),
+    /// Read an event stream to its end, handing over each event's JSON as it completes. A
+    /// silence longer than the timeout ends it, unless the server is waiting on a sampling
+    /// answer of ours.
+    async fn read_stream(
+        &self,
+        response: &mut reqwest::Response,
+        on_message: OnMessage<'_>,
+    ) -> Result<(), McpError> {
+        let mut buffer = String::new();
+        let mut bytes: Vec<u8> = Vec::new();
+        loop {
+            let chunk = match tokio::time::timeout(self.timeout, response.chunk()).await {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    self.reachable.store(false, Ordering::SeqCst);
+                    return Err(McpError(format!("mcp server '{}' is unreachable: {e}", self.name)));
+                }
+                Err(_) if self.sampling_in_flight.load(Ordering::SeqCst) > 0 => continue,
+                Err(_) => {
+                    return Err(McpError(format!(
+                        "mcp server '{}' sent nothing for {:.0}s",
+                        self.name,
+                        self.timeout.as_secs_f64()
+                    )));
+                }
             };
+            bytes.extend_from_slice(&chunk);
+            // Keep an incomplete UTF-8 sequence for the next chunk.
+            let valid = match std::str::from_utf8(&bytes) {
+                Ok(_) => bytes.len(),
+                Err(e) => e.valid_up_to(),
+            };
+            buffer.push_str(&String::from_utf8_lossy(&bytes[..valid]));
+            bytes.drain(..valid);
+            while let Some((event, rest)) = split_event(&buffer) {
+                self.dispatch_event(&event, on_message)?;
+                buffer = rest;
+            }
         }
-        Ok(None)
+        if !buffer.trim().is_empty() {
+            self.dispatch_event(&buffer, on_message)?;
+        }
+        Ok(())
+    }
+
+    /// One event's `data:` lines, joined, as JSON.
+    fn dispatch_event(&self, event: &str, on_message: OnMessage<'_>) -> Result<(), McpError> {
+        let data: Vec<&str> = event
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|d| d.strip_prefix(' ').unwrap_or(d))
+            .collect();
+        let payload = data.join("\n");
+        let payload = payload.trim();
+        if payload.is_empty() {
+            return Ok(());
+        }
+        match serde_json::from_str::<Value>(payload) {
+            Ok(v) if v.is_object() => {
+                on_message(v);
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(_) => Err(McpError(format!(
+                "mcp server '{}' sent a non-JSON event: {}",
+                self.name,
+                clip(payload, 200)
+            ))),
+        }
     }
 
     pub(crate) fn close(&self) {
@@ -222,6 +293,13 @@ impl HttpTransport {
     pub(crate) fn is_alive(&self) -> bool {
         !self.closed.load(Ordering::SeqCst) && self.reachable.load(Ordering::SeqCst)
     }
+}
+
+/// The first complete event of an event-stream buffer and what follows it.
+fn split_event(buffer: &str) -> Option<(String, String)> {
+    let normalized = if buffer.contains('\r') { buffer.replace("\r\n", "\n") } else { buffer.to_string() };
+    let at = normalized.find("\n\n")?;
+    Some((normalized[..at].to_string(), normalized[at + 2..].to_string()))
 }
 
 pub(crate) fn clip(text: &str, max: usize) -> String {

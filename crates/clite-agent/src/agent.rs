@@ -1221,7 +1221,7 @@ impl Agent {
         })
     }
 
-    fn tool_context(&self, call_id: &str, cancel: &CancellationToken) -> ToolContext {
+    pub(crate) fn tool_context(&self, call_id: &str, cancel: &CancellationToken) -> ToolContext {
         let mode = self.mode();
         let max_depth =
             self.setup.config.get_u64("delegation.max_spawn_depth").filter(|v| *v > 0).unwrap_or(1) as u32;

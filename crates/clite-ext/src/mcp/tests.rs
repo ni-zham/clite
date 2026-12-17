@@ -86,11 +86,41 @@ fn fake_stdio_server_entry() {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     let mut ping_sent = false;
+    let mut sampling_offered = false;
+    let mut asks: std::collections::HashMap<String, Value> = Default::default();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let tool = message.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
+        if method == "initialize" {
+            sampling_offered = message.pointer("/params/capabilities/sampling").is_some();
+        }
+        if method == "tools/call" && tool == "ask" {
+            // Ask the client's model, then answer the call with what came back.
+            let call_id = message["id"].clone();
+            if !sampling_offered {
+                let text = "no sampling capability";
+                let answer = json!({"jsonrpc": "2.0", "id": call_id, "result": {"content": [{"type": "text", "text": text}]}});
+                writeln!(out, "{answer}").unwrap();
+                out.flush().unwrap();
+                continue;
+            }
+            let sample_id = format!("samp-{}", asks.len() + 1);
+            asks.insert(sample_id.clone(), call_id);
+            let args = message.pointer("/params/arguments").cloned().unwrap_or(json!({}));
+            writeln!(out, "{}", super::sampling_tests::sampling_request(&sample_id, &args)).unwrap();
+            out.flush().unwrap();
+            continue;
+        }
+        if method.is_empty()
+            && let Some(call_id) = message.get("id").and_then(Value::as_str).and_then(|id| asks.remove(id))
+        {
+            let answer = super::sampling_tests::call_answer(call_id, &message);
+            writeln!(out, "{answer}").unwrap();
+            out.flush().unwrap();
+            continue;
+        }
         if method == "tools/call" && tool == "crash" {
             eprintln!("fatal: crash requested");
             std::process::exit(3);
