@@ -3,6 +3,8 @@
 //! * [`SessionDb`]: sessions and their transcripts in SQLite (WAL, FTS5 search, numbered
 //!   migrations). Every multi-row write is one transaction that rolls back on any failure.
 //! * [`MemoryStore`]: the two bounded memory files, `MEMORY.md` and `USER.md`.
+//! * [`journal::Journal`]: an fsynced, append-only log of every session write, replayable
+//!   into the database after a crash.
 //!
 //! Ported from `clite/state/` and `clite/agent/memory/store.py`.
 
@@ -13,6 +15,7 @@ use clite_core::Usage;
 mod db;
 mod export;
 pub mod insights;
+pub mod journal;
 mod lock;
 pub use lock::FileLock;
 pub mod memory;

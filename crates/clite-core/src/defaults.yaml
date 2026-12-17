@@ -87,4 +87,8 @@ command_allowlist: []  # pattern keys approved with "always"
 sessions:
   auto_prune: false
   retention_days: 90
+journal:
+  enabled: true
+  fsync: true
+  keep_days: 30
 timezone: ""

@@ -8,6 +8,7 @@ mod evals;
 mod ext;
 mod gateway;
 mod hosts;
+mod journal;
 mod memory;
 mod repl;
 mod skills;
@@ -158,6 +159,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(Command::Hooks { action }) => ext::hooks(&paths, &config, action),
         Some(Command::Skills { action }) => Ok(skills::skills(&paths, &config, &global, action).await),
         Some(Command::Memory { action }) => Ok(memory::command(&paths, &config, action).await),
+        Some(Command::Journal { action }) => Ok(journal::command(&paths, &config, action)),
         Some(Command::Insights { days, json }) => Ok(memory::insights(&paths, days, json)),
         Some(Command::Eval { action }) => Ok(evals::eval(&paths, &global, action).await),
         Some(Command::Evolve { action }) => Ok(evals::evolve(&paths, &config, &global, action).await),

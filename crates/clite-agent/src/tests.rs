@@ -1826,3 +1826,41 @@ async fn no_consolidation_without_a_vault_or_when_switched_off() {
     let off = Arc::new(config("memory:\n  consolidation:\n    enabled: false\n"));
     assert!(!crate::consolidation::trigger(&h.paths, &off, crate::consolidation::Trigger::SessionStart));
 }
+
+#[tokio::test]
+async fn a_turn_is_written_to_the_durable_journal_before_the_store() {
+    let h = harness();
+    let journaled = crate::store::journaled(
+        h.store.clone() as Arc<dyn Store>,
+        &h.paths,
+        &config("journal:\n  fsync: true\n"),
+    );
+    let provider = Scripted::new(vec![Step::Reply(text("Hello there."))]);
+    let source = Arc::new(Source { providers: vec![("test".into(), provider.clone())], fallbacks: vec![] });
+    let mut setup = h.setup(config(QUIET), source);
+    setup.store = Some(journaled.clone());
+    let agent = Agent::new(setup, None, route("test"), provider);
+    assert!(agent.try_begin_turn());
+    let report = agent.run_turn(Message::user("say hello to the team"), EventSink::none()).await;
+    agent.end_turn();
+    assert!(report.completed, "{report:?}");
+
+    let journal = clite_state::journal::Journal::open(&h.paths.journal_dir(), true).unwrap();
+    let replayed = journal.replay(&agent.session_id).unwrap();
+    assert_eq!(replayed.damage, None);
+    assert_eq!(replayed.source, "cli");
+    assert_eq!(replayed.messages, h.store.load_messages(&agent.session_id).unwrap());
+    assert_eq!(replayed.title.as_deref(), Some(agent.title().as_str()));
+
+    // Deleting the session leaves no journal behind.
+    assert!(journaled.delete_session(&agent.session_id).unwrap());
+    assert!(journal.sessions().unwrap().is_empty());
+
+    // Switched off, the store is handed back as it is.
+    let plain = crate::store::journaled(
+        h.store.clone() as Arc<dyn Store>,
+        &h.paths,
+        &config("journal:\n  enabled: false\n"),
+    );
+    assert!(Arc::ptr_eq(&plain, &(h.store.clone() as Arc<dyn Store>)));
+}

@@ -160,6 +160,11 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<crate::memory::MemoryAction>,
     },
+    /// The durable session journal: list, show, verify, and restore after a crash.
+    Journal {
+        #[command(subcommand)]
+        action: Option<crate::journal::JournalAction>,
+    },
     /// Measure the agent on checked tasks, and the offline memory benchmarks.
     Eval {
         #[command(subcommand)]
