@@ -260,6 +260,13 @@ impl Agent {
         let reasoning = setup.config.get_str("agent.reasoning_effort");
         Arc::new_cyclic(|weak: &Weak<Agent>| {
             let mut tools = setup.tools.clone();
+            // `vision_analyze` needs this agent's model routes: the enabled stand-in is swapped
+            // for the working tool.
+            for tool in tools.iter_mut() {
+                if tool.name() == clite_tools::media::vision::NAME {
+                    *tool = Arc::new(crate::vision::AgentVisionTool { agent: weak.clone() });
+                }
+            }
             if setup.agent_tools {
                 let existing: HashSet<String> = tools.iter().map(|t| t.name().to_string()).collect();
                 if memory.active() && !existing.contains("memory") {

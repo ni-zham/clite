@@ -10,6 +10,7 @@ pub mod env;
 pub mod environments;
 pub mod gate;
 mod guard;
+pub mod media;
 pub mod mikrotik;
 pub mod patching;
 pub mod tools;
@@ -47,6 +48,9 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(skills::SkillViewTool),
         Arc::new(messaging::SendMessageTool),
         Arc::new(messaging::SendFileTool),
+        Arc::new(crate::media::speech::TextToSpeechTool),
+        Arc::new(crate::media::image::ImageGenerateTool),
+        Arc::new(crate::media::vision::VisionAnalyzeTool),
         Arc::new(crate::mikrotik::MikrotikTool),
         Arc::new(clite_cron::tool::CronjobTool),
         Arc::new(clite_cron::tool::AgentTaskTool),

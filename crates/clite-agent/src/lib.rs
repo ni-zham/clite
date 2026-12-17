@@ -18,6 +18,7 @@ pub mod slash;
 pub mod store;
 pub mod title;
 pub mod tools;
+pub mod vision;
 
 pub use agent::{Agent, AgentSetup, Compression, DefaultProviderSource, ProviderSource, TurnReport};
 pub use runtime::*;
