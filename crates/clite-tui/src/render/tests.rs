@@ -381,7 +381,7 @@ fn dump_screens() {
     agent(&mut a, AgentEvent::Delta { text: "## Summary\n\nThere are **three** files:\n\n- `a` — first\n- `b` — second\n\n```rust\nfn main() { println!(\"hi\"); }\n```\n\nSee [docs](https://example.com).".into() });
     finish(&mut a, "");
     typ(&mut a, "next question");
-    for (w, h) in [(90u16, 40u16), (34, 30)] {
+    for (w, h) in [(90u16, 40u16), (34, 30), (22, 20)] {
         println!("{}", "=".repeat(w as usize));
         for r in screen(&mut a, w, h) {
             println!("{r}");
@@ -454,4 +454,144 @@ fn subagent_panes_show_while_subagents_work() {
     finish(&mut a, "done");
     let s = joined(&screen(&mut a, 120, 40));
     assert!(!s.contains("╭─ 1 read the gate"), "{s}");
+}
+
+/// A short exchange: one user message, then a tool call and an answer.
+fn exchange(a: &mut App) {
+    typ(a, "list files");
+    key(a, Key::plain(KeyCode::Enter));
+    agent(
+        a,
+        AgentEvent::ToolStart {
+            call_id: "1".into(),
+            name: "terminal".into(),
+            args: json!({"command": "ls"}),
+        },
+    );
+    agent(
+        a,
+        AgentEvent::ToolComplete {
+            call_id: "1".into(),
+            name: "terminal".into(),
+            args: json!({"command": "ls"}),
+            result: json!({"output": "a\nb", "exit_code": 0}).to_string(),
+            seconds: 0.1,
+        },
+    );
+    agent(
+        a,
+        AgentEvent::Delta {
+            text: "There are two files, and the second one is the longer of the pair.".into(),
+        },
+    );
+    finish(a, "There are two files, and the second one is the longer of the pair.");
+}
+
+#[test]
+fn each_message_sits_in_its_own_frame() {
+    let mut a = app();
+    exchange(&mut a);
+    let w = 60u16;
+    let rows = screen(&mut a, w, 40);
+    let s = joined(&rows);
+    let you = rows.iter().position(|r| r.starts_with("╭─ you ")).expect("user frame");
+    let agent = rows.iter().position(|r| r.starts_with("╭─ clite ")).expect("agent frame");
+    assert!(you < agent, "{s}");
+    assert!(rows[you + 1].starts_with("│ ❯ list files"), "{s}");
+    assert!(rows[you + 2].starts_with('╰'), "{s}");
+    // The tool call and the answer share the agent's one frame.
+    assert_eq!(s.matches("╭─ clite").count(), 1, "{s}");
+    let end = rows[agent..].iter().position(|r| r.starts_with('╰')).unwrap() + agent;
+    let inside = joined(&rows[agent..end]);
+    assert!(inside.contains("terminal(ls)") && inside.contains("● There are two files"), "{s}");
+    // Every framed row is closed on the right edge, and the answer wraps inside the frame.
+    for r in &rows[agent..=end] {
+        assert_eq!(width(r), w as usize, "{r:?}");
+        assert!(r.ends_with('│') || r.ends_with('╮') || r.ends_with('╯'), "{r:?}");
+    }
+    // Frames stand a row apart.
+    assert_eq!(rows[you + 3], "", "{s}");
+}
+
+#[test]
+fn a_second_message_opens_a_new_frame() {
+    let mut a = app();
+    exchange(&mut a);
+    typ(&mut a, "and the third?");
+    key(&mut a, Key::plain(KeyCode::Enter));
+    agent(&mut a, AgentEvent::Delta { text: "There is none.".into() });
+    let s = joined(&screen(&mut a, 60, 60));
+    assert_eq!(s.matches("╭─ you").count(), 2, "{s}");
+    assert_eq!(s.matches("╭─ clite").count(), 2, "{s}");
+    // While the answer streams its frame is already closed below it.
+    let last = s.rfind("There is none.").unwrap();
+    assert!(s[last..].contains('╯'), "{s}");
+}
+
+#[test]
+fn frames_follow_a_resize_and_drop_when_too_narrow() {
+    let mut a = app();
+    exchange(&mut a);
+    for w in [80u16, 40, 24] {
+        let rows = screen(&mut a, w, 40);
+        let top = rows.iter().find(|r| r.starts_with("╭─ clite")).unwrap_or_else(|| panic!("{w}: {rows:#?}"));
+        assert_eq!(width(top), w as usize, "{w}");
+        assert!(rows.iter().all(|r| width(r) <= w as usize), "{w}: {rows:#?}");
+    }
+    let rows = screen(&mut a, 20, 40);
+    let s = joined(&rows);
+    assert!(!s.contains("╭─ you") && !s.contains("╭─ clite"), "{s}");
+    assert!(rows.iter().any(|r| r.starts_with("❯ list files")), "{s}");
+}
+
+#[test]
+fn user_and_agent_frames_differ_in_colour() {
+    let mut a = app();
+    exchange(&mut a);
+    let theme = Theme::default_dark();
+    let mut term = Terminal::new(TestBackend::new(60, 40)).unwrap();
+    let mut renderer = Renderer::new();
+    for _ in 0..2 {
+        let mut report = DrawReport::default();
+        term.draw(|f| report = renderer.draw(f, &a, &theme)).unwrap();
+        a.note_metrics(report.metrics);
+    }
+    let buf = term.backend().buffer().clone();
+    let row = |prefix: &str| {
+        (0..40u16)
+            .find(|&y| {
+                (0..60u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().starts_with(prefix)
+            })
+            .unwrap()
+    };
+    let you = buf[(0, row("╭─ you"))].fg;
+    let clite = buf[(0, row("╭─ clite"))].fg;
+    assert_eq!(you, theme.frame_user.fg.unwrap());
+    assert_eq!(clite, theme.frame_agent.fg.unwrap());
+    assert_ne!(you, clite);
+}
+
+#[test]
+fn scrolling_up_keeps_the_frames_whole() {
+    let mut a = app();
+    for _ in 0..4 {
+        exchange(&mut a);
+    }
+    let rows = screen(&mut a, 50, 20);
+    assert!(rows.iter().all(|r| width(r) <= 50));
+    a.scroll_up(7);
+    let rows = screen(&mut a, 50, 20);
+    let s = joined(&rows);
+    assert!(s.contains("╭─") || s.contains('│'), "{s}");
+    assert!(rows.iter().all(|r| width(r) <= 50), "{s}");
+}
+
+#[test]
+fn slash_output_is_not_framed_as_anyone() {
+    use crate::app::transcript::ItemKind;
+    let system =
+        ItemKind::System { title: "t".into(), body: "b".into(), level: crate::app::transcript::Level::Info };
+    assert_eq!(speaker(&system), None);
+    assert_eq!(speaker(&ItemKind::User("hi".into())), Some(Speaker::User));
+    assert_eq!(speaker(&ItemKind::Error("boom".into())), Some(Speaker::Agent));
 }

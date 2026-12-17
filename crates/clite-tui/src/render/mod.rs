@@ -5,6 +5,10 @@
 //! the spinner line while a turn runs, the subagent panes while subagents work, and the
 //! transcript viewport filling the rest. The
 //! welcome box is the transcript's first item, so it scrolls away like everything else.
+//!
+//! Each of the user's messages sits in a frame of its own, and each of the agent's replies
+//! (its answer, tool calls and notices, up to the next message) in one frame of a second
+//! colour, so it reads at a glance who said what.
 
 pub mod chrome;
 pub mod items;
@@ -17,6 +21,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 
+use crate::app::transcript::ItemKind;
 use crate::app::{App, Metrics, Scroll};
 use crate::text::WLine;
 use crate::theme::Theme;
@@ -143,33 +148,70 @@ impl Renderer {
         links: &mut Vec<PlacedLink>,
     ) -> Metrics {
         let w = view.width as usize;
-        let ctx =
-            ItemCtx { width: w, show_reasoning: app.ui.show_reasoning, frame: chrome::spinner_frame(app) };
+        let framed = w >= FRAME_MIN_WIDTH;
+        // Inside a frame the text gets the width between "│ " and " │".
+        let inner = if framed { w - FRAME_INSET } else { w };
+        let ctx = ItemCtx {
+            width: inner,
+            show_reasoning: app.ui.show_reasoning,
+            frame: chrome::spinner_frame(app),
+        };
         let welcome = chrome::welcome_rows(app, w, theme);
-        // Collect references to every row; the rows themselves stay in the cache.
         let items = app.transcript.items();
         // First make sure every item is cached (mutable pass), then borrow them all.
         for item in items {
             let _ = self.items.lines(item, ctx, theme);
         }
-        let blank = WLine::blank();
-        let mut rows: Vec<&WLine> = Vec::with_capacity(256);
-        rows.extend(welcome.iter());
-        let mut prev: Option<&crate::app::transcript::ItemKind> = None;
+        let mut rows: Vec<Row> = Vec::with_capacity(256);
+        rows.extend(welcome.iter().map(Row::Full));
+        let mut prev: Option<&ItemKind> = None;
+        // The speaker whose frame is open.
+        let mut open: Option<Speaker> = None;
         for item in items {
             let lines = self.items.peek(item.id);
             if lines.is_empty() {
                 continue;
             }
+            let who = if framed { speaker(&item.kind) } else { None };
+            // A user message always gets a frame of its own; an agent's items share one
+            // frame until someone else speaks.
+            let joins = matches!((open, who), (Some(Speaker::Agent), Some(Speaker::Agent)));
+            if !joins && let Some(s) = open.take() {
+                rows.push(Row::Bottom(s));
+            }
+            // Frames always stand a row apart; inside one, items keep their usual spacing.
             let gap = match prev {
                 None => true,
-                Some(p) => gap_between(p, &item.kind),
+                Some(p) => matches!(rows.last(), Some(Row::Bottom(_))) || gap_between(p, &item.kind),
             };
-            if gap {
-                rows.push(&blank);
+            match who {
+                Some(s) if joins => {
+                    if gap {
+                        rows.push(Row::InnerBlank(s));
+                    }
+                    rows.extend(lines.iter().map(|l| Row::Inner(l, s)));
+                }
+                Some(s) => {
+                    if gap {
+                        rows.push(Row::Blank);
+                    }
+                    rows.push(Row::Top(s));
+                    rows.extend(lines.iter().map(|l| Row::Inner(l, s)));
+                    open = Some(s);
+                }
+                None => {
+                    if gap {
+                        rows.push(Row::Blank);
+                    }
+                    // Unframed items line up with the text inside the frames.
+                    let indent = framed;
+                    rows.extend(lines.iter().map(|l| if indent { Row::Indented(l) } else { Row::Full(l) }));
+                }
             }
-            rows.extend(lines.iter());
             prev = Some(&item.kind);
+        }
+        if let Some(s) = open {
+            rows.push(Row::Bottom(s));
         }
         let total = rows.len();
         let height = view.height as usize;
@@ -179,9 +221,87 @@ impl Renderer {
             Scroll::Top(t) => t.min(max_top),
         };
         for (i, row) in rows.iter().skip(top).take(height).enumerate() {
-            put(buf, view.x, view.y + i as u16, view.width, row, links);
+            draw_row(buf, view, view.y + i as u16, row, theme, links);
         }
         Metrics { total_lines: total, viewport: height }
+    }
+}
+
+/// Narrower than this, messages go unframed: the frame would eat too much of the text.
+const FRAME_MIN_WIDTH: usize = 24;
+/// Columns a frame takes from the text: "│ " on the left and " │" on the right.
+const FRAME_INSET: usize = 4;
+
+/// Who said a transcript item, for its frame. Slash-command output is the app's own and
+/// stays unframed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Speaker {
+    User,
+    Agent,
+}
+
+fn speaker(kind: &ItemKind) -> Option<Speaker> {
+    match kind {
+        ItemKind::User(_) => Some(Speaker::User),
+        ItemKind::System { .. } => None,
+        _ => Some(Speaker::Agent),
+    }
+}
+
+impl Speaker {
+    fn title(self) -> &'static str {
+        match self {
+            Speaker::User => "you",
+            Speaker::Agent => "clite",
+        }
+    }
+
+    fn style(self, theme: &Theme) -> Style {
+        match self {
+            Speaker::User => theme.frame_user,
+            Speaker::Agent => theme.frame_agent,
+        }
+    }
+}
+
+/// One row of the transcript as laid out, before it is drawn.
+enum Row<'a> {
+    /// Edge to edge (the welcome box, and everything when frames are off).
+    Full(&'a WLine),
+    /// Unframed, but indented to line up with framed text.
+    Indented(&'a WLine),
+    Blank,
+    Top(Speaker),
+    Inner(&'a WLine, Speaker),
+    InnerBlank(Speaker),
+    Bottom(Speaker),
+}
+
+fn draw_row(buf: &mut Buffer, view: Rect, y: u16, row: &Row, theme: &Theme, links: &mut Vec<PlacedLink>) {
+    let w = view.width as usize;
+    let side = |buf: &mut Buffer, s: Speaker| {
+        let st = s.style(theme);
+        buf.set_string(view.x, y, "│", st);
+        buf.set_string(view.x + view.width - 1, y, "│", st);
+    };
+    match row {
+        Row::Full(l) => put(buf, view.x, y, view.width, l, links),
+        Row::Indented(l) => put(buf, view.x + 2, y, view.width - 2, l, links),
+        Row::Blank => {}
+        Row::Top(s) => {
+            let st = s.style(theme);
+            let title = s.title();
+            let fill = w.saturating_sub(5 + title.len());
+            buf.set_string(view.x, y, format!("╭─ {title} {}╮", "─".repeat(fill)), st);
+        }
+        Row::Inner(l, s) => {
+            side(buf, *s);
+            put(buf, view.x + 2, y, view.width - FRAME_INSET as u16, l, links);
+        }
+        Row::InnerBlank(s) => side(buf, *s),
+        Row::Bottom(s) => {
+            buf.set_string(view.x, y, format!("╰{}╯", "─".repeat(w - 2)), s.style(theme));
+        }
     }
 }
 
