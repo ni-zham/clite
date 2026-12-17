@@ -33,9 +33,17 @@ pub fn origin_of(url: &str) -> Option<String> {
 }
 
 pub fn decide_navigation(target: &str, backend_origin: &str) -> Navigation {
+    decide_navigation_with(target, backend_origin, None)
+}
+
+/// [`decide_navigation`], where the backend's plugin page origin may load too: the dashboard
+/// shows plugin pages in sandboxed frames, and the webview asks about a frame's navigation the
+/// same way as about the window's.
+pub fn decide_navigation_with(target: &str, backend_origin: &str, page_origin: Option<&str>) -> Navigation {
     let target = target.trim();
     if let Some(origin) = origin_of(target) {
-        return if Some(origin) == origin_of(backend_origin) {
+        let page = page_origin.and_then(origin_of);
+        return if Some(&origin) == origin_of(backend_origin).as_ref() || Some(&origin) == page.as_ref() {
             Navigation::Allow
         } else {
             Navigation::External
@@ -45,6 +53,21 @@ pub fn decide_navigation(target: &str, backend_origin: &str) -> Navigation {
     match scheme.as_deref() {
         Some("mailto") if target.len() > "mailto:".len() => Navigation::External,
         _ => Navigation::Deny,
+    }
+}
+
+/// Whether `target` is on the backend's host but another port (where plugin pages live).
+pub fn same_host_other_port(target: &str, backend_origin: &str) -> bool {
+    fn host(origin: &str) -> Option<&str> {
+        let authority = origin.split_once("://")?.1;
+        let port = authority
+            .rsplit_once(':')
+            .filter(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        Some(port.map_or(authority, |(h, _)| h))
+    }
+    match (origin_of(target), origin_of(backend_origin)) {
+        (Some(t), Some(b)) => t != b && host(&t) == host(&b),
+        _ => false,
     }
 }
 
@@ -84,6 +107,26 @@ mod tests {
         ] {
             assert_eq!(decide_navigation(url, BACKEND), Navigation::Deny, "{url}");
         }
+    }
+
+    #[test]
+    fn plugin_pages_load_from_their_own_origin_only() {
+        let pages = Some("http://127.0.0.1:43200");
+        let page = "http://127.0.0.1:43200/board/dashboard/index.html";
+        assert_eq!(decide_navigation_with(page, BACKEND, pages), Navigation::Allow);
+        assert_eq!(decide_navigation_with(page, BACKEND, None), Navigation::External);
+        assert_eq!(decide_navigation_with("http://127.0.0.1:43201/", BACKEND, pages), Navigation::External);
+        assert_eq!(decide_navigation_with("file:///etc/passwd", BACKEND, pages), Navigation::Deny);
+    }
+
+    /// A port other than the backend's on the backend's own host: what a plugin page looks like.
+    #[test]
+    fn other_loopback_ports_are_recognised() {
+        assert!(same_host_other_port("http://127.0.0.1:43200/x", BACKEND));
+        assert!(!same_host_other_port("http://127.0.0.1:43123/x", BACKEND));
+        assert!(!same_host_other_port("https://example.com/", BACKEND));
+        assert!(!same_host_other_port("https://a.example/", "https://b.example"));
+        assert!(same_host_other_port("http://[::1]:5/", "https://[::1]:6"));
     }
 
     #[test]

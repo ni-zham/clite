@@ -16,11 +16,32 @@ use wry::{NewWindowResponse, WebView, WebViewBuilder};
 
 use clite_desktop::backend::{self, RunningBackend};
 use clite_desktop::menu::{self, Action, Entry, Platform, Zoom};
-use clite_desktop::policy::{Navigation, decide_navigation};
+use clite_desktop::policy::{Navigation, decide_navigation, decide_navigation_with, same_host_other_port};
 use clite_desktop::{DISPLAY_NAME, icon};
 
 /// The dashboard's own light background, so the window does not flash white or black first.
 const BACKGROUND: (u8, u8, u8, u8) = (0xf5, 0xf2, 0xec, 0xff);
+
+/// Where the window may go once the server is up: the dashboard, and the origin it serves
+/// plugin pages from (they load in frames, which the webview checks like the window itself).
+#[derive(Clone)]
+struct Allowed {
+    backend: String,
+    token: String,
+    pages: Option<String>,
+}
+
+impl Allowed {
+    fn decide(&mut self, url: &str) -> Navigation {
+        let decision = decide_navigation_with(url, &self.backend, self.pages.as_deref());
+        if decision == Navigation::External && same_host_other_port(url, &self.backend) {
+            // A plugin enabled since the start gets its page listener later: ask again.
+            self.pages = backend::plugin_page_origin(&self.backend, &self.token);
+            return decide_navigation_with(url, &self.backend, self.pages.as_deref());
+        }
+        decision
+    }
+}
 
 enum UserEvent {
     Ready(String),
@@ -224,7 +245,7 @@ fn main() -> wry::Result<()> {
     let mut zoom = Zoom::default();
 
     // Unknown until the server is up; until then only the local loading page may show.
-    let origin: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let origin: Arc<Mutex<Option<Allowed>>> = Arc::new(Mutex::new(None));
     let nav_origin = origin.clone();
     let popup_origin = origin.clone();
     let builder = WebViewBuilder::new()
@@ -232,11 +253,11 @@ fn main() -> wry::Result<()> {
         .with_html(page("Starting", "<p>Starting the local server…</p>"))
         .with_devtools(cfg!(debug_assertions))
         .with_navigation_handler(move |url| {
-            let origin = nav_origin.lock().unwrap().clone();
-            match origin {
+            let mut allowed = nav_origin.lock().unwrap();
+            match allowed.as_mut() {
                 None => !url.starts_with("http:") && !url.starts_with("https:"),
                 Some(_) if url == "about:blank" => true,
-                Some(origin) => match decide_navigation(&url, &origin) {
+                Some(allowed) => match allowed.decide(&url) {
                     Navigation::Allow => true,
                     Navigation::External => {
                         open_external(&url);
@@ -248,8 +269,8 @@ fn main() -> wry::Result<()> {
         })
         .with_new_window_req_handler(move |url, _features| {
             // No second window ever: the web goes to the browser, the rest nowhere.
-            if let Some(origin) = popup_origin.lock().unwrap().clone()
-                && decide_navigation(&url, &origin) != Navigation::Deny
+            if let Some(allowed) = popup_origin.lock().unwrap().clone()
+                && decide_navigation(&url, &allowed.backend) != Navigation::Deny
             {
                 open_external(&url);
             }
@@ -284,7 +305,9 @@ fn main() -> wry::Result<()> {
             match backend::start_backend(&command, args.cwd.as_deref(), backend::DEFAULT_START_TIMEOUT) {
                 Ok(server) => {
                     let url = server.url.clone();
-                    *origin.lock().unwrap() = Some(server.origin.clone());
+                    let pages = backend::plugin_page_origin(&server.origin, &server.token);
+                    *origin.lock().unwrap() =
+                        Some(Allowed { backend: server.origin.clone(), token: server.token.clone(), pages });
                     *running.lock().unwrap() = Some(server);
                     let _ = proxy.send_event(UserEvent::Ready(url));
                 }

@@ -165,6 +165,42 @@ fn interrupt(_child: &Child) {
     // No signal to send a console-less process on Windows: `stop` kills it after the grace.
 }
 
+/// The origin the backend serves plugin dashboard pages from, read from its
+/// `/api/plugin-pages`; None when no plugin has a page or the backend does not answer.
+///
+/// The window lets frames load from there (see [`crate::policy::decide_navigation_with`]):
+/// the webview's navigation check cannot tell a frame from the window itself.
+pub fn plugin_page_origin(backend_origin: &str, token: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    let authority = backend_origin.strip_prefix("http://")?;
+    let address = std::net::ToSocketAddrs::to_socket_addrs(authority).ok()?.next()?;
+    let mut stream = std::net::TcpStream::connect_timeout(&address, PAGES_TIMEOUT).ok()?;
+    stream.set_read_timeout(Some(PAGES_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(PAGES_TIMEOUT)).ok()?;
+    let request = format!(
+        "GET /api/plugin-pages HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\n\
+         Accept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut answer = Vec::new();
+    stream.take(1 << 20).read_to_end(&mut answer).ok()?;
+    let answer = String::from_utf8_lossy(&answer);
+    let (head, body) = answer.split_once("\r\n\r\n")?;
+    if !head.starts_with("HTTP/1.1 200") {
+        return None;
+    }
+    let pages: serde_json::Value = serde_json::from_str(body).ok()?;
+    pages["plugins"]
+        .as_array()?
+        .iter()
+        .filter_map(|page| page["url"].as_str())
+        .find_map(crate::policy::origin_of)
+        .filter(|origin| *origin != crate::policy::origin_of(backend_origin).unwrap_or_default())
+}
+
+/// How long the window waits for `/api/plugin-pages`.
+const PAGES_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Start the server and wait for its ready line. On failure the message carries the last
 /// lines the server wrote to stderr.
 pub fn start_backend(
@@ -354,5 +390,36 @@ mod tests {
         let missing = BackendCommand { program: "/nonexistent/clite-rust".into(), args: Vec::new() };
         let err = start_backend(&missing, None, Duration::from_secs(1)).unwrap_err();
         assert!(err.contains("could not start the backend"), "{err}");
+    }
+
+    #[test]
+    fn the_plugin_page_origin_is_read_from_the_backend() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for body in [
+                r#"{"plugins":[{"name":"board","title":"Board","url":"http://127.0.0.1:5123/board/index.html"}]}"#,
+                r#"{"plugins":[{"name":"board","title":"Board","url":""}]}"#,
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 1024];
+                let n = stream.read(&mut request).unwrap();
+                seen.push(String::from_utf8_lossy(&request[..n]).into_owned());
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+            seen
+        });
+        assert_eq!(plugin_page_origin(&backend, "fake-token-not-real"), Some("http://127.0.0.1:5123".into()));
+        assert_eq!(plugin_page_origin(&backend, "fake-token-not-real"), None, "no listener, no origin");
+        let seen = server.join().unwrap();
+        assert!(seen[0].starts_with("GET /api/plugin-pages HTTP/1.1\r\n"));
+        assert!(seen[0].contains("Authorization: Bearer fake-token-not-real\r\n"));
+        assert_eq!(plugin_page_origin("http://127.0.0.1:1", "t"), None, "nobody there");
     }
 }
