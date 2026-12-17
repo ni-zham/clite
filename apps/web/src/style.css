@@ -1,32 +1,40 @@
+/* Palette: warm paper and stone in light, charcoal in dark, with one deep teal-green accent
+   (the same accent as the desktop shell and the Android app). No gradients, glows or blur.
+   Body text and muted text meet WCAG AA (4.5:1) on every surface they sit on. */
 :root {
-  --bg: #f7f7f5;
-  --panel: #ffffff;
-  --line: #dedcd6;
-  --text: #1d1c1a;
-  --muted: #6d6a63;
-  --accent: #0b6e69;
-  --accent-text: #ffffff;
-  --user: #e9f3f2;
-  --danger: #a3261f;
-  --code: #f0eee9;
-  --radius: 8px;
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color-scheme: light dark;
+  --bg: #f5f2ec; /* paper */
+  --panel: #fbf9f5; /* card, sidebar, composer */
+  --line: #dcd5c9; /* stone rules and borders */
+  --text: #24211d; /* charcoal */
+  --muted: #675f54;
+  --accent: #0b6e69; /* deep teal-green: links, focus, the primary button, the active tab */
+  --accent-text: #fbf9f5;
+  --user: #ebe5da; /* the user's own messages, the current session */
+  --danger: #a3321f; /* brick */
+  --warn: #8a5a00; /* ochre */
+  --code: #eee9df;
+  --backdrop: rgba(36, 33, 29, 0.4);
+  --radius: 6px;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 15px;
   line-height: 1.5;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #171716;
-    --panel: #1f1f1d;
-    --line: #353430;
-    --text: #ebe9e4;
-    --muted: #a09d95;
+    --bg: #1a1917; /* charcoal */
+    --panel: #22201d;
+    --line: #3a362f;
+    --text: #ece7de;
+    --muted: #a8a093;
     --accent: #4fb8b1;
-    --accent-text: #0f1a19;
-    --user: #223432;
-    --danger: #ef8a83;
-    --code: #2a2926;
+    --accent-text: #10201e;
+    --user: #2d2a25;
+    --danger: #ea8f80;
+    --warn: #d9a441;
+    --code: #2b2824;
+    --backdrop: rgba(0, 0, 0, 0.55);
   }
 }
 
@@ -38,6 +46,11 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
+}
+
+a {
+  color: var(--accent);
+  text-underline-offset: 2px;
 }
 
 button,
@@ -57,7 +70,7 @@ button {
 }
 
 button:hover {
-  border-color: var(--accent);
+  border-color: var(--muted);
 }
 button:focus-visible,
 textarea:focus-visible,
@@ -71,6 +84,10 @@ button.primary {
   background: var(--accent);
   color: var(--accent-text);
   border-color: var(--accent);
+  font-weight: 600;
+}
+button.primary:hover {
+  border-color: var(--text);
 }
 button.danger {
   color: var(--danger);
@@ -93,8 +110,12 @@ button.danger {
 }
 
 .brand {
-  font-weight: 700;
-  font-size: 18px;
+  font-weight: 650;
+  font-size: 17px;
+  letter-spacing: 0.01em;
+  border-left: 3px solid var(--accent);
+  padding-left: 8px;
+  line-height: 1.2;
 }
 .section-title {
   color: var(--muted);
@@ -353,7 +374,7 @@ dialog {
   width: min(560px, 92vw);
 }
 dialog::backdrop {
-  background: rgba(0, 0, 0, 0.45);
+  background: var(--backdrop);
 }
 dialog h2 {
   margin: 0 0 10px;
@@ -449,7 +470,7 @@ dialog .buttons {
   color: var(--muted);
 }
 .row.sensitive .name {
-  color: var(--warn, #d9a441);
+  color: var(--warn);
 }
 .badge {
   margin-left: 8px;

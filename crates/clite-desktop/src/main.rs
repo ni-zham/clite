@@ -19,7 +19,7 @@ use clite_desktop::backend::{self, RunningBackend};
 use clite_desktop::policy::{Navigation, decide_navigation};
 
 /// The dashboard's own light background, so the window does not flash white or black first.
-const BACKGROUND: (u8, u8, u8, u8) = (0xf7, 0xf7, 0xf5, 0xff);
+const BACKGROUND: (u8, u8, u8, u8) = (0xf5, 0xf2, 0xec, 0xff);
 
 enum UserEvent {
     Ready(String),
@@ -61,8 +61,8 @@ fn page(title: &str, body: &str) -> String {
     format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{DISPLAY_NAME}</title>
 <style>
-:root{{--bg:#f7f7f5;--text:#1d1c1a;--muted:#6d6a63;--line:#dedcd6;--accent:#0b6e69;--code:#f0eee9}}
-@media (prefers-color-scheme:dark){{:root{{--bg:#171716;--text:#ebe9e4;--muted:#a09d95;--line:#353430;--accent:#4fb8b1;--code:#2a2926}}}}
+:root{{--bg:#f5f2ec;--text:#24211d;--muted:#675f54;--line:#dcd5c9;--accent:#0b6e69;--code:#eee9df}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#1a1917;--text:#ece7de;--muted:#a8a093;--line:#3a362f;--accent:#4fb8b1;--code:#2b2824}}}}
 body{{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}}
 main{{max-width:40rem;margin:18vh auto 0;padding:0 1.5rem}}
 h1{{font-size:1.05rem;font-weight:600;margin:0 0 .75rem;border-left:3px solid var(--accent);padding-left:.6rem}}
