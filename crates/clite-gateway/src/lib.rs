@@ -1,8 +1,8 @@
 //! The messaging gateway (port of `clite/gateway`): the agent answers in chat apps.
 //!
-//! A [`platform::Platform`] adapter moves messages for one app (Telegram here; the
-//! [`local::LocalAdapter`] for tests). The [`runner::Runner`] decides who may talk, which
-//! session a message joins, what waits for an approval, and how a turn is shown.
+//! A [`platform::Platform`] adapter moves messages for one app (Telegram, Discord, Slack and
+//! WhatsApp here; the [`local::LocalAdapter`] for tests). The [`runner::Runner`] decides who may
+//! talk, which session a message joins, what waits for an approval, and how a turn is shown.
 
 pub mod controls;
 pub mod discord;
@@ -20,6 +20,7 @@ pub mod split;
 pub mod store;
 pub mod telegram;
 pub mod voice;
+pub mod whatsapp;
 
 pub use event::{
     Attachment, Button, CallbackEvent, ChatType, Inbound, Keyboard, MessageEvent, SendResult, SessionSource,

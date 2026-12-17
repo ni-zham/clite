@@ -92,6 +92,8 @@ pub struct Limits {
     pub max_tokens_per_day: u64,
     pub max_cost_per_day: f64,
     pub tripwire_failures: u64,
+    /// Commands refused by approval rules within an hour that stop the loop (`0`: off).
+    pub tripwire_denials: u64,
 }
 
 impl Limits {
@@ -101,6 +103,7 @@ impl Limits {
             max_cost_per_day: config.get_f64("autonomy.max_cost_per_day").unwrap_or(0.0),
             // Never off: a person must look after this many failures in a row.
             tripwire_failures: config.get_u64("autonomy.tripwire_failures").filter(|n| *n > 0).unwrap_or(5),
+            tripwire_denials: config.get_u64("autonomy.tripwire_denials").filter(|n| *n > 0).unwrap_or(5),
         }
     }
 }
@@ -224,6 +227,10 @@ impl Guard {
         if let Some(stop) = self.stopped() {
             return Some(format!("stopped: {}", stop["reason"].as_str().unwrap_or("stopped")));
         }
+        if let Some(state) = crate::channels::degraded(&self.directory) {
+            let reason = state.get("reason").and_then(Value::as_str).unwrap_or("");
+            return Some(format!("degraded: the operator cannot be reached ({reason})"));
+        }
         if at_least(self.budget_level(now), "finishing") {
             return Some(format!(
                 "daily budget at {:.0}%: running work finishes, nothing new starts",
@@ -242,6 +249,20 @@ impl Guard {
         cost_usd: f64,
         now: f64,
     ) -> Option<String> {
+        self.record_run_denied(task_id, status, tokens, cost_usd, 0, now)
+    }
+
+    /// [`Guard::record_run`] for a run that also had `denied` operations refused by the
+    /// approval rules (a tripwire of its own: `autonomy.tripwire_denials` within an hour).
+    pub fn record_run_denied(
+        &self,
+        task_id: &str,
+        status: &str,
+        tokens: u64,
+        cost_usd: f64,
+        denied: u64,
+        now: f64,
+    ) -> Option<String> {
         let failed =
             !matches!(status, "done" | "ok" | "escalated" | "stale" | "planned" | "stopped" | "climbing");
         let (recent, spent) = {
@@ -256,6 +277,7 @@ impl Guard {
             add(entry, "tokens", tokens);
             add(entry, "runs", 1);
             add(entry, "failures", u64::from(failed));
+            add(entry, "denied", denied);
             let cost = ((entry["cost_usd"].as_f64().unwrap_or(0.0) + cost_usd) * 1e6).round() / 1e6;
             entry["cost_usd"] = json!(cost);
             let mut keys: Vec<String> = days.keys().cloned().collect();
@@ -264,7 +286,7 @@ impl Guard {
                 days.remove(old);
             }
             let recent = data["recent"].as_array_mut().unwrap();
-            recent.push(json!({"at": now, "task": task_id, "failed": failed, "denied": 0}));
+            recent.push(json!({"at": now, "task": task_id, "failed": failed, "denied": denied}));
             let excess = recent.len().saturating_sub(RECENT_RUNS);
             recent.drain(..excess);
             let snapshot = recent.clone();
@@ -274,12 +296,19 @@ impl Guard {
         self.audit(
             "run",
             now,
-            json!({"task": task_id, "status": status, "tokens": tokens, "cost_usd": cost_usd, "denied": 0}),
+            json!({"task": task_id, "status": status, "tokens": tokens, "cost_usd": cost_usd, "denied": denied}),
         );
         let streak =
             recent.iter().rev().take_while(|r| r["failed"].as_bool().unwrap_or(false)).count() as u64;
+        let refused: u64 = recent
+            .iter()
+            .filter(|r| now - r["at"].as_f64().unwrap_or(0.0) <= 3600.0)
+            .map(|r| r["denied"].as_u64().unwrap_or(0))
+            .sum();
         let reason = if streak >= self.limits.tripwire_failures {
             Some(format!("{streak} task runs failed in a row"))
+        } else if self.limits.tripwire_denials > 0 && refused >= self.limits.tripwire_denials {
+            Some(format!("{refused} commands were refused by approval rules within an hour"))
         } else if self.limits.max_cost_per_day > 0.0 && spent >= self.limits.max_cost_per_day {
             Some(format!("the daily cost budget (${:.2}) is spent", self.limits.max_cost_per_day))
         } else {
@@ -402,7 +431,12 @@ mod tests {
 
     #[test]
     fn budget_levels_and_tripwires() {
-        let (_d, g) = guard(Limits { max_tokens_per_day: 1000, max_cost_per_day: 0.0, tripwire_failures: 3 });
+        let (_d, g) = guard(Limits {
+            max_tokens_per_day: 1000,
+            max_cost_per_day: 0.0,
+            tripwire_failures: 3,
+            tripwire_denials: 0,
+        });
         let now = 1_767_261_600.0;
         assert_eq!(g.budget_level(now), "normal");
         g.record_run("t1", "ok", 750, 0.0, now);

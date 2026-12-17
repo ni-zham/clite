@@ -105,6 +105,11 @@ pub trait Platform: Send + Sync {
     async fn handle_webhook(&self, _body: &[u8], _secret: Option<&str>) -> (u16, bool) {
         (404, false)
     }
+    /// A webhook subscription check (WhatsApp's `GET` with `hub.challenge`): `(HTTP status,
+    /// body)`. Only adapters whose platform verifies its webhook this way answer anything but 404.
+    fn verify_webhook(&self, _query: &std::collections::HashMap<String, String>) -> (u16, String) {
+        (404, String::new())
+    }
 }
 
 /// `allowed_users` of a platform section, as text.

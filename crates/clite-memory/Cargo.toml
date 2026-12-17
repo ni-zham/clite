@@ -1,0 +1,30 @@
+[package]
+name = "clite-memory"
+description = "Long-term memory for clite-rust: the vault (facts, episodes, lessons, open loops), hybrid recall, corrections and consolidation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clite-core.workspace = true
+clite-state.workspace = true
+clite-providers.workspace = true
+clite-cron.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+serde_yaml.workspace = true
+async-trait.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+sha1 = "0.10"
+
+[dev-dependencies]
+axum.workspace = true

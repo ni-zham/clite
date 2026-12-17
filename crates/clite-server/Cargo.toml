@@ -28,6 +28,7 @@ subtle.workspace = true
 getrandom.workspace = true
 
 [dev-dependencies]
+clite-gateway.workspace = true
 async-trait.workspace = true
 tempfile.workspace = true
 tower.workspace = true

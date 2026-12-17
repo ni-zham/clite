@@ -649,6 +649,12 @@ async fn clarify_asks_the_user_or_says_there_is_nobody() {
         run(&clarify::ClarifyTool, json!({"question": "Colour?", "choices": ["red", "blue"]}), &ctx).await;
     assert_eq!(r["answer"], "blue", "{r}");
     ctx.platform = "cron".into();
+    // An unattended approver that takes the question (the autonomy loop) answers with a note.
+    let r = run(&clarify::ClarifyTool, json!({"question": "Colour?"}), &ctx).await;
+    assert_eq!(r["answer"], "", "{r}");
+    assert_eq!(r["note"], "blue", "{r}");
+    // The plain unattended approver takes none, so there is nobody to ask.
+    ctx.approver = Arc::new(Answers(None));
     let r = run(&clarify::ClarifyTool, json!({"question": "Colour?"}), &ctx).await;
     assert!(r.get("error").is_some(), "{r}");
     let r = run(&clarify::ClarifyTool, json!({}), &ctx).await;

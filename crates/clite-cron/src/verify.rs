@@ -90,6 +90,20 @@ fn as_list(value: Option<&Value>) -> Vec<String> {
     }
 }
 
+/// Add a judge's verdict (the critic): a rejection is an error, a judge that could not run is
+/// a warning, never a crash.
+pub fn add_judgement(verdict: &mut Verdict, outcome: Result<(bool, String), String>) {
+    match outcome {
+        Ok((true, _)) => {}
+        Ok((false, reason)) => {
+            let reason =
+                if reason.is_empty() { "The judge rejected the answer.".to_string() } else { reason };
+            add(verdict, "judge", reason, ERROR);
+        }
+        Err(e) => add(verdict, "judge_error", format!("The judge could not run: {e}"), WARNING),
+    }
+}
+
 /// Check `text` against the built-in rules and the job's `spec`. With `allow_silent`, an
 /// empty answer or one starting with `[SILENT]` passes.
 pub fn verify_output(text: &str, spec: &Value, allow_silent: bool) -> Verdict {

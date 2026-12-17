@@ -4,10 +4,13 @@ mod auth;
 mod cli;
 mod commands;
 mod cron;
+mod evals;
 mod ext;
 mod gateway;
 mod hosts;
+mod memory;
 mod repl;
+mod skills;
 
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -82,6 +85,19 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         _ => {}
     }
     let config = config?;
+    skills::sync_bundled(&paths);
+    let session = matches!(
+        cli.command,
+        None | Some(Command::Chat(_))
+            | Some(Command::Rpc { .. })
+            | Some(Command::Serve { action: None, .. })
+            | Some(Command::Gateway { .. })
+            | Some(Command::Dashboard { .. })
+    );
+    if session {
+        let cwd = global.cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+        clite_ext::skills::curator::run_maintenance(&paths, &config, &cwd, None);
+    }
     match cli.command {
         Some(Command::Sessions(action)) => commands::sessions(&paths, action),
         Some(Command::Model { name }) => commands::model(&paths, &config, &global, name),
@@ -134,9 +150,13 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             chat(paths, config, &global, args, true).await
         }
         Some(Command::Mcp { action }) => ext::mcp(&paths, config, &global, action).await,
-        Some(Command::Plugins { action }) => ext::plugins(&paths, &config, &global, action),
+        Some(Command::Plugins { action }) => ext::plugins(&paths, &config, &global, action).await,
         Some(Command::Hooks { action }) => ext::hooks(&paths, &config, action),
-        Some(Command::Skills { action }) => Ok(ext::skills(&paths, &config, &global, action)),
+        Some(Command::Skills { action }) => Ok(skills::skills(&paths, &config, &global, action).await),
+        Some(Command::Memory { action }) => Ok(memory::command(&paths, &config, action).await),
+        Some(Command::Insights { days, json }) => Ok(memory::insights(&paths, days, json)),
+        Some(Command::Eval { action }) => Ok(evals::eval(&paths, &global, action).await),
+        Some(Command::Evolve { action }) => Ok(evals::evolve(&paths, &config, &global, action).await),
         Some(Command::Doctor) | Some(Command::Config { .. }) => unreachable!("handled above"),
     }
 }

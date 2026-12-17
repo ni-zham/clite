@@ -8,6 +8,7 @@ pub mod messaging;
 pub mod process;
 pub(crate) mod remote_files;
 pub mod search;
+pub mod skill_usage;
 pub mod skills;
 pub mod terminal;
 pub mod todo;

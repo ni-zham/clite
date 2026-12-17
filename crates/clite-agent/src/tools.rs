@@ -50,8 +50,9 @@ impl Tool for MemoryTool {
             return tool_error("Memory is not available in this session.");
         };
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        // Credentials never reach a file that every later prompt is built from.
         let (action, target_name, content, old_text) =
-            (s("action"), s("target"), s("content"), s("old_text"));
+            (s("action"), s("target"), clite_tools::gate::redact(&s("content")), s("old_text"));
         let target = match target_name.as_str() {
             "memory" if self.manager.memory_enabled => MemoryTarget::Memory,
             "user" if self.manager.user_enabled => MemoryTarget::User,
@@ -80,6 +81,7 @@ impl Tool for MemoryTool {
         match result {
             Ok(message) => {
                 self.manager.note_write();
+                self.manager.mirror_to_vault(&action, target, &content, &old_text);
                 tool_result(json!({
                     "success": true,
                     "message": message,
@@ -89,6 +91,112 @@ impl Tool for MemoryTool {
             }
             Err(error) => tool_result(json!({"success": false, "error": error})),
         }
+    }
+}
+
+/// `recall`: search long-term memory (the vault) on purpose, beyond what was attached.
+pub struct RecallTool {
+    pub manager: Arc<MemoryManager>,
+    /// The configured embedding provider, when there is one: its space joins the search
+    /// once the vault has vectors there.
+    embedder: tokio::sync::Mutex<Option<clite_providers::embeddings::ProviderEmbedder>>,
+}
+
+impl RecallTool {
+    pub fn new(manager: Arc<MemoryManager>, paths: &clite_core::Paths, config: &clite_core::Config) -> Self {
+        let embedder = clite_providers::embeddings::provider_embedder(paths, config)
+            .map(|e| e.with_redactor(Arc::new(clite_tools::gate::redact)));
+        RecallTool { manager, embedder: tokio::sync::Mutex::new(embedder) }
+    }
+}
+
+const RECALL_DESCRIPTION: &str = "Search long-term memory: facts learned in earlier sessions, short notes of past sessions \
+(episodes), lessons from past tasks, and things promised for later (open loops). Matches synonyms and \
+Indonesian/English. Relevant facts are already attached to each message; use this to look deeper or for a \
+different angle. For the exact words of a past conversation, use session_search.";
+
+/// One vault item as the `recall` tool reports it.
+pub fn recall_entry(item: &clite_memory::Item) -> Value {
+    let day = |stamp: Option<f64>| stamp.filter(|s| *s != 0.0).map(|s| clite_memory::vault::day(Some(s)));
+    let mut entry =
+        json!({"id": item.id, "kind": item.kind, "text": item.text, "confidence": item.confidence});
+    if !item.origin.is_empty() {
+        entry["origin"] = json!(item.origin);
+    }
+    if item.kind == "fact" {
+        entry["holds"] = json!(item.status == "active");
+        entry["since"] = json!(day(item.valid_from));
+        if let Some(until) = day(item.valid_to) {
+            entry["until"] = json!(until);
+        }
+    }
+    entry
+}
+
+#[async_trait]
+impl Tool for RecallTool {
+    fn name(&self) -> &str {
+        "recall"
+    }
+    fn toolset(&self) -> &str {
+        "memory"
+    }
+    fn description(&self) -> &str {
+        RECALL_DESCRIPTION
+    }
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "What to look for, in any words."},
+                "kinds": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["fact", "episode", "lesson", "open_loop"]},
+                    "description": "Only these kinds (default: all)."
+                },
+                "limit": {"type": "integer", "description": "Maximum results (default 8)."},
+                "include_past": {
+                    "type": "boolean",
+                    "description": "Also what no longer holds (changed or ended facts), for 'how was it before'."
+                }
+            },
+            "required": ["query"]
+        })
+    }
+    fn read_only(&self) -> bool {
+        true
+    }
+    async fn call(&self, args: Value, ctx: &ToolContext) -> String {
+        let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if query.is_empty() {
+            return tool_error("query is required");
+        }
+        let limit = match args.get("limit") {
+            None | Some(Value::Null) => 8,
+            Some(v) => match v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())) {
+                Some(n) => n.clamp(1, 25) as usize,
+                None => return tool_error("limit must be an integer"),
+            },
+        };
+        let Some(vault) = self.manager.vault() else {
+            return tool_error("Long-term memory is not available in this session.");
+        };
+        let kinds: Vec<String> = args
+            .get("kinds")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let past = args.get("include_past").and_then(Value::as_bool).unwrap_or(false)
+            || clite_memory::vault::asks_about_past(&query);
+        let mut options = clite_memory::SearchOptions::new(limit).past(past);
+        options.kinds = kinds;
+        let mut embedder = self.embedder.lock().await;
+        let found = vault.search_with_provider(&query, &options, embedder.as_mut(), &ctx.cancel).await;
+        tool_result(json!({
+            "query": query,
+            "results": found.iter().map(recall_entry).collect::<Vec<_>>(),
+            "count": found.len(),
+        }))
     }
 }
 
@@ -197,5 +305,78 @@ impl Tool for SessionSearchTool {
         }
         let count = results.len();
         tool_result(json!({"query": query, "results": results, "count": count, "match": matched}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use clite_core::{Config, Paths, Tool, ToolContext};
+    use clite_memory::{MemoryVault, NewItem};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::memory::{FileMemory, MemoryApi};
+
+    fn setup() -> (tempfile::TempDir, Arc<MemoryManager>, Arc<MemoryVault>, ToolContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("home"));
+        let memories = paths.memories_dir();
+        let vault = Arc::new(MemoryVault::open_in(&memories, 256).unwrap());
+        let api: Arc<dyn MemoryApi> = Arc::new(FileMemory::open(&memories, 2200, 1375));
+        let config = Config::from_yaml("").unwrap();
+        let manager =
+            Arc::new(MemoryManager::new(&config, Some(api), Some(memories)).with_vault(Some(vault.clone())));
+        let ctx = ToolContext::for_test(dir.path().to_path_buf(), paths);
+        (dir, manager, vault, ctx)
+    }
+
+    async fn call(tool: &dyn Tool, args: Value, ctx: &ToolContext) -> Value {
+        serde_json::from_str(&tool.call(args, ctx).await).unwrap()
+    }
+
+    #[tokio::test]
+    async fn recall_searches_the_vault() {
+        let (_dir, manager, vault, ctx) = setup();
+        let tool = RecallTool::new(manager, &ctx.paths, &Config::from_yaml("").unwrap());
+        let (old, _) = vault.add(NewItem::new("fact", "Backups run nightly to the NAS").at(1.0)).unwrap();
+        vault.supersede(old, "Backups run nightly to Backblaze", "", "", Some(5.0), Some(5.0)).unwrap();
+        vault.add(NewItem::new("open_loop", "Check the backups restore test on Monday")).unwrap();
+        let out = call(&tool, json!({"query": "where do backups go"}), &ctx).await;
+        assert_eq!(out["count"], 2, "{out}");
+        let fact = out["results"].as_array().unwrap().iter().find(|r| r["kind"] == "fact").unwrap().clone();
+        assert_eq!(fact["holds"], true);
+        assert!(fact["since"].is_string());
+        let only = call(&tool, json!({"query": "backups", "kinds": ["open_loop"], "limit": "1"}), &ctx).await;
+        assert_eq!(only["count"], 1);
+        assert_eq!(only["results"][0]["kind"], "open_loop");
+        let past = call(&tool, json!({"query": "backups nas", "include_past": true}), &ctx).await;
+        assert!(
+            past["results"].as_array().unwrap().iter().any(|r| r["holds"] == false && r["until"].is_string())
+        );
+        assert!(call(&tool, json!({"query": " "}), &ctx).await["error"].is_string());
+        assert!(call(&tool, json!({"query": "x", "limit": "many"}), &ctx).await["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn the_memory_tool_redacts_and_mirrors() {
+        let (_dir, manager, vault, ctx) = setup();
+        let tool = MemoryTool { manager: manager.clone() };
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let out = call(
+            &tool,
+            json!({"action": "add", "target": "memory", "content": format!("CI token is {secret}")}),
+            &ctx,
+        )
+        .await;
+        assert_eq!(out["success"], true, "{out}");
+        let entries = manager.api.as_ref().unwrap().entries(MemoryTarget::Memory);
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].contains(secret), "{entries:?}");
+        let facts = vault.items(&["fact"], "active", 5);
+        assert_eq!(facts.len(), 1);
+        assert!(!facts[0].text.contains(secret));
+        assert_eq!(facts[0].source, "memory_tool");
     }
 }

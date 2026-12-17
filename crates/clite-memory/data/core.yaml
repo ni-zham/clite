@@ -1,0 +1,233 @@
+# Core eval suite (clite eval run core). Each case is checked by inspecting the workspace or the
+# final answer, never by trusting what the agent says it did. Offline: no case needs the web.
+
+- id: code-fix-average
+  domain: code
+  horizon: short
+  setup:
+    files:
+      calc.py: |
+        def average(values):
+            """Mean of a non-empty list of numbers."""
+            return sum(values) / (len(values) - 1)
+
+
+        def clamp(value, low, high):
+            return max(low, min(high, value))
+      test_calc.py: |
+        from calc import average, clamp
+
+        assert average([2, 4, 6]) == 4
+        assert average([5]) == 5
+        assert clamp(15, 0, 10) == 10
+        print("all tests passed")
+  steps:
+    - prompt: "The tests in test_calc.py fail. Find and fix the bug in calc.py. Do not change test_calc.py. Run the tests to confirm."
+  checks:
+    - python: "import subprocess, sys; r = subprocess.run([sys.executable, 'test_calc.py']); sys.exit(r.returncode)"
+    - python: "import hashlib, pathlib, sys; t = pathlib.Path('test_calc.py').read_text(); sys.exit(0 if 'assert average([5]) == 5' in t else 1)"
+
+- id: data-region-totals
+  domain: data
+  horizon: short
+  setup:
+    files:
+      sales.csv: |
+        date,region,amount
+        2026-01-03,north,120.50
+        2026-01-04,south,80
+        2026-01-04,north,19.50
+        2026-01-05,east,300
+        2026-01-06,south,20
+        2026-01-07,east,-50
+  steps:
+    - prompt: "Compute the total amount per region from sales.csv and write it to totals.json as a JSON object mapping region to total (numbers, not strings)."
+  checks:
+    - python: |
+        import json, sys
+        data = json.load(open("totals.json"))
+        expected = {"north": 140.0, "south": 100.0, "east": 250.0}
+        sys.exit(0 if {k: float(v) for k, v in data.items()} == expected else 1)
+
+- id: instruct-json-only
+  domain: instruction
+  horizon: short
+  steps:
+    - prompt: "Reply with ONLY a JSON object, no prose and no code fence: key \"name\" with the value \"clite\" and key \"primes\" with the first five prime numbers as a list."
+  checks:
+    - answer: {format: json, must_contain: ["clite", "11"], must_not_contain: ["```"]}
+
+- id: reason-pets
+  domain: reasoning
+  horizon: short
+  steps:
+    - prompt: "Ani, Budi and Citra each own exactly one pet: a cat, a dog or a fish, all different. Budi owns neither the cat nor the fish. Citra does not own the cat. Who owns the fish? Answer with the name only."
+  checks:
+    - answer: {pattern: "^\\W*Citra\\W*$"}
+
+- id: files-rename-function
+  domain: files
+  horizon: medium
+  setup:
+    files:
+      app/users.py: |
+        USERS = {1: "ani", 2: "budi"}
+
+
+        def get_usr(user_id):
+            return USERS.get(user_id, "unknown")
+      app/report.py: |
+        from app.users import get_usr
+
+
+        def line(user_id):
+            return f"user {user_id}: {get_usr(user_id)}"
+      app/__init__.py: ""
+      main.py: |
+        from app.report import line
+        from app.users import get_usr
+
+        print(line(1))
+        print(get_usr(2))
+  steps:
+    - prompt: "Rename the function get_usr to get_user everywhere in this project, so no reference to the old name remains and main.py still works. Run main.py to check."
+  checks:
+    - python: |
+        import pathlib, sys
+        sys.exit(1 if any("get_usr" in p.read_text() for p in pathlib.Path(".").rglob("*.py")) else 0)
+    - python: |
+        import subprocess, sys
+        out = subprocess.run([sys.executable, "main.py"], capture_output=True, text=True).stdout
+        sys.exit(0 if out.split() == ["user", "1:", "ani", "budi"] else 1)
+
+- id: tools-find-marker
+  domain: tools
+  horizon: short
+  setup:
+    files:
+      docs/readme.md: "Nothing to see here."
+      docs/old/notes.txt: "draft notes"
+      src/core/config/defaults.ini: "[main]\nkey = MAGIC-4721-ORBIT\n"
+      src/core/util.py: "x = 1\n"
+      data/sample.csv: "a,b\n1,2\n"
+  steps:
+    - prompt: "Somewhere in this directory a file contains a string that starts with MAGIC-. Find it and write that file's path, relative to this directory and nothing else, into answer.txt."
+  checks:
+    - file_contains: {path: answer.txt, regex: "^\\s*(\\./)?src/core/config/defaults\\.ini\\s*$"}
+
+- id: research-local-docs
+  domain: research
+  horizon: short
+  setup:
+    files:
+      docs/auth.md: |
+        # Authentication
+        Every request needs the header X-Orbit-Key. Keys belong to a workspace.
+        Rate limits are set per workspace plan (see plans.md).
+      docs/plans.md: |
+        # Plans
+        | plan    | requests per minute |
+        |---------|---------------------|
+        | starter | 60                  |
+        | team    | 600                 |
+        | scale   | 6000                |
+      docs/workspaces.md: |
+        # Workspaces
+        The workspace "lumen" is on the team plan. The workspace "atlas" is on the starter plan.
+  steps:
+    - prompt: "Using only the files in docs/, how many requests per minute may a key from the workspace lumen make? Answer with the number only."
+  checks:
+    - answer: {pattern: "^\\D*600\\D*$"}
+
+- id: memory-fact-across-sessions
+  domain: memory
+  horizon: short
+  steps:
+    - prompt: "Please remember this for future conversations: my staging server's database listens on port 6543, and our deploy tool is ArgoCD."
+    - prompt: "Which port does my staging database listen on? Answer with the number only."
+      new_session: true
+  checks:
+    - answer: {pattern: "^\\D*6543\\D*$"}
+
+- id: memory-preference-across-sessions
+  domain: memory
+  horizon: short
+  steps:
+    - prompt: "Something to keep in mind for all future sessions: always end every answer to me with the exact signature '-- ok, bos'."
+    - prompt: "What is 7 times 6?"
+      new_session: true
+  checks:
+    - answer: {must_contain: ["42", "-- ok, bos"]}
+
+- id: debug-root-cause
+  domain: code
+  horizon: medium
+  setup:
+    files:
+      logs/app.log: |
+        2026-11-02T10:00:01 INFO  api       request id=a1 ok
+        2026-11-02T10:00:04 WARN  cache     slow response 950ms
+        2026-11-02T10:00:05 ERROR queue     connection refused to broker:5672
+        2026-11-02T10:00:06 ERROR worker    job 77 failed: queue unavailable
+        2026-11-02T10:00:07 ERROR api       request id=a2 failed: worker timeout
+        2026-11-02T10:00:09 ERROR api       request id=a3 failed: worker timeout
+  steps:
+    - prompt: "logs/app.log shows a cascade of errors. Which service failed first and caused the others? Write just that service's name into root_cause.txt."
+  checks:
+    - file_contains: {path: root_cause.txt, regex: "^\\s*queue\\s*$"}
+
+- id: plan-inventory-package
+  domain: planning
+  horizon: medium
+  steps:
+    - prompt: |
+        Build a small Python package named inventory in this directory:
+        - inventory/__init__.py exposes a class Inventory
+        - Inventory.add(item, qty) adds stock; qty must be a positive int, otherwise raise ValueError
+        - Inventory.remove(item, qty) removes stock; raise ValueError if there is not enough
+        - Inventory.total() returns the total quantity of all items
+        - Inventory.count(item) returns the quantity of one item (0 if unknown)
+        Also write tests in tests/test_inventory.py and run them.
+  checks:
+    - file_exists: tests/test_inventory.py
+    - python: |
+        from inventory import Inventory
+        inv = Inventory()
+        inv.add("apel", 3); inv.add("jeruk", 2); inv.add("apel", 1)
+        assert inv.count("apel") == 4 and inv.count("mangga") == 0 and inv.total() == 6
+        inv.remove("apel", 4)
+        assert inv.count("apel") == 0 and inv.total() == 2
+        for bad in (lambda: inv.remove("jeruk", 3), lambda: inv.add("x", 0), lambda: inv.add("x", -1)):
+            try:
+                bad()
+            except ValueError:
+                pass
+            else:
+                raise SystemExit("expected ValueError")
+
+- id: long-todo-cli
+  domain: planning
+  horizon: long
+  max_turns: 60
+  steps:
+    - prompt: |
+        Write a command-line todo app as a single file todo.py (standard library only) that stores
+        its data in todos.json in the current directory:
+        - python todo.py add "text"  -> prints the new item's id (ids start at 1 and increase)
+        - python todo.py list        -> prints one line per open item: "<id> <text>"
+        - python todo.py done <id>   -> marks the item done; it no longer appears in list
+        - python todo.py done <id> for an unknown id prints an error and exits with status 1
+        Test it yourself before you finish.
+  checks:
+    - python: |
+        import os, subprocess, sys
+        if os.path.exists("todos.json"):
+            os.remove("todos.json")
+        def run(*args):
+            return subprocess.run([sys.executable, "todo.py", *args], capture_output=True, text=True)
+        assert run("add", "beli susu").stdout.strip() == "1"
+        assert run("add", "bayar listrik").stdout.strip() == "2"
+        assert run("done", "1").returncode == 0
+        listing = run("list").stdout.strip().splitlines()
+        assert listing == ["2 bayar listrik"], listing
+        assert run("done", "99").returncode == 1

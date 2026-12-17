@@ -1,0 +1,17 @@
+//! The skills hub (port of C-lite's `skills/hub.py`, `scanner.py`, `curator.py` and the
+//! bundled skills).
+//!
+//! * [`sources`]: where a skill or plugin comes from (local, GitHub, git, bundled).
+//! * [`scanner`]: the scan of a whole bundle before anything is written.
+//! * [`hub`]: install, update and remove skills; taps and the skill index.
+//! * [`bundled`]: the skills shipped inside the binary.
+//! * [`curator`]: archive agent-created skills nobody uses, and restore them.
+
+pub mod bundled;
+pub mod curator;
+pub mod hub;
+pub mod scanner;
+pub mod sources;
+
+#[cfg(test)]
+mod tests;

@@ -1,6 +1,7 @@
-//! Plugins and shell hooks (port of `plugins/manifest.py`, `manager.py` and
+//! Plugins and shell hooks (port of `plugins/manifest.py`, `manager.py`, `hub.py` and
 //! `shell_hooks.py`). Both register on the hook bus of [`clite_core::hooks`].
 
+pub mod hub;
 pub mod manager;
 pub mod manifest;
 pub mod shell_hooks;
@@ -15,5 +16,7 @@ pub use shell_hooks::{
     revoke_hooks, run_hook,
 };
 
+#[cfg(test)]
+mod hub_tests;
 #[cfg(test)]
 mod tests;

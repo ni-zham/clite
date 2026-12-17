@@ -464,9 +464,12 @@ async fn webhooks_need_their_signature() {
     assert_eq!(h.post("/api/webhooks/off", &[("authorization", &auth)], body).await.0, StatusCode::NOT_FOUND);
 }
 
-/// The one test that sets the process-wide gateway, so no other test sees it.
+/// The process-wide gateway is set by the tests below one at a time, so no other test sees it.
+static ACTIVE_GATEWAY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn telegram_updates_reach_the_gateway_running_here() {
+    let _one_at_a_time = ACTIVE_GATEWAY.lock().await;
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -513,6 +516,134 @@ async fn telegram_updates_reach_the_gateway_running_here() {
     assert_eq!(seen.len(), 3);
     assert_eq!(seen[0], ("telegram".into(), update.into(), Some("right".into())));
     assert_eq!(seen[2].2, None, "no header reaches the adapter as no secret");
+}
+
+/// WhatsApp end to end: the server's route, a real gateway runner with the WhatsApp adapter,
+/// and a fake Graph API on a loopback port. Every token and secret here is made up.
+#[tokio::test]
+async fn whatsapp_deliveries_reach_the_gateway_running_here() {
+    use std::sync::Mutex;
+
+    use axum::routing::post;
+    use clite_gateway::whatsapp::{
+        ACCESS_TOKEN_ENV, APP_SECRET_ENV, VERIFY_TOKEN_ENV, WhatsAppAdapter, signature as meta_signature,
+    };
+
+    const ACCESS: &str = "fake-whatsapp-token-not-real";
+    const APP_SECRET: &str = "fake-whatsapp-app-secret-not-real";
+    const VERIFY: &str = "fake-whatsapp-verify-not-real";
+    const PHONE: &str = "1098765";
+    const USER: &str = "15550001111";
+
+    let _one_at_a_time = ACTIVE_GATEWAY.lock().await;
+    let sent: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let graph = axum::Router::new()
+        .route(
+            "/v21.0/{phone}/messages",
+            post(
+                |axum::extract::State(sent): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+                 headers: axum::http::HeaderMap,
+                 axum::Json(body): axum::Json<Value>| async move {
+                    let authorized = headers.get("authorization").and_then(|v| v.to_str().ok())
+                        == Some(&format!("Bearer {ACCESS}"));
+                    if !authorized {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({"error": {"message": "bad token"}})),
+                        );
+                    }
+                    let mut sent = sent.lock().unwrap();
+                    sent.push(body);
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({"messages": [{"id": format!("wamid.OUT{}", sent.len())}]})),
+                    )
+                },
+            ),
+        )
+        .with_state(sent.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, graph).await.unwrap() });
+
+    let gateway_home = tempfile::tempdir().unwrap();
+    std::fs::write(gateway_home.path().join("config.yaml"), QUIET).unwrap();
+    std::fs::write(
+        gateway_home.path().join(".env"),
+        format!("{ACCESS_TOKEN_ENV}={ACCESS}\n{APP_SECRET_ENV}={APP_SECRET}\n{VERIFY_TOKEN_ENV}={VERIFY}\n"),
+    )
+    .unwrap();
+    let paths = clite_core::Paths::at(gateway_home.path());
+    let mut factory = DefaultFactory::new(paths.clone());
+    factory.provider = Some("mock".into());
+    let runner = clite_gateway::Runner::new(clite_gateway::RunnerOptions {
+        paths: paths.clone(),
+        factory: Arc::new(factory),
+    });
+    let section = json!({"base_url": base_url, "phone_number_id": PHONE, "allowed_users": [USER]});
+    let adapter = WhatsAppAdapter::new(&section, &clite_core::Config::default(), &paths).unwrap();
+    runner.add_platform(adapter).await.unwrap();
+    runner.start();
+
+    let h = harness_with("server:\n  webhooks_enabled: true\n", None);
+    let off = harness_with("", None);
+    let verify = format!(
+        "/api/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token={VERIFY}&hub.challenge=challenge-1158"
+    );
+    let body = serde_json::to_vec(&json!({
+        "object": "whatsapp_business_account",
+        "entry": [{"id": "WABA", "changes": [{"field": "messages", "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {"display_phone_number": "15550009999", "phone_number_id": PHONE},
+            "contacts": [{"profile": {"name": "Ana"}, "wa_id": USER}],
+            "messages": [{"from": USER, "id": "wamid.IN1", "type": "text", "text": {"body": "hello over the server"}}],
+        }}]}],
+    }))
+    .unwrap();
+    let good = meta_signature(APP_SECRET, &body);
+    let forged = meta_signature("another-secret", &body);
+
+    clite_core::messaging::set_active(None);
+    assert_eq!(h.get(&verify, None).await.0, StatusCode::NOT_FOUND, "no gateway here, no route");
+    assert_eq!(
+        h.post("/api/webhooks/whatsapp", &[("x-hub-signature-256", &good)], body.clone()).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    clite_core::messaging::set_active(Some(runner.clone()));
+    let (status, challenge) = h.get(&verify, None).await;
+    let (wrong, _) =
+        h.get("/api/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=guess&hub.challenge=x", None).await;
+    let (disabled, _) = off.get(&verify, None).await;
+    let (unsigned, _) = h.post("/api/webhooks/whatsapp", &[], body.clone()).await;
+    let (bad, bad_body) =
+        h.post("/api/webhooks/whatsapp", &[("x-hub-signature-256", &forged)], body.clone()).await;
+    let (accepted, accepted_body) =
+        h.post("/api/webhooks/whatsapp", &[("x-hub-signature-256", &good)], body.clone()).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let answer = loop {
+        let found = sent.lock().unwrap().iter().find(|m| m["to"] == USER).cloned();
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no answer reached the Graph API");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    clite_core::messaging::set_active(None);
+    runner.stop().await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(challenge, json!("challenge-1158"), "the challenge comes back as plain text");
+    assert_eq!(wrong, StatusCode::FORBIDDEN);
+    assert_eq!(disabled, StatusCode::NOT_FOUND, "off unless server.webhooks_enabled");
+    assert_eq!(unsigned, StatusCode::UNAUTHORIZED);
+    assert_eq!(bad, StatusCode::UNAUTHORIZED);
+    assert_eq!(bad_body["ok"], json!(false));
+    assert_eq!(accepted, StatusCode::OK);
+    assert_eq!(accepted_body["ok"], json!(true));
+    assert!(answer["text"]["body"].as_str().unwrap().contains("You said: hello over the server"), "{answer}");
+    assert_eq!(answer["context"]["message_id"], "wamid.IN1");
+    assert_eq!(sent.lock().unwrap().len(), 1, "the forged and unsigned deliveries were never answered");
 }
 
 // ── the WebSocket ────────────────────────────────────────────────────────────────────────

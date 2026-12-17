@@ -375,6 +375,7 @@ dependencies = [
  "chrono",
  "clite-core",
  "clite-ext",
+ "clite-memory",
  "clite-providers",
  "clite-state",
  "clite-tools",
@@ -407,6 +408,7 @@ dependencies = [
  "clite-ext",
  "clite-gateway",
  "clite-mcp-server",
+ "clite-memory",
  "clite-providers",
  "clite-rpc",
  "clite-server",
@@ -454,13 +456,16 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clite-core",
+ "clite-providers",
  "clite-state",
  "futures",
  "libc",
  "once_cell",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2",
  "tempfile",
  "tokio",
@@ -478,6 +483,7 @@ dependencies = [
  "axum",
  "chrono",
  "clite-core",
+ "clite-state",
  "clite-tools",
  "dirs",
  "futures",
@@ -548,6 +554,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "clite-memory"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "clite-core",
+ "clite-cron",
+ "clite-providers",
+ "clite-state",
+ "once_cell",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha1",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "clite-providers"
 version = "0.1.0"
 dependencies = [
@@ -609,6 +641,7 @@ dependencies = [
  "chrono",
  "clite-agent",
  "clite-core",
+ "clite-gateway",
  "clite-rpc",
  "clite-state",
  "futures",
