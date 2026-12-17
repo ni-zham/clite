@@ -26,11 +26,12 @@ pub fn platform_factories() -> Vec<(&'static str, PlatformFactory)> {
         ("telegram", crate::telegram::TelegramAdapter::from_config as PlatformFactory),
         ("discord", crate::discord::DiscordAdapter::from_config as PlatformFactory),
         ("slack", crate::slack::SlackAdapter::from_config as PlatformFactory),
+        ("whatsapp", crate::whatsapp::WhatsAppAdapter::from_config as PlatformFactory),
     ]
 }
 
 /// Platforms named in the config that have no adapter in this build yet.
-pub const NOT_YET_PORTED: &[&str] = &["whatsapp"];
+pub const NOT_YET_PORTED: &[&str] = &[];
 
 /// The `.env` keys each platform needs.
 pub fn required_secrets(platform: &str) -> &'static [&'static str] {
@@ -38,6 +39,11 @@ pub fn required_secrets(platform: &str) -> &'static [&'static str] {
         "telegram" => &[crate::telegram::TOKEN_ENV],
         "discord" => &[crate::discord::TOKEN_ENV],
         "slack" => &[crate::slack::APP_TOKEN_ENV, crate::slack::BOT_TOKEN_ENV],
+        "whatsapp" => &[
+            crate::whatsapp::ACCESS_TOKEN_ENV,
+            crate::whatsapp::APP_SECRET_ENV,
+            crate::whatsapp::VERIFY_TOKEN_ENV,
+        ],
         _ => &[],
     }
 }
@@ -442,7 +448,24 @@ mod tests {
             report.contains("slack        enabled  (SLACK_APP_TOKEN, SLACK_BOT_TOKEN are not set)"),
             "{report}"
         );
-        assert!(report.contains("whatsapp     enabled  (not in clite-rust yet)"), "{report}");
+        assert!(
+            report.contains(
+                "whatsapp     enabled  (WHATSAPP_ACCESS_TOKEN, WHATSAPP_APP_SECRET, WHATSAPP_VERIFY_TOKEN are not set)"
+            ),
+            "{report}"
+        );
+        let paths_with_env = {
+            std::fs::write(dir.path().join(".env"), "WHATSAPP_APP_SECRET=fake-whatsapp-secret-not-real\n")
+                .unwrap();
+            Paths::at(dir.path())
+        };
+        let report = status_report(&paths_with_env, &config);
+        assert!(
+            report
+                .contains("whatsapp     enabled  (WHATSAPP_ACCESS_TOKEN, WHATSAPP_VERIFY_TOKEN are not set)"),
+            "{report}"
+        );
+        assert!(report.contains("Adapters in this build: telegram, discord, slack, whatsapp"), "{report}");
         let empty = status_report(&paths, &clite_core::Config::default());
         assert!(empty.contains("No platform is configured"));
     }

@@ -43,10 +43,29 @@ pub trait MessageGateway: Send + Sync {
         };
         self.send_to(&target, &format!("[{label}]\n{text}"), origin).await.map(|_| ())
     }
+    /// [`MessageGateway::deliver_job`] with inline buttons under the message: `buttons` is a
+    /// list of rows, each a list of `{"text", "callback_data"}`. A gateway that cannot draw
+    /// buttons sends the text alone.
+    async fn deliver_job_with_buttons(
+        &self,
+        target: &str,
+        origin: Option<&Value>,
+        label: &str,
+        text: &str,
+        buttons: &Value,
+    ) -> Result<(), String> {
+        let _ = buttons;
+        self.deliver_job(target, origin, label, text).await
+    }
     /// A platform's pushed update reaching the server (`/api/webhooks/<platform>`):
     /// `(HTTP status, accepted)`. 404 when no connected adapter takes it.
     async fn webhook(&self, _platform: &str, _body: &[u8], _secret: Option<&str>) -> (u16, bool) {
         (404, false)
+    }
+    /// A platform's subscription check (WhatsApp's `GET` with `hub.challenge`), given the query
+    /// parameters: `(HTTP status, body to answer with)`. 404 when no connected adapter takes it.
+    async fn webhook_verify(&self, _platform: &str, _query: &HashMap<String, String>) -> (u16, String) {
+        (404, String::new())
     }
 }
 

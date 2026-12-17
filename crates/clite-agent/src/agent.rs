@@ -143,6 +143,8 @@ pub struct Agent {
     max_turns: Option<u32>,
     running: AtomicBool,
     compression_lock: tokio::sync::Mutex<()>,
+    /// Sees every tool call before and after it runs (an unattended task's effect ledger).
+    tool_gate: Mutex<Option<Arc<dyn clite_core::approval::ToolGate>>>,
     iterations_used: AtomicU32,
     weak_self: Weak<Agent>,
 }
@@ -299,6 +301,7 @@ impl Agent {
                 max_turns,
                 running: AtomicBool::new(false),
                 compression_lock: tokio::sync::Mutex::new(()),
+                tool_gate: Mutex::new(None),
                 iterations_used: AtomicU32::new(0),
                 weak_self: weak.clone(),
                 setup,
@@ -546,6 +549,11 @@ impl Agent {
         let text = messages::user_visible_text(&messages[index]);
         self.replace_messages(messages[..index].to_vec());
         Some(text)
+    }
+
+    /// Let `gate` see (and maybe skip) every tool call this agent makes from now on.
+    pub fn set_tool_gate(&self, gate: Option<Arc<dyn clite_core::approval::ToolGate>>) {
+        *self.tool_gate.lock().unwrap() = gate;
     }
 
     pub fn set_title(&self, title: &str) -> String {
@@ -1156,6 +1164,11 @@ impl Agent {
         }
     }
 
+    fn gate_before(&self, name: &str, args: &Value) -> Option<String> {
+        let gate = self.tool_gate.lock().unwrap().clone();
+        gate.and_then(|g| g.before(name, args))
+    }
+
     async fn run_one(
         &self,
         call: &ToolCall,
@@ -1181,6 +1194,7 @@ impl Agent {
             Some(tool) if self.mode() == PermissionMode::Plan && !allowed_in_plan(tool.as_ref()) => {
                 tool_error(clite_tools::gate::PLAN_REFUSAL)
             }
+            Some(_) if let Some(skipped) = self.gate_before(&call.name, &args) => skipped,
             Some(tool) => {
                 let ctx = self.tool_context(&call.id, cancel);
                 let hook = crate::ext::ToolHookCall {
@@ -1202,6 +1216,10 @@ impl Agent {
                         let result = hook.transform(&hook_args, result).await;
                         let result = crate::deps::truncate_output(&result, &self.setup.config);
                         hook.after(&hook_args, &result, started.elapsed().as_secs_f64()).await;
+                        let gate = self.tool_gate.lock().unwrap().clone();
+                        if let Some(gate) = gate {
+                            gate.after(&call.name, &hook_args, &result);
+                        }
                         result
                     }
                 }

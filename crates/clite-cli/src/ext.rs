@@ -82,11 +82,33 @@ pub enum PluginsAction {
     Enable { name: String },
     /// Disable a plugin.
     Disable { name: String },
-    /// Install a plugin from a local directory.
+    /// Install a plugin from a directory, a git URL (`<url>[#<dir>]`), owner/repo/path on
+    /// GitHub, or a catalog name (`plugins.hub.index`). It stays disabled until enabled.
     Install {
         source: String,
+        /// Replace an installed plugin, or install one the scan flagged.
         #[arg(long)]
         force: bool,
+        /// Do not ask after the scan.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Search the plugin catalog.
+    Search {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Show what changed at the source, then replace the installed copy (left disabled).
+    Update {
+        name: Option<String>,
+        /// Replace a plugin you edited yourself, or one whose new version the scan flagged.
+        #[arg(long)]
+        force: bool,
+        /// Do not ask before replacing.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Remove a user-installed plugin.
     Remove { name: String },
@@ -139,22 +161,17 @@ pub enum HooksAction {
     },
 }
 
-#[derive(Debug, Clone, Subcommand)]
-pub enum SkillsAction {
-    /// List the skills, disabled ones included (the default).
-    List,
-    /// Rank the installed skills against a few words.
-    Search {
-        query: String,
-        #[arg(long, default_value_t = 10)]
-        limit: usize,
-    },
-    /// Print a skill, or one of its files.
-    View {
-        name: String,
-        /// A supporting file instead of SKILL.md, e.g. references/api.md.
-        file: Option<String>,
-    },
+/// Ask a yes/no question on the terminal; no terminal means no.
+fn confirm(question: &str) -> bool {
+    if !std::io::stdin().is_terminal() {
+        println!("No answer available (not a terminal); re-run with --yes to go ahead.");
+        return false;
+    }
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).is_ok()
+        && matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
 fn quoted(text: &str) -> String {
@@ -377,7 +394,7 @@ fn plugin_cwd(global: &GlobalArgs) -> PathBuf {
     global.cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default()
 }
 
-fn describe_plugin(info: &plugins::PluginInfo) -> Vec<String> {
+fn describe_plugin(paths: &Paths, info: &plugins::PluginInfo) -> Vec<String> {
     let m = &info.manifest;
     let kind = if m.category.is_empty() { m.kind.clone() } else { format!("{} ({})", m.kind, m.category) };
     let mut lines = vec![
@@ -393,6 +410,15 @@ fn describe_plugin(info: &plugins::PluginInfo) -> Vec<String> {
         ),
         format!("{:<12} {}", "description", if m.description.is_empty() { "-" } else { &m.description }),
     ];
+    if let Some(Value::Object(record)) = plugins::hub::installed_plugins(paths).get(info.name()) {
+        let field = |k: &str| record.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        let mut source = format!("{} {}", field("source"), field("identifier"));
+        let commit = field("commit");
+        if !commit.is_empty() {
+            source.push_str(&format!(" at {}", &commit[..commit.len().min(12)]));
+        }
+        lines.push(format!("{:<12} {source}", "installed"));
+    }
     if !m.requires_env.is_empty() {
         lines.push(format!("{:<12} {} (in .env)", "requires", m.requires_env.join(", ")));
     }
@@ -413,7 +439,7 @@ fn describe_plugin(info: &plugins::PluginInfo) -> Vec<String> {
     lines
 }
 
-pub fn plugins(
+pub async fn plugins(
     paths: &Paths,
     config: &Config,
     global: &GlobalArgs,
@@ -442,28 +468,140 @@ pub fn plugins(
         }
         PluginsAction::Enable { name } => toggle(paths, &cwd, &name, true),
         PluginsAction::Disable { name } => toggle(paths, &cwd, &name, false),
-        PluginsAction::Install { source, force } => match plugins::install_plugin(paths, &source, force) {
-            Ok(info) => {
-                println!("Installed {} {} into {}", info.name(), info.manifest.version, info.path.display());
-                println!("Review it, then enable it with: clite-rust plugins enable {}", info.name());
-                Ok(0)
+        PluginsAction::Install { source, force, yes } => {
+            let hub = plugins::hub::PluginHub::new(paths, config);
+            let mut ask = |staged: &plugins::hub::Staged| {
+                let lines = staged.report.lines();
+                if lines.is_empty() {
+                    println!("Scan: nothing to report.");
+                } else {
+                    println!("Scan:");
+                    lines.iter().for_each(|l| println!("  {l}"));
+                }
+                force
+                    || yes
+                    || staged.report.clean()
+                    || confirm(&format!("Install {}?", staged.manifest.name))
+            };
+            match hub.install(&source, force, &mut ask).await {
+                Ok((staged, path)) => {
+                    println!(
+                        "Installed {} {} into {}",
+                        staged.manifest.name,
+                        staged.manifest.version,
+                        path.display()
+                    );
+                    println!(
+                        "Review it, then enable it with: clite-rust plugins enable {}",
+                        staged.manifest.name
+                    );
+                    Ok(0)
+                }
+                Err(e) => {
+                    println!("Not installed: {e}");
+                    Ok(1)
+                }
             }
-            Err(e) => {
-                println!("Not installed: {e}");
-                Ok(1)
+        }
+        PluginsAction::Search { query, limit } => {
+            let hub = plugins::hub::PluginHub::new(paths, config);
+            if hub.index_locations().is_empty() {
+                println!(
+                    "No plugin catalog is configured. Set plugins.hub.index in config.yaml to a catalog file or URL."
+                );
+                return Ok(1);
             }
-        },
+            let results = hub.search(&query, limit.clamp(1, 100)).await;
+            for problem in &results.problems {
+                eprintln!("warning: {problem}");
+            }
+            if results.entries.is_empty() {
+                if results.problems.is_empty() {
+                    println!("Nothing matches {}.", quoted(&query));
+                }
+                return Ok(1);
+            }
+            let installed = plugins::discover(paths, &cwd);
+            for entry in &results.entries {
+                let field = |k: &str| entry.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+                let name = field("name");
+                let mark = if installed.contains_key(&name) { "*" } else { " " };
+                let description: String = field("description").chars().take(70).collect();
+                println!("{mark} {name:<28} {:<16} {description}", field("kind"));
+            }
+            println!(
+                "\n{} result(s); * = installed. Install one with: clite-rust plugins install <name>",
+                results.entries.len()
+            );
+            Ok(0)
+        }
+        PluginsAction::Update { name, force, yes } => {
+            let hub = plugins::hub::PluginHub::new(paths, config);
+            let names: Vec<String> = match name {
+                Some(n) => vec![n],
+                None => plugins::hub::installed_plugins(paths).keys().cloned().collect(),
+            };
+            if names.is_empty() {
+                println!("No plugin was installed from a source, so there is nothing to update.");
+                return Ok(0);
+            }
+            let mut failed = 0;
+            for name in names {
+                let plan = match hub.plan_update(&name).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        println!("{name}: {e}");
+                        failed += 1;
+                        continue;
+                    }
+                };
+                println!("{}", plan.summary());
+                plan.lines().iter().for_each(|l| println!("{l}"));
+                if plan.up_to_date() {
+                    continue;
+                }
+                if plan.edited_locally && !force {
+                    println!(
+                        "Not updated: {name} was edited since it was installed. --force replaces your changes."
+                    );
+                    failed += 1;
+                    continue;
+                }
+                if plan.staged.report.blocked() && !force {
+                    println!("Not updated: the scan flagged the new version of {name}:");
+                    plan.staged.report.lines().iter().for_each(|l| println!("  {l}"));
+                    failed += 1;
+                    continue;
+                }
+                if !yes && !confirm(&format!("Replace the installed {name} with this version?")) {
+                    println!("{name}: skipped.");
+                    continue;
+                }
+                match hub.apply_update(&plan, force) {
+                    Ok(_) => {
+                        println!("Updated {name} to {}.", plan.staged.manifest.version);
+                        println!("It is disabled until you enable it: clite-rust plugins enable {name}");
+                    }
+                    Err(e) => {
+                        println!("{name}: {e}");
+                        failed += 1;
+                    }
+                }
+            }
+            Ok(i32::from(failed > 0))
+        }
         PluginsAction::Remove { name } => {
             if !plugins::remove_plugin(paths, &name) {
                 println!("No user-installed plugin named {}.", quoted(&name));
                 return Ok(1);
             }
+            let _ = plugins::hub::PluginHub::new(paths, config).forget(&name);
             println!("Removed {name}.");
             Ok(0)
         }
         PluginsAction::Info { name } => match plugins::discover(paths, &cwd).get(&name) {
             Some(info) => {
-                for line in describe_plugin(info) {
+                for line in describe_plugin(paths, info) {
                     println!("{line}");
                 }
                 Ok(0)
@@ -676,59 +814,6 @@ pub fn hooks(paths: &Paths, config: &Config, action: Option<HooksAction>) -> any
                 }
             }
             Ok(0)
-        }
-    }
-}
-
-// ── skills ───────────────────────────────────────────────────────────────────────────────
-
-pub fn skills(paths: &Paths, config: &Config, global: &GlobalArgs, action: Option<SkillsAction>) -> i32 {
-    use clite_tools::tools::skills::{discover_skills, linked_files, read_skill_file, search_skills};
-    let cwd = plugin_cwd(global);
-    let all = discover_skills(&cwd, paths, config, true, true);
-    let line = |s: &clite_tools::tools::skills::Skill| {
-        let category = if s.category.is_empty() { "general" } else { &s.category };
-        let description: String = s.description.chars().take(70).collect();
-        format!("{:<30} {:<9} {category:<22} {description}", s.name, s.tier)
-    };
-    match action.unwrap_or(SkillsAction::List) {
-        SkillsAction::List => {
-            if all.is_empty() {
-                println!("No skills installed.");
-            }
-            all.iter().for_each(|s| println!("{}", line(s)));
-            0
-        }
-        SkillsAction::Search { query, limit } => {
-            let found = search_skills(&all, &query, limit.clamp(1, 50));
-            if found.is_empty() {
-                println!("Nothing matches {}.", quoted(&query));
-                return 1;
-            }
-            found.iter().for_each(|i| println!("{}", line(&all[*i])));
-            0
-        }
-        SkillsAction::View { name, file } => {
-            let Some(skill) = all.iter().find(|s| s.name == name) else {
-                println!("No skill named {}.", quoted(&name));
-                return 1;
-            };
-            match read_skill_file(skill, file.as_deref()) {
-                Ok(text) => {
-                    println!("# {} ({}) — {}\n", skill.name, skill.tier, skill.directory.display());
-                    println!("{text}");
-                    if file.is_none() {
-                        for (kind, files) in linked_files(skill) {
-                            println!("\n{kind}: {}", files.join(", "));
-                        }
-                    }
-                    0
-                }
-                Err(e) => {
-                    println!("{e}");
-                    1
-                }
-            }
         }
     }
 }

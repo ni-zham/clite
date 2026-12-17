@@ -209,10 +209,22 @@ fn frontmatter(text: &str) -> Option<serde_yaml::Mapping> {
     serde_yaml::from_str::<serde_yaml::Value>(&rest[..end]).ok()?.as_mapping().cloned()
 }
 
-/// Skills under `<home>/skills`: every `SKILL.md`, named by its frontmatter or its folder,
+/// Skills under `<home>/skills`, then the bundled ones under `<home>/bundled/skills` (a local
+/// skill of the same name wins): every `SKILL.md`, named by its frontmatter or its folder,
 /// with the folder above it as the category.
 pub fn discover_skills(paths: &Paths) -> Vec<SkillInfo> {
-    let root = paths.skills_dir();
+    let mut found = discover_skills_in(&paths.skills_dir());
+    for bundled in discover_skills_in(&clite_tools::tools::skills::bundled_skills_dir(paths)) {
+        if !found.iter().any(|s| s.name == bundled.name) {
+            found.push(bundled);
+        }
+    }
+    found.sort_by(|a, b| (a.category.as_str(), a.name.as_str()).cmp(&(b.category.as_str(), b.name.as_str())));
+    found
+}
+
+fn discover_skills_in(root: &Path) -> Vec<SkillInfo> {
+    let root = root.to_path_buf();
     let mut found = Vec::new();
     let mut stack = vec![root.clone()];
     while let Some(dir) = stack.pop() {
@@ -245,7 +257,6 @@ pub fn discover_skills(paths: &Paths) -> Vec<SkillInfo> {
             }
         }
     }
-    found.sort_by(|a, b| (a.category.as_str(), a.name.as_str()).cmp(&(b.category.as_str(), b.name.as_str())));
     found
 }
 

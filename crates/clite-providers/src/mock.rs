@@ -31,7 +31,7 @@ use crate::errors::http_error;
 use crate::wire::{chat_tools, internal_messages, py_dumps, py_repr, text_of};
 
 static MEMORY_BLOCK: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?s)\s*<memory-context>.*?</memory-context>\s*").unwrap());
+    Lazy::new(|| Regex::new(r"(?s)\s*<(memory|mode)-context>.*?</(memory|mode)-context>\s*").unwrap());
 // One or more "[System note: ...]" paragraphs closing the message.
 static SYSTEM_NOTES: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:\s*\[System note: [^\]]*\])+\s*$").unwrap());
 static DIRECTIVE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)^!(\w+)\s*(.*)$").unwrap());
