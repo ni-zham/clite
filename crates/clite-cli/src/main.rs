@@ -102,6 +102,14 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             clite_rpc::stdio::serve(hub, &platform, tokio::io::stdin(), tokio::io::stdout()).await?;
             Ok(0)
         }
+        Some(Command::Acp) => {
+            let mut factory = clite_rpc::hub::DefaultFactory::new(paths.clone());
+            factory.provider = global.provider.clone();
+            factory.max_turns = global.max_turns;
+            clite_rpc::acp::serve(std::sync::Arc::new(factory), tokio::io::stdin(), tokio::io::stdout())
+                .await?;
+            Ok(0)
+        }
         Some(Command::Serve { action: Some(cli::ServeAction::Token { action }), .. }) => {
             Ok(serve_tokens(&paths, action))
         }

@@ -90,6 +90,8 @@ pub enum Command {
         #[arg(long, value_name = "NAME")]
         platform: Option<String>,
     },
+    /// Agent Client Protocol server for editors (Zed and others), on stdio.
+    Acp,
     /// Run the HTTP and WebSocket server (the dashboard, the desktop and Android apps, remote
     /// clients). The session token is read from CLITE_SESSION_TOKEN; without it one is made.
     /// For a token that outlives this process, see `serve token create`.
