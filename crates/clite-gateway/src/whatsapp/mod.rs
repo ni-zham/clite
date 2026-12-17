@@ -13,8 +13,9 @@
 //!
 //! `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_APP_SECRET` and `WHATSAPP_VERIFY_TOKEN` come from the
 //! environment or `.env`. WhatsApp pushes messages to a webhook: point the app's callback URL at
-//! `/api/webhooks/whatsapp` of `clite-rust serve --gateway`. Meta's subscription check (a `GET`
-//! with `hub.verify_token`) is answered only for the verify token, and every `POST` must carry
+//! `/api/webhooks/whatsapp` of `clite-rust serve --gateway`, with `server.webhooks_enabled: true`.
+//! Meta's subscription check (a `GET` with `hub.verify_token`) is answered only for the verify
+//! token, and every `POST` must carry
 //! `X-Hub-Signature-256`, an HMAC of the body under the app secret; both are compared in constant
 //! time and a bad signature is refused before the body is parsed.
 //!
