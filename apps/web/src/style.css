@@ -249,8 +249,11 @@ main {
   gap: 4px;
   padding: 10px 16px 0;
   border-bottom: 1px solid var(--line);
+  overflow-x: auto;
 }
 #tabs button {
+  flex: none;
+  white-space: nowrap;
   border: none;
   background: none;
   border-bottom: 2px solid transparent;
