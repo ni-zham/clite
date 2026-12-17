@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod compress;
+pub mod consolidation;
 pub mod delegation;
 pub mod deps;
 mod ext;

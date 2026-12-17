@@ -147,7 +147,7 @@ pub struct CompressSettings {
 
 impl CompressSettings {
     pub fn from_config(config: &Config, context_length: u64) -> Self {
-        let mut percent = config.get_f64("compression.threshold").filter(|v| *v > 0.0).unwrap_or(0.5);
+        let mut percent = config.get_f64("compression.threshold").filter(|v| *v > 0.0).unwrap_or(0.85);
         if context_length < SMALL_WINDOW_LIMIT {
             percent = percent.max(SMALL_WINDOW_THRESHOLD);
         }
@@ -488,6 +488,23 @@ mod tests {
         s.protect_first_n = first;
         s.protect_last_n = last;
         s
+    }
+
+    #[test]
+    fn a_threshold_above_the_small_window_floor_is_kept() {
+        let c = Config::from_yaml("compression:\n  threshold: 0.85\n").unwrap();
+        // 128k (the default when the window is unknown): 0.85 is above the 0.75 floor.
+        let s = CompressSettings::from_config(&c, 128_000);
+        assert_eq!(s.threshold_percent, 0.85);
+        assert_eq!(s.threshold_tokens, 108_800);
+        assert!(!s.should_compress(108_799));
+        assert!(s.should_compress(108_800));
+        // A large window keeps it too.
+        assert_eq!(CompressSettings::from_config(&c, 1_000_000).threshold_tokens, 850_000);
+        // Below the floor on a small window, the floor wins.
+        let low = Config::from_yaml("compression:\n  threshold: 0.5\n").unwrap();
+        assert_eq!(CompressSettings::from_config(&low, 128_000).threshold_percent, SMALL_WINDOW_THRESHOLD);
+        assert_eq!(CompressSettings::from_config(&low, 1_000_000).threshold_percent, 0.5);
     }
 
     fn convo(n: usize) -> Vec<Message> {

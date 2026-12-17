@@ -7,6 +7,9 @@ use super::*;
 
 const DAY: f64 = 86_400.0;
 
+/// `maybe_consolidate` keeps process-wide state (the running lock, last runs): its tests take turns.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Fake {
     answers: Mutex<VecDeque<Result<String, String>>>,
     prompts: Mutex<Vec<String>>,
@@ -199,6 +202,7 @@ async fn failures_retry_then_give_up() {
 
 #[tokio::test]
 async fn maybe_consolidate_respects_interval_and_switch() {
+    let _serial = SERIAL.lock().await;
     reset_consolidation_state();
     let (_dir, db, vault) = setup();
     let fake = Fake::new(vec![]);
@@ -223,4 +227,19 @@ fn settings_read_the_config() {
     assert_eq!(s.backfill_days, 0.0);
     assert_eq!(s.interval_seconds, 60.0);
     assert_eq!(s.min_messages, 4);
+}
+
+#[tokio::test]
+async fn maybe_consolidate_interval_survives_a_new_process() {
+    let _serial = SERIAL.lock().await;
+    let (_dir, db, vault) = setup();
+    let fake = Fake::new(vec![]);
+    let model = Consolidator { provider: &fake, model: "aux".into(), cancel: CancellationToken::new() };
+    reset_consolidation_state();
+    assert!(maybe_consolidate(&db, &vault, &settings(), &model, None, Some(2e9)).await.is_some());
+    assert!(db.get_meta(LAST_PASS_KEY).unwrap().is_some());
+    // A second process on the same home starts with no memory of the pass.
+    reset_consolidation_state();
+    assert!(maybe_consolidate(&db, &vault, &settings(), &model, None, Some(2e9 + 60.0)).await.is_none());
+    assert!(maybe_consolidate(&db, &vault, &settings(), &model, None, Some(2e9 + 7200.0)).await.is_some());
 }

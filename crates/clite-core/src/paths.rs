@@ -78,6 +78,10 @@ impl Paths {
     pub fn state_db(&self) -> PathBuf {
         self.home.join("state.db")
     }
+    /// The durable session journal (`journal.enabled`).
+    pub fn journal_dir(&self) -> PathBuf {
+        self.home.join("journal")
+    }
     pub fn memories_dir(&self) -> PathBuf {
         self.home.join("memories")
     }

@@ -5,9 +5,10 @@
 //! in-memory store the tests use. The trait mirrors the `SessionDb` API one to one.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use clite_core::{Message, Usage};
+use clite_state::journal::{Event, Journal};
 use clite_state::{SearchHit, SessionDb, SessionInfo};
 
 pub trait Store: Send + Sync {
@@ -115,6 +116,149 @@ impl Store for SessionDb {
         exclude_session: Option<&str>,
     ) -> anyhow::Result<Vec<SearchHit>> {
         SessionDb::search(self, query, limit, exclude_session)
+    }
+}
+
+/// Put the durable journal in front of `store` when `journal.enabled` (the default), and prune
+/// journals older than `journal.keep_days`. A journal directory that cannot be opened logs a
+/// warning and leaves the store as it is.
+pub fn journaled(
+    store: Arc<dyn Store>,
+    paths: &clite_core::Paths,
+    config: &clite_core::Config,
+) -> Arc<dyn Store> {
+    if !config.get_bool("journal.enabled", true) {
+        return store;
+    }
+    match Journal::open(&paths.journal_dir(), config.get_bool("journal.fsync", true)) {
+        Ok(journal) => {
+            let pruned = journal.prune(config.get_f64("journal.keep_days").unwrap_or(30.0));
+            if pruned > 0 {
+                tracing::info!("session journal: pruned {pruned} old journal(s)");
+            }
+            Arc::new(Journaled::new(store, Arc::new(journal)))
+        }
+        Err(e) => {
+            tracing::warn!("session journal off: {e:#}");
+            store
+        }
+    }
+}
+
+/// A store that writes every session change to the durable journal before the inner store.
+///
+/// Write-ahead: the journal line is on disk (fsynced when `journal.fsync` is on) before the
+/// database sees the change, so a machine crash can lose at most a write that never returned.
+/// A journal that cannot be written logs a warning and never stops the chat. Reads go to the
+/// inner store alone.
+pub struct Journaled {
+    inner: Arc<dyn Store>,
+    journal: Arc<Journal>,
+}
+
+impl Journaled {
+    pub fn new(inner: Arc<dyn Store>, journal: Arc<Journal>) -> Self {
+        Journaled { inner, journal }
+    }
+
+    pub fn journal(&self) -> &Arc<Journal> {
+        &self.journal
+    }
+
+    fn log(&self, session_id: &str, event: Event) {
+        if let Err(e) = self.journal.record(session_id, event) {
+            tracing::warn!("session journal: {e:#}");
+        }
+    }
+}
+
+impl Store for Journaled {
+    fn create_session(
+        &self,
+        id: &str,
+        source: &str,
+        model: &str,
+        parent_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        // `create_session` is idempotent; journal only a session the store does not know yet.
+        if !matches!(self.inner.get_session(id), Ok(Some(_))) {
+            self.log(
+                id,
+                Event::Session {
+                    source: source.to_string(),
+                    model: model.to_string(),
+                    parent_id: parent_id.map(str::to_string),
+                },
+            );
+        }
+        self.inner.create_session(id, source, model, parent_id)
+    }
+    fn get_session(&self, id: &str) -> anyhow::Result<Option<SessionInfo>> {
+        self.inner.get_session(id)
+    }
+    fn list_sessions(&self, limit: usize, include_archived: bool) -> anyhow::Result<Vec<SessionInfo>> {
+        self.inner.list_sessions(limit, include_archived)
+    }
+    fn resolve_session(&self, needle: &str) -> anyhow::Result<Option<String>> {
+        self.inner.resolve_session(needle)
+    }
+    fn append_messages(&self, session_id: &str, messages: &[Message]) -> anyhow::Result<()> {
+        if !messages.is_empty() {
+            self.log(session_id, Event::Append { messages: messages.to_vec() });
+        }
+        self.inner.append_messages(session_id, messages)
+    }
+    fn replace_messages(&self, session_id: &str, messages: &[Message]) -> anyhow::Result<()> {
+        self.log(session_id, Event::Replace { messages: messages.to_vec() });
+        self.inner.replace_messages(session_id, messages)
+    }
+    fn load_messages(&self, session_id: &str) -> anyhow::Result<Vec<Message>> {
+        self.inner.load_messages(session_id)
+    }
+    fn set_title(&self, session_id: &str, title: &str) -> anyhow::Result<()> {
+        self.log(session_id, Event::Title { title: title.to_string() });
+        self.inner.set_title(session_id, title)
+    }
+    fn set_model(&self, session_id: &str, model: &str) -> anyhow::Result<()> {
+        self.log(session_id, Event::Model { model: model.to_string() });
+        self.inner.set_model(session_id, model)
+    }
+    fn set_pinned(&self, session_id: &str, pinned: bool) -> anyhow::Result<()> {
+        self.log(session_id, Event::Pinned { pinned });
+        self.inner.set_pinned(session_id, pinned)
+    }
+    fn set_archived(&self, session_id: &str, archived: bool) -> anyhow::Result<()> {
+        self.log(session_id, Event::Archived { archived });
+        self.inner.set_archived(session_id, archived)
+    }
+    fn add_usage(&self, session_id: &str, usage: &Usage) -> anyhow::Result<()> {
+        self.inner.add_usage(session_id, usage)
+    }
+    fn add_usage_cost(&self, session_id: &str, usage: &Usage, cost_usd: Option<f64>) -> anyhow::Result<()> {
+        self.inner.add_usage_cost(session_id, usage, cost_usd)
+    }
+    fn session_cost(&self, session_id: &str) -> anyhow::Result<(u64, Option<f64>)> {
+        self.inner.session_cost(session_id)
+    }
+    fn delete_session(&self, session_id: &str) -> anyhow::Result<bool> {
+        let deleted = self.inner.delete_session(session_id)?;
+        // A deleted session leaves no copy behind.
+        if let Err(e) = self.journal.remove(session_id) {
+            tracing::warn!("session journal: {e:#}");
+        }
+        Ok(deleted)
+    }
+    fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        exclude_session: Option<&str>,
+    ) -> anyhow::Result<Vec<SearchHit>> {
+        self.inner.search(query, limit, exclude_session)
+    }
+    fn set_hidden(&self, session_id: &str, hidden: bool) -> anyhow::Result<()> {
+        self.log(session_id, Event::Hidden { hidden });
+        self.inner.set_hidden(session_id, hidden)
     }
 }
 
