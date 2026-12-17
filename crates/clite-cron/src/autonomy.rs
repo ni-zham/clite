@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::answers::Autonomy;
+use crate::channels::Channels;
 use crate::discovery::{notify_proposals, run_discovery};
 use crate::effects::EffectLedger;
 use crate::goals::GoalStore;
@@ -175,6 +176,8 @@ pub struct LoopContext {
     pub clock: Clock,
     /// How often a waiting approval and a running task's lease are looked after.
     pub poll: Duration,
+    /// The operator channel's health: probed each tick while degraded.
+    pub channels: Option<Channels>,
 }
 
 impl LoopContext {
@@ -193,6 +196,7 @@ impl LoopContext {
             shutdown: CancellationToken::new(),
             clock: Arc::new(crate::now),
             poll: crate::operator::POLL,
+            channels: None,
         }
     }
 
@@ -338,6 +342,7 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
     );
     channel.poll = ctx.poll;
     channel.stop = cancel.clone();
+    channel.degraded = crate::channels::degraded(&home.guard.directory).is_some();
     let channel = Arc::new(channel);
 
     let ledger =
@@ -723,6 +728,9 @@ pub async fn autonomy_tick(ctx: &LoopContext, force: bool) -> Vec<Value> {
     }
     let home = &ctx.home;
     let now = ctx.now();
+    if let Some(channels) = &ctx.channels {
+        channels.probe(ctx.deliver.as_ref(), now).await;
+    }
     run_discovery(home, ctx.jobs.as_ref(), settings, now); // finding work is always allowed
     announce_budget_level(home, &ctx.deliver, settings, now).await;
     notify_proposals(home, &ctx.deliver, settings, now).await;
@@ -776,8 +784,11 @@ impl AutonomyLoop {
 
     fn context(&self, stop: &CancellationToken) -> (LoopContext, Duration) {
         let config = Config::load(&self.paths.config_file()).unwrap_or_default();
-        let mut ctx = LoopContext::for_home(&self.paths, &config, self.runner.clone(), self.deliver.clone());
+        let channels = Channels::for_home(&self.paths, &config);
+        let deliver = crate::channels::resilient(self.deliver.clone(), channels.clone());
+        let mut ctx = LoopContext::for_home(&self.paths, &config, self.runner.clone(), deliver);
         ctx.shutdown = stop.clone();
+        ctx.channels = Some(channels);
         let interval = config.get_f64("autonomy.interval_seconds").filter(|s| *s > 0.0).unwrap_or(120.0);
         (ctx, Duration::from_secs_f64(interval.max(5.0)))
     }
@@ -796,6 +807,9 @@ impl AutonomyLoop {
                 return;
             }
             let (ctx, interval) = self.context(&stop);
+            if let Some(channels) = &ctx.channels {
+                channels.beat("autonomy", interval.as_secs_f64(), crate::now());
+            }
             for o in autonomy_tick(&ctx, false).await {
                 tracing::info!(
                     "task {}: {}",

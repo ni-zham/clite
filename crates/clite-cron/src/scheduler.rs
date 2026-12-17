@@ -660,14 +660,11 @@ impl Scheduler {
     pub async fn tick_once(&self) -> Vec<Value> {
         let config = Config::load(&self.paths.config_file()).unwrap_or_default();
         let store = JobStore::for_home(&self.paths, &config);
-        tick(
-            &store,
-            self.runner.as_ref(),
-            self.deliver.as_ref(),
-            &TickOptions::from_config(&config),
-            crate::now(),
-        )
-        .await
+        let channels = crate::channels::Channels::for_home(&self.paths, &config);
+        channels.beat("cron", self.interval.as_secs_f64(), crate::now());
+        let deliver = crate::channels::resilient(self.deliver.clone(), channels);
+        tick(&store, self.runner.as_ref(), deliver.as_ref(), &TickOptions::from_config(&config), crate::now())
+            .await
     }
 
     /// Tick until `stop` is cancelled.

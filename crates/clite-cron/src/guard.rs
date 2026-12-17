@@ -227,6 +227,10 @@ impl Guard {
         if let Some(stop) = self.stopped() {
             return Some(format!("stopped: {}", stop["reason"].as_str().unwrap_or("stopped")));
         }
+        if let Some(state) = crate::channels::degraded(&self.directory) {
+            let reason = state.get("reason").and_then(Value::as_str).unwrap_or("");
+            return Some(format!("degraded: the operator cannot be reached ({reason})"));
+        }
         if at_least(self.budget_level(now), "finishing") {
             return Some(format!(
                 "daily budget at {:.0}%: running work finishes, nothing new starts",

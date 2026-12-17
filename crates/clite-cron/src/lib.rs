@@ -15,6 +15,7 @@
 
 pub mod answers;
 pub mod autonomy;
+pub mod channels;
 pub mod discovery;
 pub mod effects;
 pub mod feedback;
