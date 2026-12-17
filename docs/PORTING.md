@@ -108,7 +108,7 @@ webhook.
 | Skill bawaan (`bundled/skills`, ~30) | Disalin apa adanya | belum |
 | `acp/` | Agent Client Protocol untuk editor | belum |
 | `evals/` | Eval dan evolve harness | ada (`clite-memory`: `evals.rs`, `suite.rs`, `evolve.rs`; `evolve_code.py` tidak diport) |
-| `apps/web` | Dashboard React | dipakai ulang lewat server Rust |
+| `apps/web` | Dashboard React | dipakai ulang lewat server Rust (sumber di `apps/web`, build ke `crates/clite-server/static`) |
 | `apps/desktop` | Electron | diganti cangkang Rust |
 | `apps/android` | Klien Java | dipakai ulang lewat server Rust |
 
@@ -338,8 +338,20 @@ Tiap fase satu branch dan satu PR ke `main`. Tes harus hijau dan fitur baru puny
       `clite-desktop` (host saja), README, PORTING, plus `SHA256SUMS`; tanpa tanda tangan, tanpa
       unggah. Di mesin ini hanya `x86_64-unknown-linux-gnu` yang terbangun; Windows (MinGW) dan
       macOS (osxcross/zigbuild) dilewati karena toolchain-nya tidak ada
-- [ ] Restyle dashboard web dari sumber `apps/web`: menunggu persetujuan pemilik untuk
-      `npm install` (Vite/React). Sampai itu, yang disajikan adalah build mirror apa adanya
+- [x] Restyle dashboard web dari sumber `apps/web`: sumber `apps/web` dan `packages/shared`
+      disalin dari mirror (npm workspaces, `package-lock.json` dipangkas ke dua workspace itu, versi
+      sama dengan mirror, tanpa paket baru). Build Vite kini langsung ke
+      `crates/clite-server/static/`; `build-info.json` mencatat hash sumber dan tes Rust
+      `the_built_in_dashboard_matches_its_sources` gagal bila build basi. `build.rs` di
+      `clite-server` membuat crate ikut dibangun ulang saat `static/` berubah. Palet: kertas dan
+      batu hangat (terang: `#f5f2ec` latar, `#fbf9f5` panel, `#dcd5c9` garis, `#24211d` teks,
+      `#675f54` teks redup), arang (gelap: `#1a1917`, `#22201d`, `#3a362f`, `#ece7de`, `#a8a093`),
+      satu aksen teal-hijau `#0b6e69` / `#4fb8b1` (sama dengan desktop dan Android), bata
+      `#a3321f` / `#ea8f80` untuk bahaya, oker `#8a5a00` / `#d9a441` untuk peringatan; semua teks
+      lulus WCAG AA. Tanpa gradien, glow, blur, atau ikon. Netral di cangkang desktop dan Android
+      ikut disamakan. Tangkapan layar: `docs/img/dashboard-light.png`, `docs/img/dashboard-dark.png`.
+      Membangun ulang dashboard (Node 22+): `npm ci && npm run build --workspace apps/web`; tes web:
+      `npm test --workspaces`
 - [ ] Halaman dashboard milik plugin (`/api/plugin-pages`, listener terpisah di Python) masih
       daftar kosong
 
