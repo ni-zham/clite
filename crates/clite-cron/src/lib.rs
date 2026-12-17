@@ -22,6 +22,7 @@ pub mod goals;
 pub mod guard;
 pub mod history;
 pub mod jobs;
+pub mod learning;
 pub mod metacog;
 pub mod operator;
 pub mod reports;

@@ -24,6 +24,7 @@
 //! (`learning.py`), the effect ledger (`effects.py`), overnight ideas and channel probes.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -36,6 +37,7 @@ use crate::discovery::{notify_proposals, run_discovery};
 use crate::effects::EffectLedger;
 use crate::goals::GoalStore;
 use crate::jobs::JobStore;
+use crate::learning::{Ended, Learning, LessonBook, learn, lessons_for};
 use crate::metacog::{Assessment, assess, critic, record_calibration};
 use crate::operator::{OperatorChannel, guardrail_text, question_buttons};
 use crate::reports::{Deliver, daily_digest, notify, question_text, settle_escalations};
@@ -353,12 +355,15 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
         t => t,
     };
     let subresults = if phase == "synthesize" { subtask_results(ctx, &task) } else { Vec::new() };
-    let mut prompt = build_task_prompt(
-        &task,
-        &ctx.runner.task_context(&toolsets),
-        &results_of(ctx, &strings(&task, "depends_on")),
-        &subresults,
-    );
+    let (lessons, lesson_ids) = if settings.vault_enabled {
+        lessons_for(&LessonBook::new(&home.queue.directory), &task, ctx.now())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut context = ctx.runner.task_context(&toolsets);
+    context.lessons = lessons;
+    let mut prompt =
+        build_task_prompt(&task, &context, &results_of(ctx, &strings(&task, "depends_on")), &subresults);
     prompt.push_str("\n\n");
     prompt.push_str(&guardrail_text(&mode));
     if phase == "plan" {
@@ -404,7 +409,7 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
             }
         }
     };
-    let mut notes = RunNotes::default();
+    let mut notes = RunNotes { lesson_ids, ..RunNotes::default() };
     match result {
         Err(e) => {
             let error = format!("{e:#}");
@@ -444,6 +449,8 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
 #[derive(Default)]
 struct RunNotes {
     tools: Vec<ToolUse>,
+    /// The lessons the run was shown, judged by how it ends.
+    lesson_ids: Vec<i64>,
     tokens: u64,
     cost: f64,
     denied: u64,
@@ -502,7 +509,7 @@ async fn think_first(
     (Some(assessment), phase, None)
 }
 
-/// Account everything the run spent (its side calls too) and act on a tripwire.
+/// Learn from the run, account everything it spent (its side calls too) and act on a tripwire.
 async fn after_run(
     ctx: &LoopContext,
     task: &Task,
@@ -510,9 +517,35 @@ async fn after_run(
     notes: &RunNotes,
     side: Option<&Tally>,
 ) {
+    let status = outcome["status"].as_str().unwrap_or("failed").to_string();
+    let book = LessonBook::new(&ctx.home.queue.directory);
+    // `<home>/skills`: the queue lives in `<home>/cron/autonomy`.
+    let skills_dir = ctx
+        .home
+        .queue
+        .directory
+        .parent()
+        .and_then(Path::parent)
+        .map(|home| home.join("skills"))
+        .unwrap_or_else(|| ctx.home.queue.directory.join("skills"));
+    let learning = Learning {
+        book: &book,
+        skills_dir: &skills_dir,
+        lessons: ctx.settings.lessons && ctx.settings.vault_enabled && side.is_some(),
+        side: side.map(|s| s as &dyn crate::scheduler::SideModel),
+    };
+    let ended = Ended {
+        status: &status,
+        error: outcome["error"].as_str(),
+        tools: &notes.tools,
+        summary: RunRecord { tools: &notes.tools }.summary(12),
+        lesson_ids: &notes.lesson_ids,
+    };
+    if let Some(lesson) = learn(task, &ended, &learning, ctx.now()).await {
+        outcome["lesson"] = json!(lesson);
+    }
     let (side_tokens, side_cost) = side.map(Tally::spent).unwrap_or_default();
     outcome["side_tokens"] = json!(side_tokens);
-    let status = outcome["status"].as_str().unwrap_or("failed").to_string();
     let tripped = ctx.home.guard.record_run_denied(
         id(task),
         &status,

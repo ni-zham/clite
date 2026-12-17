@@ -547,3 +547,37 @@ async fn a_lean_budget_skips_the_side_calls() {
     assert_eq!(w.tick().await[0]["status"], "done");
     assert!(side.prompts.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_retried_task_leaves_a_lesson_that_the_next_similar_task_sees() {
+    let w = World::with(
+        vec![
+            Step { answer: "partial".into(), incomplete: true, ..Step::default() },
+            says("Renewed the TLS certificate on vm-web after loading the DNS token."),
+            says("Renewed the TLS certificate on vm-api."),
+        ],
+        |s| s.assess = false,
+    );
+    let side = w.script.with_side(&[
+        "the critic could not judge this",
+        "Certificates: the first try stopped halfway.",
+        r#"{"pass": true}"#,
+        "Load the DNS token before renewing a certificate.",
+        r#"{"pass": true}"#,
+    ]);
+    w.add("Renew the TLS certificate on vm-web");
+    let first = w.tick().await;
+    assert_eq!(first[0]["status"], PENDING);
+    assert!(first[0]["lesson"].is_i64(), "{first:?}");
+    w.advance(3600.0);
+    let outcomes = w.tick().await;
+    assert_eq!(outcomes[0]["status"], "done", "{outcomes:?}");
+    assert!(outcomes[0]["lesson"].is_i64(), "{outcomes:?}");
+    w.add("Renew the TLS certificate on vm-api");
+    let last = w.tick().await;
+    assert!(last[0].get("lesson").is_none(), "a first-try success teaches little");
+    let prompt = w.script.prompts().last().unwrap().clone();
+    assert!(prompt.contains("Load the DNS token before renewing a certificate."), "{prompt}");
+    let kinds: Vec<String> = side.prompts.lock().unwrap().iter().map(|p| p.0.clone()).collect();
+    assert_eq!(kinds, ["critic", "memory", "critic", "memory", "critic"]);
+}

@@ -88,6 +88,8 @@ pub struct AutonomySettings {
     pub clarify_below: f64,
     /// `autonomy.lessons`: write a lesson after a run that needed retries, failed or escalated.
     pub lessons: bool,
+    /// `memory.vault_enabled`: lessons are kept and shown.
+    pub vault_enabled: bool,
 }
 
 impl Default for AutonomySettings {
@@ -156,6 +158,7 @@ impl AutonomySettings {
             planning: config.get_bool("autonomy.planning", true),
             clarify_below: config.get_f64("autonomy.clarify_below").unwrap_or(0.4),
             lessons: config.get_bool("autonomy.lessons", true),
+            vault_enabled: config.get_bool("memory.vault_enabled", true),
         }
     }
 
