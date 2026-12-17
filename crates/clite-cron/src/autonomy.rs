@@ -178,6 +178,8 @@ pub struct LoopContext {
     pub poll: Duration,
     /// The operator channel's health: probed each tick while degraded.
     pub channels: Option<Channels>,
+    /// Where overnight ideas find what C-lite knows about the user.
+    pub sources: crate::ideas::Sources,
 }
 
 impl LoopContext {
@@ -197,6 +199,7 @@ impl LoopContext {
             clock: Arc::new(crate::now),
             poll: crate::operator::POLL,
             channels: None,
+            sources: Default::default(),
         }
     }
 
@@ -209,6 +212,7 @@ impl LoopContext {
             deliver,
         );
         ctx.jobs = Some(JobStore::for_home(paths, config));
+        ctx.sources = crate::ideas::Sources::for_home(paths);
         ctx
     }
 
@@ -736,6 +740,12 @@ pub async fn autonomy_tick(ctx: &LoopContext, force: bool) -> Vec<Value> {
     notify_proposals(home, &ctx.deliver, settings, now).await;
     settle_escalations(home, &ctx.deliver, settings, now).await;
     daily_digest(home, &ctx.deliver, settings, now).await;
+    if settings.proposals {
+        // Only in the quiet hours, once a night.
+        let side = side_model(ctx);
+        let side = side.as_deref().map(|s| s as &dyn crate::scheduler::SideModel);
+        crate::ideas::idea_night(home, settings, &ctx.sources, side, now, false).await;
+    }
     let mut claimed = Vec::new();
     for _ in 0..settings.max_tasks_per_tick {
         if let Some(reason) = home.guard.blocked(now) {

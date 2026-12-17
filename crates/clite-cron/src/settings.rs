@@ -94,12 +94,30 @@ pub struct AutonomySettings {
     pub skill_drafts: bool,
     /// `autonomy.skill_drafts.min_runs`.
     pub skill_draft_min_runs: usize,
+    /// `autonomy.ideas.*`: overnight ideas.
+    pub ideas: IdeaSettings,
 }
 
 impl Default for AutonomySettings {
     fn default() -> Self {
         AutonomySettings::from_config(&Config::default())
     }
+}
+
+/// `autonomy.ideas.*`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdeaSettings {
+    pub enabled: bool,
+    /// How many ideas to ask for (3..=15).
+    pub candidates: usize,
+    /// How many of them enter the tournament.
+    pub tournament: usize,
+    /// How many become proposals (1..=5).
+    pub keep: usize,
+    /// Ideas assessed as less likely to work than this are dropped.
+    pub min_confidence: f64,
+    /// Queue a read-only feasibility check next to each proposal.
+    pub pilot: bool,
 }
 
 impl AutonomySettings {
@@ -165,6 +183,14 @@ impl AutonomySettings {
             vault_enabled: config.get_bool("memory.vault_enabled", true),
             skill_drafts: config.get_bool("autonomy.skill_drafts.enabled", true),
             skill_draft_min_runs: f64_or(config, "autonomy.skill_drafts.min_runs", 3.0).max(0.0) as usize,
+            ideas: IdeaSettings {
+                enabled: config.get_bool("autonomy.ideas.enabled", true),
+                candidates: f64_or(config, "autonomy.ideas.candidates", 10.0).clamp(3.0, 15.0) as usize,
+                tournament: f64_or(config, "autonomy.ideas.tournament", 6.0).max(2.0) as usize,
+                keep: f64_or(config, "autonomy.ideas.keep", 2.0).clamp(1.0, 5.0) as usize,
+                min_confidence: f64_or(config, "autonomy.ideas.min_confidence", 0.4).max(0.0),
+                pilot: config.get_bool("autonomy.ideas.pilot", false),
+            },
         }
     }
 

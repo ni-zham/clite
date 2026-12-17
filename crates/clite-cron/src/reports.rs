@@ -335,6 +335,23 @@ pub async fn morning_brief(
     if !failed.is_empty() {
         sections.push(format!("Did not work out:\n{}", titles(&failed, "", 6)));
     }
+    let night = crate::ideas::last_night(&home.queue.directory, since);
+    let ideas: Vec<String> = night
+        .as_ref()
+        .and_then(|n| n.get("proposed"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|i| {
+            let field = |k: &str| i.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            format!("  - {}: {} ({})", field("id"), clip(&field("title"), 80), clip(&field("why"), 100))
+        })
+        .collect();
+    if !ideas.is_empty() {
+        let considered =
+            night.as_ref().and_then(|n| n.get("considered")).and_then(Value::as_u64).unwrap_or(0);
+        sections.push(format!("New ideas from last night ({considered} considered):\n{}", ideas.join("\n")));
+    }
     if !waiting.is_empty() {
         sections
             .push(format!("Waiting for your answer (reply '#<id> <answer>'):\n{}", titles(&waiting, "#", 6)));
@@ -355,7 +372,13 @@ pub async fn morning_brief(
             stop["reason"].as_str().unwrap_or("")
         ));
     }
-    if done.is_empty() && failed.is_empty() && waiting.is_empty() && goals.is_empty() && stop.is_none() {
+    if done.is_empty()
+        && failed.is_empty()
+        && waiting.is_empty()
+        && goals.is_empty()
+        && stop.is_none()
+        && ideas.is_empty()
+    {
         return false; // a quiet day: no message beats a message about nothing
     }
     sections.push(spent_line(home, now, "Spent today so far"));
