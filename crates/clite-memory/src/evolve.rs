@@ -1,5 +1,5 @@
 //! Self-improvement of the harness, tested empirically and applied only by a person (port of
-//! `evals/evolve.py`; the code-level variant, `evolve_code.py`, is not ported).
+//! `evals/evolve.py`; the code-level variant, `evolve_code.py`, is [`crate::evolve_code`]).
 //!
 //! Propose a change, measure it on an eval suite, keep an archive of variants to branch from,
 //! inside a deliberately narrow box:
@@ -492,7 +492,9 @@ fn has_summary(entry: &Value) -> bool {
 pub fn choose_parent(entries: &[Value], rng: &mut Rng) -> Result<Value, EvalError> {
     let scored: Vec<&Value> = entries
         .iter()
+        // A code patch is not a set of settings: nothing can branch from it here.
         .filter(|e| matches!(e["status"].as_str(), Some("evaluated" | "promoted")) && has_summary(e))
+        .filter(|e| e["kind"] != "code")
         .collect();
     if scored.is_empty() {
         return eerr("no evaluated variant to branch from");
@@ -847,6 +849,12 @@ fn audit_change(paths: &Paths, config: &Config, event: &str, entry: &Value) {
 /// Apply a variant to the real setup, remembering what it replaced.
 pub fn promote(paths: &Paths, config: &Config, variant_id: &str) -> Result<Value, EvalError> {
     let mut entry = get_entry(paths, variant_id)?;
+    if entry["kind"] == "code" {
+        return eerr(format!(
+            "code variants are not promoted; hand one over for review with `clite-rust evolve export {}`",
+            entry["id"].as_str().unwrap_or("?")
+        ));
+    }
     let problems = gate(&entry, &baseline_for(paths, &entry)?, config);
     if !problems.is_empty() {
         return eerr(format!("not promoted: {}", problems.join("; ")));
@@ -949,6 +957,10 @@ pub fn entry_line(entry: &Value) -> String {
     }
     if let Some(skills) = variant["skills"].as_array().filter(|s| !s.is_empty()) {
         parts.push(format!("+{} skill(s)", skills.len()));
+    }
+    if entry["kind"] == "code" {
+        let count = entry["paths"].as_array().map_or(0, Vec::len);
+        parts = vec![format!("code patch, {count} file(s)")];
     }
     let detail = match entry["error"].as_str().filter(|e| !e.is_empty()) {
         Some(error) => error.to_string(),
