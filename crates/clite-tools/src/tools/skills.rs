@@ -38,6 +38,43 @@ pub struct Skill {
     pub category: String,
     pub tags: Vec<String>,
     pub platforms: Vec<String>,
+    /// When the skill is offered (`metadata.<agent>.requires_*` / `fallback_for_*`).
+    pub activation: Activation,
+}
+
+/// Conditional activation (port of `skills/index.py` `visible_skills`): `requires_*` offers
+/// the skill only when those tools or toolsets are enabled (it is useless without them);
+/// `fallback_for_*` only when they are not all enabled (it works around a missing capability).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Activation {
+    pub requires_toolsets: Vec<String>,
+    pub fallback_for_toolsets: Vec<String>,
+    pub requires_tools: Vec<String>,
+    pub fallback_for_tools: Vec<String>,
+}
+
+impl Activation {
+    /// Whether a skill with these conditions is offered with `tools` and `toolsets` enabled.
+    pub fn allows<T: AsRef<str>, S: AsRef<str>>(&self, tools: &[T], toolsets: &[S]) -> bool {
+        let has_tool = |name: &String| tools.iter().any(|t| t.as_ref() == name);
+        let has_toolset = |name: &String| toolsets.iter().any(|t| t.as_ref() == name);
+        if !self.requires_toolsets.iter().all(has_toolset) || !self.requires_tools.iter().all(has_tool) {
+            return false;
+        }
+        if !self.fallback_for_toolsets.is_empty() && self.fallback_for_toolsets.iter().all(has_toolset) {
+            return false;
+        }
+        !(!self.fallback_for_tools.is_empty() && self.fallback_for_tools.iter().all(has_tool))
+    }
+}
+
+/// The skills offered with `tools` and `toolsets` enabled, in their order.
+pub fn visible_skills<T: AsRef<str>, S: AsRef<str>>(
+    skills: Vec<Skill>,
+    tools: &[T],
+    toolsets: &[S],
+) -> Vec<Skill> {
+    skills.into_iter().filter(|s| s.activation.allows(tools, toolsets)).collect()
 }
 
 static NAME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]*$").unwrap());
@@ -102,17 +139,7 @@ pub fn parse_skill(text: &str, expected_name: Option<&str>) -> Result<SkillHeade
     if body.trim().is_empty() {
         return Err("SKILL.md has no instructions after the frontmatter".into());
     }
-    // Agent-specific fields under metadata.<agent>; the first key in METADATA_KEYS wins.
-    let mut agent: serde_yaml::Mapping = serde_yaml::Mapping::new();
-    if let Some(serde_yaml::Value::Mapping(meta)) = get("metadata") {
-        for key in METADATA_KEYS.iter().rev() {
-            if let Some(serde_yaml::Value::Mapping(m)) = meta.get(serde_yaml::Value::String((*key).into())) {
-                for (k, v) in m {
-                    agent.insert(k.clone(), v.clone());
-                }
-            }
-        }
-    }
+    let agent = agent_metadata(map);
     let aget = |k: &str| agent.get(serde_yaml::Value::String(k.into()));
     let category = aget("category").and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let mut tags = yaml_strings(aget("tags"));
@@ -121,6 +148,39 @@ pub fn parse_skill(text: &str, expected_name: Option<&str>) -> Result<SkillHeade
     }
     let platforms = yaml_strings(get("platforms"));
     Ok((name, description.split_whitespace().collect::<Vec<_>>().join(" "), category, tags, platforms))
+}
+
+/// Agent-specific fields under `metadata.<agent>`; the first key in METADATA_KEYS wins.
+fn agent_metadata(frontmatter: &serde_yaml::Mapping) -> serde_yaml::Mapping {
+    let mut agent = serde_yaml::Mapping::new();
+    if let Some(serde_yaml::Value::Mapping(meta)) =
+        frontmatter.get(serde_yaml::Value::String("metadata".into()))
+    {
+        for key in METADATA_KEYS.iter().rev() {
+            if let Some(serde_yaml::Value::Mapping(m)) = meta.get(serde_yaml::Value::String((*key).into())) {
+                for (k, v) in m {
+                    agent.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    agent
+}
+
+/// The activation conditions of a SKILL.md (none when its front matter does not parse).
+pub fn parse_activation(text: &str) -> Activation {
+    let Some(caps) = FRONTMATTER_RE.captures(text) else { return Activation::default() };
+    let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str::<serde_yaml::Value>(&caps[1]) else {
+        return Activation::default();
+    };
+    let agent = agent_metadata(&map);
+    let list = |k: &str| yaml_strings(agent.get(serde_yaml::Value::String(k.into())));
+    Activation {
+        requires_toolsets: list("requires_toolsets"),
+        fallback_for_toolsets: list("fallback_for_toolsets"),
+        requires_tools: list("requires_tools"),
+        fallback_for_tools: list("fallback_for_tools"),
+    }
 }
 
 fn platform_matches(platforms: &[String]) -> bool {
@@ -244,7 +304,16 @@ pub fn discover_skills(
                 if category.is_empty() && rel_parts.len() > 1 { rel_parts[0].clone() } else { category };
             chosen.insert(
                 name.clone(),
-                Skill { name, description, directory: dir, tier, category, tags, platforms },
+                Skill {
+                    name,
+                    description,
+                    directory: dir,
+                    tier,
+                    category,
+                    tags,
+                    platforms,
+                    activation: parse_activation(&text),
+                },
             );
         }
     }
@@ -569,47 +638,51 @@ impl Tool for SkillsListTool {
     }
     async fn call(&self, args: Value, ctx: &ToolContext) -> String {
         let cwd = crate::env::session_cwd(ctx);
-        let mut skills = discover_skills(&cwd, &ctx.paths, &ctx.config, false, false);
-        let category = arg_str(&args, "category").unwrap_or_default().trim().to_string();
-        if !category.is_empty() {
-            skills.retain(|s| (if s.category.is_empty() { "general" } else { &s.category }) == category);
-        }
-        let limit = list_limit(&args);
-        let query = arg_str(&args, "query").unwrap_or_default().trim().to_string();
-        if !query.is_empty() {
-            let found = search_skills(&skills, &query, limit);
-            if found.is_empty() {
-                return tool_ok(json!({
-                    "skills": [],
-                    "count": 0,
-                    "note": "No skill matches. Try other words, or a category.",
-                }));
-            }
-            let list: Vec<Value> = found.iter().map(|i| entry(&skills[*i])).collect();
-            let count = list.len();
-            return tool_ok(json!({"skills": list, "count": count}));
-        }
-        if !category.is_empty() || skills.len() <= limit {
-            let list: Vec<Value> = skills.iter().take(limit).map(entry).collect();
-            let mut result = json!({"skills": list, "count": skills.len()});
-            if skills.len() > limit {
-                result["note"] =
-                    json!(format!("{} more here: narrow them with query.", skills.len() - limit));
-            }
-            return tool_ok(result);
-        }
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for s in &skills {
-            *counts
-                .entry(if s.category.is_empty() { "general".into() } else { s.category.clone() })
-                .or_default() += 1;
-        }
-        tool_ok(json!({
-            "categories": counts,
-            "count": skills.len(),
-            "note": "Too many to list at once: pass query (what the skill should do) or category.",
-        }))
+        list_skills(discover_skills(&cwd, &ctx.paths, &ctx.config, false, false), &args)
     }
+}
+
+/// `skills_list` over `skills` (the ones offered): with `query` the best matches, with
+/// `category` that category, with neither every skill when there are few, else the categories.
+pub fn list_skills(mut skills: Vec<Skill>, args: &Value) -> String {
+    let category = arg_str(args, "category").unwrap_or_default().trim().to_string();
+    if !category.is_empty() {
+        skills.retain(|s| (if s.category.is_empty() { "general" } else { &s.category }) == category);
+    }
+    let limit = list_limit(args);
+    let query = arg_str(args, "query").unwrap_or_default().trim().to_string();
+    if !query.is_empty() {
+        let found = search_skills(&skills, &query, limit);
+        if found.is_empty() {
+            return tool_ok(json!({
+                "skills": [],
+                "count": 0,
+                "note": "No skill matches. Try other words, or a category.",
+            }));
+        }
+        let list: Vec<Value> = found.iter().map(|i| entry(&skills[*i])).collect();
+        let count = list.len();
+        return tool_ok(json!({"skills": list, "count": count}));
+    }
+    if !category.is_empty() || skills.len() <= limit {
+        let list: Vec<Value> = skills.iter().take(limit).map(entry).collect();
+        let mut result = json!({"skills": list, "count": skills.len()});
+        if skills.len() > limit {
+            result["note"] = json!(format!("{} more here: narrow them with query.", skills.len() - limit));
+        }
+        return tool_ok(result);
+    }
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for s in &skills {
+        *counts
+            .entry(if s.category.is_empty() { "general".into() } else { s.category.clone() })
+            .or_default() += 1;
+    }
+    tool_ok(json!({
+        "categories": counts,
+        "count": skills.len(),
+        "note": "Too many to list at once: pass query (what the skill should do) or category.",
+    }))
 }
 
 pub struct SkillViewTool;

@@ -21,7 +21,7 @@ use clite_agent::{Runtime, RuntimeOptions, TurnReport};
 use clite_core::approval::DenyAll;
 use clite_core::hooks::{self, hook_args};
 use clite_core::{CancellationToken, Config, EventSink, Paths, Tool, ToolContext};
-use clite_tools::tools::skills::{SkillViewTool, SkillsListTool, discover_skills};
+use clite_tools::tools::skills::{Skill, SkillViewTool, discover_skills, list_skills, visible_skills};
 use serde_json::{Value, json};
 
 use crate::settings::McpSettings;
@@ -105,7 +105,7 @@ pub struct McpService {
     controls: Mutex<Vec<Arc<ChatControl>>>,
     /// None: chats run in this process.
     worker: Mutex<Option<WorkerCommand>>,
-    /// The tools the last worker reported (outbound MCP servers connect inside the worker).
+    /// The tools the last chat reported (outbound MCP servers connect inside the worker).
     worker_tools: Mutex<BTreeSet<String>>,
 }
 
@@ -151,7 +151,7 @@ impl McpService {
         self.worker.lock().unwrap().clone()
     }
 
-    /// The tools the last worker reported having.
+    /// The tools the last chat reported having.
     pub fn worker_tools(&self) -> BTreeSet<String> {
         self.worker_tools.lock().unwrap().clone()
     }
@@ -175,18 +175,36 @@ impl McpService {
         ctx
     }
 
+    /// The tools chats have: the chat toolsets resolved (`disabled_toolsets` subtracted), plus
+    /// the tools the last chat reported, such as those of outbound MCP servers it connected.
+    pub fn tool_names(&self) -> Vec<String> {
+        let all = clite_tools::builtin_tools();
+        let disabled = self.config.get_list("disabled_toolsets");
+        let mut names: BTreeSet<String> =
+            clite_tools::resolve_enabled(&self.toolsets(), &disabled, &self.config, &all)
+                .into_iter()
+                .collect();
+        names.extend(self.worker_tools());
+        names.into_iter().collect()
+    }
+
+    /// The skills this server offers: installed ones whose `requires_*` / `fallback_for_*`
+    /// conditions hold for the chats' tools and toolsets, as C-lite's catalog filters them.
+    pub fn offered_skills(&self) -> Vec<Skill> {
+        let installed = discover_skills(&self.cwd, &self.paths, &self.config, false, false);
+        visible_skills(installed, &self.tool_names(), &self.toolsets())
+    }
+
     /// Search the available skills (`skills_list`); an empty query gives the overview.
     pub async fn search(&self, query: &str, limit: u64, category: &str) -> Result<Value, String> {
-        let out = SkillsListTool
-            .call(json!({"query": query, "limit": limit, "category": category}), &self.context())
-            .await;
+        let args = json!({"query": query, "limit": limit, "category": category});
+        let out = list_skills(self.offered_skills(), &args);
         serde_json::from_str(&out).map_err(|e| format!("skills_list returned no JSON: {e}"))
     }
 
     /// Read an available skill's instructions or one of its files (`skill_view`).
     pub async fn read(&self, name: &str, file_path: Option<&str>) -> Result<Value, String> {
-        let offered = discover_skills(&self.cwd, &self.paths, &self.config, false, false);
-        if !offered.iter().any(|s| s.name == name) {
+        if !self.offered_skills().iter().any(|s| s.name == name) {
             return Err(format!("Skill {} is not available to this MCP server", py_repr(name)));
         }
         let out = SkillViewTool.call(json!({"name": name, "file_path": file_path}), &self.context()).await;
@@ -277,7 +295,8 @@ impl McpService {
             Some(command) => crate::process::isolated_turn(self, &command, prompt, session_id, control).await,
             None => {
                 let timeout = Duration::from_secs_f64(self.settings.timeout);
-                self.run_in_process(prompt, session_id, control, Some(timeout), None).await
+                let started = |_: &str, tools: Vec<String>| self.capture_tools(tools);
+                self.run_in_process(prompt, session_id, control, Some(timeout), Some(&started)).await
             }
         }?;
         self.remember(&turn.session_id);

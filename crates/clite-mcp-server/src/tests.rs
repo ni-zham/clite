@@ -584,3 +584,99 @@ async fn stopping_a_worker_kills_its_whole_tree() {
     }
     assert!(!alive(grandchild), "its child survived");
 }
+
+// ── skill activation ─────────────────────────────────────────────────────────────────────
+
+fn conditional_skill(paths: &Paths, name: &str, metadata: &str) {
+    let dir = paths.skills_dir().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: Conditional helper {name}.\nmetadata:\n  clite:\n{metadata}---\n\nUse the helper.\n"),
+    )
+    .unwrap();
+}
+
+async fn searched(service: &McpService, query: &str) -> Vec<String> {
+    let found = service.search(query, 50, "").await.unwrap();
+    found["skills"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn the_catalog_offers_only_skills_whose_conditions_hold() {
+    let (_dir, paths) = home();
+    conditional_skill(&paths, "hidden-helper", "    requires_tools: [fake-unavailable-tool]\n");
+    conditional_skill(&paths, "terminal-helper", "    requires_toolsets: [terminal]\n");
+    conditional_skill(&paths, "file-fallback", "    fallback_for_tools: [read_file]\n");
+    conditional_skill(&paths, "remote-helper", "    requires_tools: [mcp_remote_tool]\n");
+    conditional_skill(&paths, "no-remote-fallback", "    fallback_for_tools: [mcp_remote_tool]\n");
+    let service = service_at(&paths, McpSettings::default());
+
+    // The chats' toolset is clite-cron: it has read_file, and requires_toolsets names the
+    // toolsets themselves, as C-lite compares them.
+    let listed = searched(&service, "").await;
+    assert_eq!(listed, ["no-remote-fallback", "tidy-notes"], "{listed:?}");
+    assert!(searched(&service, "conditional helper").await.iter().all(|n| n == "no-remote-fallback"));
+    for name in ["hidden-helper", "terminal-helper", "file-fallback", "remote-helper"] {
+        assert_eq!(
+            service.read(name, None).await.unwrap_err(),
+            format!("Skill '{name}' is not available to this MCP server")
+        );
+        let uri = format!("clite://skills/{name}/SKILL.md");
+        assert!(protocol::read_resource(&service, &uri).await.is_err(), "{name} readable as a resource");
+        let prompt = protocol::get_prompt(&service, "clite_task", &json!({"task": "x", "skill": name})).await;
+        assert!(prompt.is_err(), "{name} offered in the prompt");
+    }
+    let catalog = protocol::read_resource(&service, "clite://skills/catalog").await.unwrap();
+    assert!(!catalog.to_string().contains("hidden-helper"), "{catalog}");
+
+    // A tool the chats gained after startup (an outbound MCP server's, reported by the
+    // worker) brings its skill in and retires its fallback.
+    service.capture_tools(["mcp_remote_tool".to_string()]);
+    let listed = searched(&service, "").await;
+    assert_eq!(listed, ["remote-helper", "tidy-notes"], "{listed:?}");
+    assert!(
+        service.read("remote-helper", None).await.unwrap()["content"].as_str().unwrap().contains("helper")
+    );
+
+    // An explicit toolset list for the mcp platform.
+    let config = Config::from_yaml(&format!("{QUIET}platform_toolsets:\n  mcp: [terminal]\n")).unwrap();
+    let service = McpService::with(
+        paths.clone(),
+        paths.home.clone(),
+        config,
+        McpSettings::default(),
+        None,
+        Some("mock".into()),
+        None,
+    );
+    let listed = searched(&service, "").await;
+    assert_eq!(
+        listed,
+        ["file-fallback", "no-remote-fallback", "terminal-helper", "tidy-notes"],
+        "{listed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_chat_reports_its_tools_for_the_catalog() {
+    let (_dir, paths) = home();
+    conditional_skill(&paths, "terminal-tool-helper", "    requires_tools: [terminal]\n");
+    let config = Config::from_yaml(&format!("{QUIET}platform_toolsets:\n  mcp: [file]\n")).unwrap();
+    let service = McpService::with(
+        paths.clone(),
+        paths.home.clone(),
+        config,
+        McpSettings::default(),
+        None,
+        Some("mock".into()),
+        None,
+    );
+    service.set_worker(worker_command());
+    assert!(!searched(&service, "").await.contains(&"terminal-tool-helper".to_string()));
+    let r = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "hi"})).await;
+    assert_eq!(r["isError"], false, "{r}");
+    let tools = service.worker_tools();
+    assert!(tools.contains("read_file") && !tools.contains("terminal"), "{tools:?}");
+    assert!(!searched(&service, "").await.contains(&"terminal-tool-helper".to_string()));
+}

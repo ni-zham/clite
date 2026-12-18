@@ -165,3 +165,43 @@ async fn a_hook_may_rewrite_terminal_output() {
     assert_eq!(s(&r["output"]), "3 lines from `printf 'a\\nb\\nc\\n'; exit 2` (exit 2)");
     assert_eq!(r["exit_code"], 2);
 }
+
+#[test]
+fn conditional_activation() {
+    let d = tmp();
+    let ctx = ctx_in(d.path());
+    let root = ctx.paths.skills_dir();
+    let write = |name: &str, extra: &str| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Does {name}.\n{extra}---\n\nBody.\n"),
+        )
+        .unwrap();
+    };
+    write("needs-terminal", "metadata:\n  clite:\n    requires_toolsets: [terminal]\n");
+    write("manual-search", "metadata:\n  clite:\n    fallback_for_tools: [web_search]\n");
+    // hermes-only keys apply, a clite key of the same name wins.
+    write(
+        "needs-both",
+        "metadata:\n  hermes:\n    requires_tools: [read_file, terminal]\n    fallback_for_toolsets: [web]\n  clite:\n    requires_tools: read_file\n",
+    );
+    write("plain", "");
+    let skills = skills::discover_skills(d.path(), &ctx.paths, &ctx.config, false, false);
+    let both = skills.iter().find(|s| s.name == "needs-both").unwrap();
+    assert_eq!(both.activation.requires_tools, ["read_file"]);
+    assert_eq!(both.activation.fallback_for_toolsets, ["web"]);
+
+    let names = |tools: &[&str], toolsets: &[&str]| -> Vec<String> {
+        skills::visible_skills(skills.clone(), tools, toolsets).into_iter().map(|s| s.name).collect()
+    };
+    assert_eq!(names(&[], &[]), ["manual-search", "plain"]);
+    assert_eq!(names(&["web_search", "read_file"], &["terminal"]), ["needs-both", "needs-terminal", "plain"]);
+    assert_eq!(names(&["read_file"], &["web"]), ["manual-search", "plain"]);
+    // A fallback hides only when everything it stands in for is there.
+    let partial =
+        skills::Activation { fallback_for_tools: vec!["a".into(), "b".into()], ..Default::default() };
+    assert!(partial.allows(&["a"], &[] as &[&str]));
+    assert!(!partial.allows(&["a", "b"], &[] as &[&str]));
+}
