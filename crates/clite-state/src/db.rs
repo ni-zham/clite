@@ -615,6 +615,19 @@ impl SessionDb {
         load_rows(&self.conn(), session_id, include_inactive)
     }
 
+    /// The searchable text of a session's first active message from `role` (one row read).
+    pub fn first_message_text(&self, session_id: &str, role: &str) -> Result<Option<String>> {
+        let conn = self.conn();
+        let text = conn
+            .prepare_cached(
+                "SELECT search_text FROM messages WHERE session_id = ?1 AND role = ?2 AND active = 1 \
+                 AND search_text IS NOT NULL ORDER BY id LIMIT 1",
+            )?
+            .query_row([session_id, role], |row| row.get::<_, String>(0))
+            .optional()?;
+        Ok(text)
+    }
+
     /// Active messages in a session.
     pub fn count_messages(&self, session_id: &str) -> Result<u64> {
         let conn = self.conn();

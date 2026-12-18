@@ -1,6 +1,7 @@
 //! Plugins and shell hooks (port of `plugins/manifest.py`, `manager.py`, `hub.py` and
 //! `shell_hooks.py`). Both register on the hook bus of [`clite_core::hooks`].
 
+pub mod discoverers;
 pub mod hub;
 pub mod manager;
 pub mod manifest;

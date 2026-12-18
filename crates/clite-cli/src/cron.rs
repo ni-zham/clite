@@ -329,6 +329,10 @@ pub fn spawn_scheduler(paths: Paths, global: &GlobalArgs, gateway: bool, stop: C
         clite_cron::initiative::InitiativeLoop { paths: paths.clone(), runner: runner.clone(), post }
             .spawn(stop.clone());
     }
+    // The plugins' own discoverers join the autonomous loop when the plugins load.
+    let config = Config::load(&paths.config_file()).unwrap_or_default();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| paths.home.clone());
+    clite_ext::plugins::ensure_loaded(&paths, &config, &cwd);
     // The autonomous task loop reads `autonomy.enabled` on every tick: off, it does nothing.
     clite_cron::AutonomyLoop::new(paths, runner, deliver).spawn(stop);
 }
@@ -425,9 +429,16 @@ pub async fn command(
             apply(removed, &job_id, "removed")
         }
         CronCommand::Tick => {
+            let options = TickOptions::from_config(&config);
+            if options.enabled {
+                let changed = clite_cron::integrity::enforce_for_home(&paths, &config, None, now).await;
+                if !changed.is_empty() {
+                    println!("Not run: crucial code changed since it was sealed (see clite-rust integrity).");
+                    return Ok(1);
+                }
+            }
             let runner = AgentRunner::new(paths.clone(), global);
-            let outcomes =
-                clite_cron::tick(&store, &runner, None, &TickOptions::from_config(&config), now).await;
+            let outcomes = clite_cron::tick(&store, &runner, None, &options, now).await;
             for o in &outcomes {
                 let error = o["error"]
                     .as_str()

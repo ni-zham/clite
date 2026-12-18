@@ -592,6 +592,43 @@ fn the_curator_archives_only_unused_agent_skills_and_restores_them() {
 }
 
 #[test]
+fn the_loop_is_offered_agent_skills_whose_runs_mostly_fail() {
+    let h = home();
+    let now = 2_000_000_000.0;
+    agent_skill(&h, "weekly-report", 1.0, now);
+    agent_skill(&h, "mostly-fine", 1.0, now);
+    for success in [false, false, true] {
+        clite_tools::tools::skill_usage::record_outcome(&h.paths, "weekly-report", success);
+    }
+    for success in [true, true, false] {
+        clite_tools::tools::skill_usage::record_outcome(&h.paths, "mostly-fine", success);
+    }
+    write_skill(&h.paths.skills_dir().join("users-own"), "users-own", "mine", "Mine.");
+    clite_tools::tools::skill_usage::record_created(&h.paths, "users-own", "user");
+    for _ in 0..3 {
+        clite_tools::tools::skill_usage::record_outcome(&h.paths, "users-own", false);
+    }
+    let found = curator::failing_skills(
+        &h.paths,
+        clite_cron::discovery::FAILING_SKILL_MIN_OUTCOMES,
+        clite_cron::discovery::FAILING_SKILL_MAX_FAILURE_RATE,
+    );
+    assert_eq!(
+        found,
+        vec![clite_cron::discovery::FailingSkill { name: "weekly-report".into(), successes: 1, failures: 2 }]
+    );
+    let loop_home = clite_cron::Autonomy::new(
+        clite_cron::cron_dir(&h.paths).join("autonomy"),
+        clite_cron::guard::Limits::default(),
+    );
+    let settings =
+        clite_cron::settings::AutonomySettings::from_config(&config("autonomy:\n  auto_approve: []\n"));
+    assert_eq!(clite_cron::discovery::discover_failing_skills(&loop_home, &settings, &found, now), 1);
+    let proposed = loop_home.queue.list(Some(clite_cron::tasks::PROPOSED));
+    assert_eq!(clite_cron::tasks::text(&proposed[0], "title"), "Repair the skill weekly-report");
+}
+
+#[test]
 fn the_automatic_curator_runs_once_per_interval() {
     let h = home();
     let now = 2_000_000_000.0;

@@ -565,8 +565,15 @@ impl Scheduler {
         let channels = crate::channels::Channels::for_home(&self.paths, &config);
         channels.beat("cron", self.interval.as_secs_f64(), crate::now());
         let deliver = crate::channels::resilient(self.deliver.clone(), channels);
-        tick(&store, self.runner.as_ref(), deliver.as_ref(), &TickOptions::from_config(&config), crate::now())
-            .await
+        let options = TickOptions::from_config(&config);
+        if options.enabled
+            && !crate::integrity::enforce_for_home(&self.paths, &config, deliver.as_ref(), crate::now())
+                .await
+                .is_empty()
+        {
+            return Vec::new(); // crucial code changed: unattended jobs wait until a person seals it again
+        }
+        tick(&store, self.runner.as_ref(), deliver.as_ref(), &options, crate::now()).await
     }
 
     /// Tick until `stop` is cancelled.

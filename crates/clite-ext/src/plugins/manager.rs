@@ -73,6 +73,11 @@ impl PluginInfo {
         }
     }
 
+    /// The commands its manifest declares under `discoverers:` (work for the autonomous loop).
+    pub fn discoverers(&self) -> Vec<ShellHook> {
+        super::discoverers::parse_discoverers(self.manifest.raw.get("discoverers"), &self.path)
+    }
+
     /// Its `skills/` directory, when it has one.
     pub fn skills_dir(&self) -> Option<PathBuf> {
         let dir = self.path.join("skills");
@@ -164,17 +169,20 @@ fn load(paths: &Paths, info: &mut PluginInfo) {
         return;
     }
     let hooks = info.hooks();
+    let discoverers = info.discoverers();
     let skills = info.skills_dir();
     let page = !info.manifest.dashboard_page.is_empty();
-    if hooks.is_empty() && skills.is_none() && !page && info.has_python_code() {
+    if hooks.is_empty() && discoverers.is_empty() && skills.is_none() && !page && info.has_python_code() {
         info.status = "error".into();
-        info.error = "a Python plugin: its register(ctx) runs only in C-lite (Python); declare `hooks:` in \
-                      plugin.yaml for this runtime"
+        info.error = "a Python plugin: its register(ctx) runs only in C-lite (Python); declare `hooks:` or \
+                      `discoverers:` in plugin.yaml for this runtime"
             .into();
         return;
     }
     shell_hooks::register_hooks(paths, info.name(), &hooks);
     info.added = hooks.iter().map(|h| format!("hook {}: {}", h.event, h.command)).collect();
+    info.added.extend(discoverers.iter().map(|d| format!("discoverer: {}", d.command)));
+    super::discoverers::register(paths, info.name(), discoverers);
     if let Some(dir) = skills {
         info.added.push(format!("skills: {}", dir.display()));
     }
@@ -200,6 +208,7 @@ pub fn load_all(paths: &Paths, config: &Config, cwd: &Path) -> Vec<PluginInfo> {
         .unwrap_or_default();
     for name in previous {
         bus.unregister_plugin(&name);
+        super::discoverers::unregister(paths, &name);
     }
     let mut active_categories: HashMap<String, String> = HashMap::new();
     for (name, info) in plugins.iter_mut() {
@@ -270,6 +279,7 @@ pub fn reset(paths: &Paths) {
         let bus = bus_for(&paths.home);
         for name in state.plugins.keys() {
             bus.unregister_plugin(name);
+            super::discoverers::unregister(paths, name);
         }
         bus.unregister_plugin(shell_hooks::SHELL_HOOKS_OWNER);
     }

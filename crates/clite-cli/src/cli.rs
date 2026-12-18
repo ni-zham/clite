@@ -184,6 +184,19 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Check or seal the crucial code (the clite-rust binary) of this machine.
+    Integrity {
+        #[command(subcommand)]
+        action: Option<IntegrityAction>,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum IntegrityAction {
+    /// Compare the crucial code with this machine's seal (the default).
+    Status,
+    /// Record the crucial code as it is now as this machine's seal (after a deploy).
+    Seal,
 }
 
 #[derive(Debug, Clone, Subcommand)]

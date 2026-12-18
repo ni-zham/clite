@@ -344,3 +344,74 @@ fn a_page_serves_its_own_web_assets_and_nothing_else() {
     assert_eq!(resolve_asset(&page, ""), None, "the entry is gone");
     manager::reset(&paths);
 }
+
+#[cfg(unix)]
+#[test]
+fn an_enabled_plugins_discoverer_queues_its_findings_once_and_leaves_with_it() {
+    use clite_cron::Autonomy;
+    use clite_cron::discovery::{registered_discoverers, run_discovery};
+    use clite_cron::settings::AutonomySettings;
+    use clite_cron::tasks::{PROPOSED, text};
+
+    let (_dir, paths) = home();
+    let plugin = paths.home.join("plugins/watcher");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.yaml"),
+        "name: watcher\nversion: 0.1.0\ndiscoverers:\n  - command: ./find.sh\n    timeout: 5\n  - {timeout: 3}\n",
+    )
+    .unwrap();
+    script(
+        &plugin,
+        "find.sh",
+        r#"cat > "$PWD/payload.json"
+echo '{"tasks": [{"prompt": "Rotate the fake-log-not-real file", "title": "Rotate logs", "dedupe_key": "rotate"},
+ {"prompt": "Archive old reports", "proposed": true, "reason": "the folder is large"}, {"title": "no prompt"}]}'"#,
+    );
+    let cfg = config("plugins:\n  enabled: [watcher]\n");
+    let list = load_all(&paths, &cfg, &paths.home);
+    let info = list.iter().find(|p| p.name() == "watcher").unwrap();
+    assert_eq!(info.status, "loaded");
+    assert!(info.added.contains(&"discoverer: ./find.sh".to_string()));
+    let name = discoverers::registered_name(&paths, "watcher");
+    assert!(registered_discoverers().contains(&name));
+
+    let a = Autonomy::new(clite_cron::cron_dir(&paths).join("autonomy"), Default::default());
+    let s = AutonomySettings::default();
+    assert_eq!(run_discovery(&a, None, &s, None, 100.0), 2);
+    assert_eq!(run_discovery(&a, None, &s, None, 101.0), 0); // the same findings are queued once
+    let payload: Value =
+        serde_json::from_str(&std::fs::read_to_string(plugin.join("payload.json")).unwrap()).unwrap();
+    assert_eq!(payload["hook_event_name"], "discover");
+    assert_eq!(payload["extra"]["now"], 101.0);
+    let tasks = a.queue.list(None);
+    let rotate = tasks.iter().find(|t| text(t, "title") == "Rotate logs").unwrap();
+    assert_eq!(text(rotate, "source"), "plugin:watcher");
+    assert_eq!(text(rotate, "dedupe_key"), "plugin:watcher:rotate");
+    let proposal = &a.queue.list(Some(PROPOSED))[0];
+    assert_eq!(text(proposal, "reason"), "the folder is large");
+
+    // Another home's loop does not run it.
+    let (_other_dir, other) = home();
+    let b = Autonomy::new(clite_cron::cron_dir(&other).join("autonomy"), Default::default());
+    assert_eq!(run_discovery(&b, None, &s, None, 100.0), 0);
+
+    // Disabled, it is gone.
+    load_all(&paths, &config("plugins:\n  disabled: [watcher]\n"), &paths.home);
+    assert!(!registered_discoverers().contains(&name));
+    manager::reset(&paths);
+}
+
+#[test]
+fn discoverer_output_and_entries_are_read_leniently() {
+    assert_eq!(discoverers::parse_output("").len(), 0);
+    assert_eq!(discoverers::parse_output("not json").len(), 0);
+    assert_eq!(discoverers::parse_output(r#"[{"prompt": "a"}]"#).len(), 1);
+    assert_eq!(discoverers::parse_output(r#"{"tasks": [{"prompt": "a"}, {"prompt": "b"}]}"#).len(), 2);
+    let dir = Path::new("/plugin");
+    let found =
+        discoverers::parse_discoverers(Some(&json!(["a.sh", {"command": "b.sh", "timeout": 999}, 3])), dir);
+    assert_eq!(found.iter().map(|d| d.command.as_str()).collect::<Vec<_>>(), ["a.sh", "b.sh"]);
+    assert_eq!(found[1].timeout, 300.0);
+    assert_eq!(found[0].base_dir.as_deref(), Some(dir));
+}

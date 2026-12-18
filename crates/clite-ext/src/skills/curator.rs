@@ -126,6 +126,29 @@ pub fn find_ineffective(
         .collect()
 }
 
+/// The failing agent-made skills of `paths` as the autonomous loop asks for them (its
+/// failing-skills discoverer offers to repair each one).
+pub fn failing_skills(
+    paths: &Paths,
+    min_outcomes: i64,
+    max_failure_rate: f64,
+) -> Vec<clite_cron::discovery::FailingSkill> {
+    let config = Config::load(&paths.config_file()).unwrap_or_default();
+    find_ineffective(paths, &config, &paths.home, min_outcomes, max_failure_rate)
+        .into_iter()
+        .map(|c| clite_cron::discovery::FailingSkill {
+            name: c.name,
+            successes: c.successes,
+            failures: c.failures,
+        })
+        .collect()
+}
+
+/// Let the autonomous loop reach the curator (once per process, at start).
+pub fn install_for_loop() {
+    clite_cron::discovery::install_skill_curator(std::sync::Arc::new(failing_skills));
+}
+
 /// Move a local skill into `.archive/<name>-<YYYYmmdd-HHMMSS>`. Any local skill can be
 /// archived by hand; the automatic pass only picks agent-created ones.
 pub fn archive_skill(paths: &Paths, config: &Config, cwd: &Path, name: &str) -> anyhow::Result<PathBuf> {
