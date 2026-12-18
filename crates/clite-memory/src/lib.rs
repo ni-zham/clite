@@ -12,6 +12,7 @@ pub mod corrections;
 pub mod cron_link;
 pub mod evals;
 pub mod evolve;
+pub mod evolve_code;
 pub mod guard;
 pub mod keywords;
 pub mod suite;
