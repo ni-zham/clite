@@ -139,6 +139,24 @@ Token bot di `.env` (misalnya `TELEGRAM_BOT_TOKEN`). Platform yang tersedia: `te
 | `cron.verify_output` | `true` | Periksa hasil tugas sebelum dikirim |
 | `autonomy.enabled` | `false` | Loop tugas otonom dan peninjauan goal |
 
+## Evolve (perbaikan diri yang diukur)
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `evolve.max_cost_usd` | `2.0` | Batas biaya satu `clite-rust evolve run`; `0` tanpa batas |
+| `evolve.min_gain` | `0.05` | Kenaikan pass rate minimum untuk promote atau export (0.02 sampai 0.5) |
+| `evolve.max_domain_drop` | `0.1` | Penurunan maksimum satu domain (paling besar 0.2) |
+| `evolve.max_token_increase` | `0.25` | Kenaikan token per keberhasilan yang masih diterima (0.05 sampai 1.0) |
+| `evolve.code_enabled` | `false` | `clite-rust evolve code`: agent menambal kodenya sendiri di git worktree |
+| `evolve.code_repo` | `""` | Checkout clite-rust yang ditambal. Kosong: repositori git di folder kerja saat ini, bukan lokasi binary |
+| `evolve.code_max_steps` | `40` | Batas iterasi agent penambal |
+
+`evolve code` hanya boleh mengubah path yang diizinkan (prompt, loop giliran, konteks, recall,
+skill bawaan); evaluator, aturan persetujuan, tool, provider, konfigurasi, build dan semua tes
+(termasuk bagian `#[cfg(test)]`) dilindungi. Tambalan harus lulus `cargo test --workspace` lalu
+diukur dengan suite eval. `clite-rust evolve export <id>` hanya membuat commit di branch lokal
+`evolve/<id>`; tidak ada yang di-merge atau di-push.
+
 ## MCP server
 
 ```yaml

@@ -250,10 +250,10 @@ async fn login_discovers_registers_and_the_token_is_used_and_refreshed() {
         assert_eq!(auth["scope"], "notes:read notes:write", "the scope of the 401 challenge");
         assert_eq!(auth["client_id"], CLIENT_ID);
     }
-    let file = paths.home.join(oauth::MCP_AUTH_FILE);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let file = paths.home.join(oauth::MCP_AUTH_FILE);
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     }
     // The tokens are masked wherever the redactor runs.

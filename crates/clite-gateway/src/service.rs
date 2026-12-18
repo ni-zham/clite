@@ -131,8 +131,9 @@ fn try_lock(file: &File) -> bool {
 }
 
 #[cfg(not(unix))]
-fn try_lock(_file: &File) -> bool {
-    true
+fn try_lock(file: &File) -> bool {
+    // The standard library's lock (`LockFileEx` on Windows); released when the file is closed.
+    file.try_lock().is_ok()
 }
 
 /// `<home>/gateway/state.json`: what `gateway status` reports about a running gateway.
@@ -270,6 +271,16 @@ pub fn render_launch_agent(executable: &str, profile: &str) -> String {
     )
 }
 
+/// Whether this system has a user service manager clite-rust can install the gateway into
+/// (systemd on Linux, launchd on macOS). Windows has none: run `gateway run` there instead.
+pub fn service_supported() -> bool {
+    cfg!(unix)
+}
+
+/// What to say where [`service_supported`] is false.
+pub const SERVICE_UNSUPPORTED: &str = "A gateway user service is not available on this system (it needs systemd or \
+launchd). Run `clite-rust gateway run` instead, for example from Task Scheduler at logon.";
+
 /// Where this system keeps the user service for `profile`.
 pub fn service_path(profile: &str, user_home: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {
@@ -327,7 +338,7 @@ pub fn service_command(action: &str, profile: &str, user_home: &Path) -> Vec<Str
 }
 
 pub fn logs_command(profile: &str) -> Option<Vec<String>> {
-    (!cfg!(target_os = "macos")).then(|| {
+    (cfg!(unix) && !cfg!(target_os = "macos")).then(|| {
         vec![
             "journalctl".into(),
             "--user-unit".into(),

@@ -13,12 +13,11 @@
 //!   [`PROBE_SECONDS`]; the first delivery that succeeds ends the degraded state.
 //!
 //! The schedulers write a heartbeat each tick. `clite-rust cron watchdog` checks them from
-//! outside the process: a scheduler that has not ticked for more than twice its interval, or
-//! a degraded state, is reported through the fallback channels, because the chat is exactly
+//! outside the process: a scheduler that has not ticked for more than twice its interval, a
+//! loop that never ticked at all (once another one has, or ten minutes after the deploy that
+//! sealed the machine, [`crate::integrity`]), crucial code changed since that seal, or a
+//! degraded state, is reported through the fallback channels, because the chat is exactly
 //! what may be dead.
-//!
-//! Not ported: the integrity seal of a deploy (Python's `clite.core.integrity`), so a loop
-//! that never ticked is reported only once another loop on the machine has ticked.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -83,6 +82,9 @@ pub struct Channels {
     pub autonomy_enabled: bool,
     pub outbox_max_bytes: u64,
     pub poster: Arc<dyn Poster>,
+    /// The crucial code and its seal: the watchdog enforces it, and the seal's time is when
+    /// the machine was deployed. `None`: neither.
+    pub integrity: Option<crate::integrity::Integrity>,
 }
 
 impl Channels {
@@ -95,11 +97,15 @@ impl Channels {
             autonomy_enabled: config.get_bool("autonomy.enabled", false),
             outbox_max_bytes: OUTBOX_MAX_BYTES,
             poster: Arc::new(HttpPoster),
+            integrity: None,
         }
     }
 
     pub fn for_home(paths: &Paths, config: &Config) -> Self {
-        Channels::new(crate::cron_dir(paths).join("autonomy"), config)
+        Channels {
+            integrity: Some(crate::integrity::Integrity::for_home(paths)),
+            ..Channels::new(crate::cron_dir(paths).join("autonomy"), config)
+        }
     }
 
     pub fn outbox_path(&self) -> PathBuf {
@@ -281,8 +287,10 @@ impl Channels {
         let enabled = [("cron", self.cron_enabled), ("autonomy", self.autonomy_enabled)];
         let mut stale = Vec::new();
         // A loop that is on but never ticked is the worst stall of all (a service that dies
-        // at start); it shows once any loop on this machine has ticked.
-        if !data.is_empty() {
+        // at start). It is reported once any loop on this machine has ticked, or once the
+        // deploy (the integrity seal) is more than ten minutes old.
+        let deployed = self.integrity.as_ref().and_then(|i| i.sealed_at()).unwrap_or(0.0);
+        if !data.is_empty() || (deployed > 0.0 && now - deployed > 600.0) {
             for (component, on) in enabled {
                 if on && !data.contains_key(component) {
                     stale.push(format!("{component} (no heartbeat at all: is its service running?)"));
@@ -308,6 +316,12 @@ impl Channels {
     /// problem (and once more when it clears). Answers the current problems.
     pub async fn watchdog(&self, now: f64) -> Vec<String> {
         let mut problems = self.stale_components(now);
+        if let Some(integrity) = &self.integrity {
+            // Also from outside the process: a changed crucial file stops the loop even when
+            // every scheduler is down, and its alarm goes out here (once per change).
+            let changed = crate::integrity::enforce_integrity(integrity, self, None, now).await;
+            problems.extend(changed.into_iter().map(|p| format!("integrity: {p}")));
+        }
         if let Some(state) = self.degraded() {
             let since = state.get("degraded_since").and_then(Value::as_f64).unwrap_or(now);
             let reason = state.get("reason").and_then(Value::as_str).unwrap_or("");
@@ -592,6 +606,34 @@ mod tests {
         channels.beat("cron", 60.0, NOW);
         let problems = channels.stale_components(NOW + 10.0);
         assert!(problems.iter().any(|p| p.starts_with("autonomy (no heartbeat at all")));
+    }
+
+    #[tokio::test]
+    async fn a_loop_that_never_ticked_is_reported_ten_minutes_after_the_deploy() {
+        let (dir, mut channels, _posted) = world();
+        let binary = dir.path().join("clite-rust");
+        std::fs::write(&binary, b"fake-binary-not-real").unwrap();
+        let integrity = crate::integrity::Integrity::new(
+            dir.path().join("integrity.json"),
+            vec![("clite-rust".into(), binary.clone())],
+        );
+        channels.integrity = Some(integrity.clone());
+        assert!(channels.stale_components(NOW).is_empty()); // never deployed, nothing ticked
+        integrity.seal("tester", NOW).unwrap();
+        assert!(channels.stale_components(NOW + 300.0).is_empty()); // still starting
+        let problems = channels.stale_components(NOW + 700.0);
+        assert_eq!(
+            problems,
+            vec![
+                "cron (no heartbeat at all: is its service running?)",
+                "autonomy (no heartbeat at all: is its service running?)"
+            ]
+        );
+        // The watchdog also reports crucial code that changed since the seal.
+        std::fs::write(&binary, b"fake-binary-not-real, rebuilt").unwrap();
+        let problems = channels.watchdog(NOW + 700.0).await;
+        assert!(problems.contains(&"integrity: clite-rust changed since it was sealed".to_string()));
+        assert!(crate::guard::Guard::new(channels.directory.clone(), Default::default()).stopped().is_some());
     }
 
     #[tokio::test]

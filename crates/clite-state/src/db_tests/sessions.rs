@@ -183,3 +183,26 @@ fn meta_round_trip() {
     db.set_meta("k", "v2").unwrap();
     assert_eq!(db.get_meta("k").unwrap().as_deref(), Some("v2"));
 }
+
+#[test]
+fn a_session_records_when_and_why_it_ended() {
+    let db = db();
+    seed(&db, "s1");
+    assert_eq!(db.session_end("s1").unwrap(), None);
+    let before = db.get_session("s1").unwrap().unwrap().updated_at;
+    assert!(db.end_session("s1", "mcp_timeout").unwrap());
+    let end = db.session_end("s1").unwrap().unwrap();
+    assert_eq!(end.reason, "mcp_timeout");
+    assert!(end.ended_at > 0.0);
+    // Ending is not activity: the session keeps its place in the list.
+    assert_eq!(db.get_session("s1").unwrap().unwrap().updated_at, before);
+    // A later end replaces the reason; a resumed session is live again.
+    db.end_session("s1", "mcp_complete").unwrap();
+    assert_eq!(db.session_end("s1").unwrap().unwrap().reason, "mcp_complete");
+    assert!(db.reopen_session("s1").unwrap());
+    assert_eq!(db.session_end("s1").unwrap(), None);
+    // No such session: nothing to record.
+    assert!(!db.end_session("ghost", "mcp_complete").unwrap());
+    assert!(!db.reopen_session("ghost").unwrap());
+    assert_eq!(db.session_end("ghost").unwrap(), None);
+}

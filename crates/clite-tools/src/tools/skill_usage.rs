@@ -46,7 +46,10 @@ fn flock(file: &File) {
 }
 
 #[cfg(not(unix))]
-fn flock(_file: &File) {}
+fn flock(file: &File) {
+    // Released when the file is closed, like flock.
+    let _ = file.lock();
+}
 
 fn update(paths: &Paths, name: &str, change: impl FnOnce(&mut Map<String, Value>)) {
     let path = usage_path(paths);

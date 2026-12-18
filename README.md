@@ -123,6 +123,18 @@ cargo build --release                 # LTO penuh
 scripts/package.sh                    # arsip rilis untuk target host, ke dist/
 ```
 
+Arsip rilis Linux, Windows dan macOS (Intel dan Apple Silicon) dibangun oleh workflow
+[Release](.github/workflows/release.yml): jalankan manual dari tab Actions, atau push tag `v*`.
+Arsip dan `SHA256SUMS` hanya disimpan sebagai artifact workflow; tidak ada yang dipublikasikan
+atau ditandatangani.
+
+Di Windows, tool `terminal` memakai Git Bash bila ada, dan `cmd.exe` bila tidak. Perintah yang
+habis waktu atau diinterupsi dihentikan beserta seluruh proses turunannya (`taskkill /T /F`),
+tanpa tahap SIGTERM. Backend Docker dan `gateway install`/`start`/`stop` tidak tersedia di
+Windows (pakai backend local/ssh dan `gateway run`), dan koneksi ssh tidak dibagi
+(ControlMaster). Cek kompilasinya dari Linux: `cargo check --workspace --all-targets --target
+x86_64-pc-windows-gnu` (butuh MinGW-w64).
+
 Dashboard (Node 22 atau lebih baru), dari folder `apps/`:
 
 ```bash

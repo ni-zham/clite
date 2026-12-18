@@ -12,6 +12,7 @@ publish.workspace = true
 clite-core.workspace = true
 clite-tools.workspace = true
 clite-agent.workspace = true
+clite-state.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
@@ -21,6 +22,9 @@ subtle.workspace = true
 uuid.workspace = true
 regex.workspace = true
 tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 clite-ext.workspace = true

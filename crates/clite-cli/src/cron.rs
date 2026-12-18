@@ -329,6 +329,10 @@ pub fn spawn_scheduler(paths: Paths, global: &GlobalArgs, gateway: bool, stop: C
         clite_cron::initiative::InitiativeLoop { paths: paths.clone(), runner: runner.clone(), post }
             .spawn(stop.clone());
     }
+    // The plugins' own discoverers join the autonomous loop when the plugins load.
+    let config = Config::load(&paths.config_file()).unwrap_or_default();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| paths.home.clone());
+    clite_ext::plugins::ensure_loaded(&paths, &config, &cwd);
     // The autonomous task loop reads `autonomy.enabled` on every tick: off, it does nothing.
     clite_cron::AutonomyLoop::new(paths, runner, deliver).spawn(stop);
 }
@@ -425,9 +429,16 @@ pub async fn command(
             apply(removed, &job_id, "removed")
         }
         CronCommand::Tick => {
+            let options = TickOptions::from_config(&config);
+            if options.enabled {
+                let changed = clite_cron::integrity::enforce_for_home(&paths, &config, None, now).await;
+                if !changed.is_empty() {
+                    println!("Not run: crucial code changed since it was sealed (see clite-rust integrity).");
+                    return Ok(1);
+                }
+            }
             let runner = AgentRunner::new(paths.clone(), global);
-            let outcomes =
-                clite_cron::tick(&store, &runner, None, &TickOptions::from_config(&config), now).await;
+            let outcomes = clite_cron::tick(&store, &runner, None, &options, now).await;
             for o in &outcomes {
                 let error = o["error"]
                     .as_str()
@@ -807,6 +818,93 @@ mod tests {
         let stored = store.get(&job.id).unwrap().unwrap();
         let text = std::fs::read_to_string(stored.last_output.unwrap()).unwrap();
         assert!(text.contains("status report please"));
+    }
+
+    fn autonomy_home(dir: &std::path::Path) -> (Paths, Config) {
+        let paths = Paths::at(dir);
+        let yaml = "autonomy:\n  enabled: true\n  assess: false\n  critic: false\n  lessons: false\n  \
+                    proposals: false\n  daily_digest: false\n  morning_brief: false\n";
+        std::fs::write(paths.config_file(), yaml).unwrap();
+        let config = Config::load(&paths.config_file()).unwrap();
+        (paths, config)
+    }
+
+    #[tokio::test]
+    async fn a_goal_review_runs_on_the_autonomous_loop_with_the_mock_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, config) = autonomy_home(dir.path());
+        let now = clite_cron::now();
+        let goals = GoalStore::for_home(&paths, &config);
+        let goal =
+            goals.add("Keep backups fresh", "every host has a backup from today", 6.0, "cli", now).unwrap();
+        let mut runner = AgentRunner::new(paths.clone(), &mock_global());
+        runner.cwd = Some(dir.path().to_path_buf());
+        // The cron tick leaves goals alone: their reviews are tasks of the autonomous loop.
+        let store = JobStore::for_home(&paths, &config);
+        assert!(
+            clite_cron::tick(&store, &runner, None, &TickOptions::from_config(&config), now).await.is_empty()
+        );
+        let ctx = clite_cron::LoopContext::for_home(&paths, &config, Arc::new(runner), None);
+        let outcomes = clite_cron::autonomy_tick(&ctx, false).await;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0]["status"], "done", "{}", outcomes[0]);
+        let task = ctx.home.queue.get(outcomes[0]["task_id"].as_str().unwrap()).unwrap();
+        assert_eq!(task["source"], "goal");
+        assert_eq!(task["goal"], goal.id.as_str());
+        let after = goals.get(&goal.id).unwrap();
+        assert_eq!(after.reviews, 1);
+        assert!(after.next_review_at.unwrap() > now);
+        assert!(clite_cron::autonomy_tick(&ctx, false).await.is_empty()); // not due again yet
+    }
+
+    #[tokio::test]
+    async fn agent_task_in_an_autonomous_run_queues_a_child_with_the_mock_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, _config) = autonomy_home(dir.path());
+        let queue = clite_cron::tasks::TaskQueue::for_home(&paths);
+        let parent =
+            queue.add(clite_cron::tasks::NewTask::new("Audit the repo"), clite_cron::now()).unwrap().unwrap();
+        let parent_id = clite_cron::tasks::id(&parent).to_string();
+        let mut runner = AgentRunner::new(paths.clone(), &mock_global());
+        runner.cwd = Some(dir.path().to_path_buf());
+        let args = serde_json::json!({"action": "add", "prompt": "Fix lint errors", "title": "lint"});
+        let result = runner
+            .run(RunRequest {
+                id: parent_id.clone(),
+                label: "audit".into(),
+                prompt: format!("!agent_task {args}"),
+                toolsets: Some(vec!["autonomy".into()]),
+                task_id: Some(parent_id.clone()),
+                inactivity_timeout: Duration::from_secs(60),
+                ..RunRequest::default()
+            })
+            .await
+            .unwrap();
+        assert!(result.completed, "{result:?}");
+        let child = queue
+            .list(None)
+            .into_iter()
+            .find(|t| clite_cron::tasks::text(t, "title") == "lint")
+            .unwrap_or_else(|| panic!("no child queued: {result:?}"));
+        assert_eq!(clite_cron::tasks::text(&child, "parent_id"), parent_id);
+        assert_eq!(clite_cron::tasks::int(&child, "depth"), 1);
+        // The run's session is no longer tied to the task once it ends.
+        assert_eq!(clite_cron::autonomy::task_of_session(result.session_id.as_deref().unwrap()), None);
+        // Goals stay the user's: the same run cannot add one.
+        let goal = serde_json::json!({"action": "goal_add", "title": "x"});
+        let refused = runner
+            .run(RunRequest {
+                id: parent_id.clone(),
+                label: "audit".into(),
+                prompt: format!("!agent_task {goal}"),
+                toolsets: Some(vec!["autonomy".into()]),
+                task_id: Some(parent_id),
+                inactivity_timeout: Duration::from_secs(60),
+                ..RunRequest::default()
+            })
+            .await
+            .unwrap();
+        assert!(refused.tools[0].result_head.contains("not from an unattended run"), "{refused:?}");
     }
 
     #[test]

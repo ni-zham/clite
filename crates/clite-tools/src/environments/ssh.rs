@@ -194,19 +194,22 @@ impl SshEnvironment {
         }
     }
 
-    /// `ssh` with the shared-connection options.
+    /// `ssh` with the shared-connection options. Windows' OpenSSH cannot share a connection
+    /// (its control socket is a Unix socket), so there each command connects on its own.
     pub fn base_argv(&self) -> Vec<String> {
-        let mut argv: Vec<String> = vec![
-            self.settings.binary.clone(),
-            "-o".into(),
-            "BatchMode=yes".into(),
-            "-o".into(),
-            "ControlMaster=auto".into(),
-            "-o".into(),
-            format!("ControlPath={}", self.control_path),
-            "-o".into(),
-            "ControlPersist=600".into(),
-        ];
+        let mut argv: Vec<String> = vec![self.settings.binary.clone(), "-o".into(), "BatchMode=yes".into()];
+        if cfg!(windows) {
+            argv.extend(["-o".to_string(), "ControlMaster=no".to_string()]);
+        } else {
+            argv.extend([
+                "-o".to_string(),
+                "ControlMaster=auto".to_string(),
+                "-o".to_string(),
+                format!("ControlPath={}", self.control_path),
+                "-o".to_string(),
+                "ControlPersist=600".to_string(),
+            ]);
+        }
         self.port_and_key(&mut argv);
         self.known_hosts(&mut argv);
         argv
@@ -257,6 +260,10 @@ impl SshEnvironment {
                 return;
             }
             *connected = false;
+        }
+        if cfg!(windows) {
+            // No shared master connection to close.
+            return;
         }
         let mut argv = self.base_argv();
         argv.extend(["-O".to_string(), "exit".to_string(), "--".to_string(), self.settings.host.clone()]);

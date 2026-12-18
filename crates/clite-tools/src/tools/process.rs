@@ -174,20 +174,68 @@ pub fn spawn(command: &str, cwd: &Path, task_id: &str, ctx: &ToolContext) -> Res
     if !cwd.is_dir() {
         return Err(format!("working directory does not exist: {}", cwd.display()));
     }
-    use std::os::unix::process::CommandExt;
-    let child = Command::new(env::find_shell())
-        .arg("-c")
+    let shell = env::find_shell();
+    #[cfg(windows)]
+    if env::is_cmd_shell(&shell) {
+        return spawn_cmd(&shell, command, cwd, task_id, ctx);
+    }
+    let mut cmd = Command::new(&shell);
+    cmd.arg("-c")
         .arg(format!("exec 2>&1\n{command}"))
         .current_dir(cwd)
         .env_clear()
         .envs(env::child_env(ctx))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stderr(Stdio::null());
+    own_group(&mut cmd);
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
     register(child, command, &cwd.to_string_lossy(), task_id)
+}
+
+/// Start the command in a process group of its own, so it can be stopped as a whole and does
+/// not get the terminal's interrupt.
+fn own_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(clite_core::process::CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
+/// [`spawn`] under cmd.exe: the command goes on the command line as is (cmd.exe does not
+/// follow the C runtime's quoting), and stdout and stderr share one pipe as `2>&1` would.
+#[cfg(windows)]
+fn spawn_cmd(
+    shell: &Path,
+    command: &str,
+    cwd: &Path,
+    task_id: &str,
+    ctx: &ToolContext,
+) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
+    let writer2 = writer.try_clone().map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(shell);
+    cmd.args(["/d", "/s", "/c"])
+        .raw_arg(format!("chcp 65001 >nul & {command}"))
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env::child_env(ctx))
+        .stdin(Stdio::piped())
+        .stdout(writer)
+        .stderr(writer2);
+    own_group(&mut cmd);
+    let child = cmd.spawn().map_err(|e| e.to_string());
+    drop(cmd);
+    let mut child = child?;
+    child.stdout = None;
+    register_with_output(child, Box::new(reader), command, &cwd.to_string_lossy(), task_id)
 }
 
 /// Start a client (`docker exec`, `ssh`) that runs `command` elsewhere in the background
@@ -207,13 +255,13 @@ pub fn spawn_client(
             return Err(format!("too many background processes ({MAX_PROCESSES}); kill one first"));
         }
     }
-    use std::os::unix::process::CommandExt;
     let (program, args) = argv.split_first().ok_or("empty command")?;
     // stdout and stderr share one pipe, as a shell's `2>&1` would.
     let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
     let writer2 = writer.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::piped()).stdout(writer).stderr(writer2).process_group(0);
+    cmd.args(args).stdin(Stdio::piped()).stdout(writer).stderr(writer2);
+    own_group(&mut cmd);
     if let Some(vars) = client_env {
         cmd.env_clear().envs(vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     }

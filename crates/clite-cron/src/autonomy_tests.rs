@@ -582,3 +582,95 @@ async fn a_retried_task_leaves_a_lesson_that_the_next_similar_task_sees() {
     let kinds: Vec<String> = side.prompts.lock().unwrap().iter().map(|p| p.0.clone()).collect();
     assert_eq!(kinds, ["critic", "memory", "critic", "memory", "critic"]);
 }
+
+// ── goal reviews ─────────────────────────────────────────────────────────────────────────
+
+fn goals(w: &World) -> GoalStore {
+    GoalStore::new(w.ctx.home.guard.clone())
+}
+
+#[tokio::test]
+async fn a_due_goal_is_reviewed_as_a_task_of_the_loop() {
+    let w = World::new(vec![says(
+        "Checked all three VMs; vm-db disk at 71%.\nPROGRESS: all VMs up; watch vm-db disk",
+    )]);
+    let goal = goals(&w).add("Keep every VPS healthy", "disk < 80%, services up", 24.0, "cli", NOW).unwrap();
+    let outcomes = w.tick().await;
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0]["status"], "done", "{}", outcomes[0]);
+    let review = w.task(outcomes[0]["task_id"].as_str().unwrap());
+    assert_eq!((text(&review, "source").as_str(), text(&review, "goal")), ("goal", goal.id.clone()));
+    assert!(text(&review, "title").starts_with("Goal review: Keep every VPS healthy"));
+    assert!(w.script.prompts()[0].contains("disk < 80%"));
+    let stored = goals(&w).get(&goal.id).unwrap();
+    assert_eq!((stored.reviews, stored.latest_progress()), (1, "all VMs up; watch vm-db disk".to_string()));
+    assert_eq!(stored.next_review_at, Some(NOW + 24.0 * 3600.0));
+    assert!(crate::goals::review_prompt(&stored).contains("watch vm-db disk"));
+    // The result reaches the operator like any finished task.
+    assert!(w.sent().iter().any(|(_, t)| t.contains("PROGRESS: all VMs up")));
+    // Not due again until the next interval.
+    assert!(w.tick().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_goal_is_reviewed_once_while_its_review_is_open() {
+    let w = World::new(vec![]);
+    let goal = goals(&w).add("Rotate the logs", "", 6.0, "cli", NOW).unwrap();
+    let queue = &w.ctx.home.queue;
+    let store = goals(&w);
+    assert_eq!(crate::goals::discover_goal_reviews(queue, &store, NOW), 1);
+    let review = queue.list(None).pop().unwrap();
+    assert_eq!(crate::goals::goal_of(&review), goal.id);
+    assert_eq!(crate::goals::discover_goal_reviews(queue, &store, NOW + 25.0 * 3600.0), 0);
+    assert_eq!(store.get(&goal.id).unwrap().next_review_at, Some(NOW + 6.0 * 3600.0));
+    // A paused goal is not reviewed at all.
+    let paused = store.add("Archive the mail", "", 6.0, "cli", NOW).unwrap();
+    store.pause(&paused.id, "cli", NOW).unwrap();
+    assert_eq!(crate::goals::discover_goal_reviews(queue, &store, NOW + 86400.0), 0);
+    // An older review task is tied to its goal by its dedupe key.
+    let mut old = review.clone();
+    old.insert("goal".into(), Value::Null);
+    assert_eq!(crate::goals::goal_of(&old), goal.id);
+}
+
+#[tokio::test]
+async fn goal_reviews_follow_the_loops_gating() {
+    // Off: nothing is queued or run.
+    let off = World::with(vec![says("PROGRESS: x")], |s| s.enabled = false);
+    let goal = goals(&off).add("Get staging green", "", 6.0, "cli", NOW).unwrap();
+    assert!(off.tick().await.is_empty());
+    assert!(off.ctx.home.queue.list(None).is_empty());
+    assert_eq!(goals(&off).get(&goal.id).unwrap().reviews, 0);
+    // The stop switch: the review is queued (finding work is allowed) but does not run.
+    let stopped = World::new(vec![says("PROGRESS: x")]);
+    let goal = goals(&stopped).add("Get staging green", "", 6.0, "cli", NOW).unwrap();
+    stopped.ctx.home.guard.engage("maintenance", "cli", NOW);
+    assert!(stopped.tick().await.is_empty());
+    assert!(stopped.script.prompts().is_empty());
+    assert_eq!(stopped.ctx.home.queue.list(Some(crate::tasks::PENDING)).len(), 1);
+    assert_eq!(goals(&stopped).get(&goal.id).unwrap().reviews, 0);
+}
+
+#[tokio::test]
+async fn goal_done_finishes_a_goal_with_an_end() {
+    let w =
+        World::new(vec![says("All checks pass.\nPROGRESS: checklist complete\nGOAL_DONE: every row passed")]);
+    let goal = goals(&w).add("Get staging green", "", 6.0, "cli", NOW).unwrap();
+    assert_eq!(w.tick().await[0]["status"], "done");
+    let stored = goals(&w).get(&goal.id).unwrap();
+    assert_eq!(
+        (stored.status.as_str(), stored.done_note.as_deref()),
+        (crate::goals::DONE, Some("every row passed"))
+    );
+    let log = std::fs::read_to_string(w.ctx.home.guard.audit_path()).unwrap();
+    assert!(log.contains("\"goal_done\""));
+}
+
+#[tokio::test]
+async fn a_rejected_review_keeps_no_progress() {
+    let w = World::with(vec![says(""), says(""), says("")], |s| s.max_tasks_per_tick = 1);
+    let goal = goals(&w).add("Keep backups fresh", "", 6.0, "cli", NOW).unwrap();
+    let outcome = w.tick().await;
+    assert_ne!(outcome[0]["status"], "done");
+    assert_eq!(goals(&w).get(&goal.id).unwrap().reviews, 0);
+}

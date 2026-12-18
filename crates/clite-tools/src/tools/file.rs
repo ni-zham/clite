@@ -5,7 +5,6 @@
 //! terminal. Reads go through `gate::check_file_read`, writes through `gate::check_file_write`.
 
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -37,7 +36,14 @@ pub(crate) struct FileRead {
 
 /// Read up to `max_bytes` without blocking on a file that never delivers data.
 pub(crate) fn read_text(path: &Path, max_bytes: Option<u64>) -> std::io::Result<FileRead> {
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
     let size = file.metadata()?.len();
     let mut raw = Vec::new();
     match max_bytes {

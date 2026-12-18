@@ -1,0 +1,152 @@
+name: Release
+
+# Builds release archives for Linux, Windows and macOS with scripts/package.sh, one native
+# runner per target, and keeps them as workflow artifacts. Nothing is published, released or
+# signed, and no secret is used: download the archives from the run's page.
+
+on:
+  workflow_dispatch:
+  # A tag push ignores the path filter (GitHub never applies paths to tags); a branch push
+  # runs only when the release setup itself changed.
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
+    paths:
+      - .github/workflows/release.yml
+      - scripts/package.sh
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/package.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      # One target failing must not cancel the others; the SHA256SUMS job lists what built.
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          # Built on the Intel runner too: the Apple SDK targets both CPUs, and the arm64
+          # runners did not pick the job up.
+          - target: aarch64-apple-darwin
+            os: macos-15-intel
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Keep LF line endings on Windows, so bash can run scripts/package.sh.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+
+      - name: Check out the repository
+        uses: actions/checkout@v5
+
+      # Pinned to the toolchain the project is tested with; raise it on purpose.
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97
+        with:
+          targets: ${{ matrix.target }}
+
+      # clite-desktop's window (wry, tao, muda) needs WebKitGTK, GTK and libxdo on Linux.
+      - name: Install the webview libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
+            libxdo-dev pkg-config
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build and package
+        run: scripts/package.sh --target "${{ matrix.target }}" --require-desktop --out dist
+
+      - name: Check the archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then sha256sum -c SHA256SUMS; else shasum -a 256 -c SHA256SUMS; fi
+          unpacked="$(mktemp -d)"
+          case "$TARGET" in
+            *windows*) 7z x -bso0 -bsp0 -o"$(cygpath -w "$unpacked")" clite-rust-*-"$TARGET".zip; exe=.exe ;;
+            *) tar -xzf clite-rust-*-"$TARGET".tar.gz -C "$unpacked"; exe= ;;
+          esac
+          dir="$(echo "$unpacked"/clite-rust-*-"$TARGET")"
+          ls -l "$dir"
+          test -f "$dir/clite-desktop$exe"
+          # Run the binary only where the runner's CPU can; a cross-built one is checked by type.
+          case "$TARGET" in
+            aarch64-apple-darwin)
+              if [[ "$(uname -m)" == arm64 ]]; then CLITE_RUST_HOME="$(mktemp -d)" "$dir/clite-rust" --version
+              else file "$dir/clite-rust" | grep -q arm64; fi ;;
+            *) CLITE_RUST_HOME="$(mktemp -d)" "$dir/clite-rust$exe" --version ;;
+          esac
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: clite-rust-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  checksums:
+    name: SHA256SUMS
+    needs: build
+    # Also after a failed target, so the archives that did build are listed together.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: clite-rust-*
+          path: parts
+
+      # Verify each target's own checksum file, then list every archive in one file.
+      - name: Write SHA256SUMS for all targets
+        run: |
+          set -euo pipefail
+          mkdir all
+          for part in parts/*/; do
+            (cd "$part" && sha256sum -c SHA256SUMS)
+            find "$part" -maxdepth 1 \( -name '*.tar.gz' -o -name '*.zip' \) -exec mv {} all/ \;
+          done
+          (cd all && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload all archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: clite-rust-all
+          path: all/
+          if-no-files-found: error
+          retention-days: 14

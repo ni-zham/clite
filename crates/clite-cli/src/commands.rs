@@ -424,8 +424,26 @@ pub fn doctor(paths: &Paths, config: Result<&Config, &anyhow::Error>, global: &G
         &backend,
         false,
     );
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    // Windows has no $SHELL: report what the terminal tool runs (Git Bash or cmd.exe).
+    let shell = if cfg!(windows) {
+        clite_tools::env::find_shell().display().to_string()
+    } else {
+        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
+    };
     c.check("Shell for the terminal tool", std::path::Path::new(&shell).exists(), &shell, false);
+    let problems = clite_cron::integrity::Integrity::for_home(paths).check();
+    let tampered = clite_cron::integrity::tampered(&problems);
+    let detail: Vec<&str> = problems.iter().take(3).map(String::as_str).collect();
+    c.check("Crucial code intact (clite-rust integrity)", !tampered, &detail.join("; "), tampered);
+    if config.get_bool("evolve.code_enabled", false) {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        match clite_memory::evolve_code::repo_root(config, &cwd) {
+            Ok(root) => {
+                c.check("Code-level evolve: a clite-rust checkout", true, &root.display().to_string(), true)
+            }
+            Err(e) => c.check("Code-level evolve: a clite-rust checkout", false, &e.0, true),
+        }
+    }
     let soul = paths.soul_file();
     c.check(
         "Persona (SOUL.md)",
@@ -440,5 +458,41 @@ pub fn doctor(paths: &Paths, config: Result<&Config, &anyhow::Error>, global: &G
     } else {
         println!("\n{} problem(s) need attention.", c.problems);
         1
+    }
+}
+
+/// Who is sealing: the operating-system user, for the seal and the audit log.
+pub fn sealed_by(how: &str) -> String {
+    let user =
+        std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "unknown".into());
+    format!("{user} ({how})")
+}
+
+/// `clite-rust integrity [status|seal]`.
+pub fn integrity(paths: &Paths, config: &Config, action: Option<crate::cli::IntegrityAction>) -> i32 {
+    match action.unwrap_or(crate::cli::IntegrityAction::Status) {
+        crate::cli::IntegrityAction::Status => {
+            let (lines, code) =
+                clite_cron::integrity::status_report(&clite_cron::integrity::Integrity::for_home(paths));
+            for line in lines {
+                println!("{line}");
+            }
+            code
+        }
+        crate::cli::IntegrityAction::Seal => {
+            let by = sealed_by("clite-rust integrity seal");
+            match clite_cron::integrity::seal_home(paths, config, &by, clite_cron::now()) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    println!("Not sealed: {e}");
+                    1
+                }
+            }
+        }
     }
 }

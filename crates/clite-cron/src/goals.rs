@@ -3,15 +3,20 @@
 //!
 //! A goal is not a task. "Keep every VPS healthy" has no last step. The user states a goal
 //! once (`clite-rust goals add`, or in chat through the `agent_task` tool); every
-//! `every_hours` the scheduler runs a review: an unattended agent run whose prompt carries the
-//! goal and what earlier reviews found, and which ends with `PROGRESS: <where it stands>` (and
-//! `GOAL_DONE: <why>` when a goal with an end is reached). The progress line is kept on the
-//! goal, so the next review starts from it.
+//! `every_hours` the autonomous loop reviews it:
 //!
-//! In the Python build a review is queued as a task of the autonomous task queue; that queue
-//! is not ported yet, so here the scheduler runs each due review itself (when
-//! `autonomy.enabled` is on). Goals are set by a person only: an unattended run cannot add,
-//! pause, finish or remove one. Every change goes to the audit log with who made it.
+//! * each review is an ordinary task of the autonomous queue (`source: goal`), queued by
+//!   [`discover_goal_reviews`] on the loop's tick, whose prompt carries the goal, what earlier
+//!   reviews found, and how to report: it looks at the current state with its tools, does what
+//!   is needed now or queues `FOLLOWUP` tasks for bigger pieces, asks with `ESCALATE` when only
+//!   the user can unblock it, and ends with `PROGRESS: <where it stands>` (and
+//!   `GOAL_DONE: <why>` when a goal with an end is reached);
+//! * the loop runs it like any other task (so `autonomy.enabled`, the guard and the unattended
+//!   limits apply), and a verified answer's progress line is kept on the goal
+//!   ([`report_review`]), so the next review starts from it.
+//!
+//! Goals are set by a person only: an unattended run cannot add, pause, finish or remove one.
+//! Every change goes to the audit log with who made it.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -22,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::guard::Guard;
+use crate::tasks::{NewTask, OPEN_STATES, Task, TaskQueue};
 use crate::write_json;
 
 pub const ACTIVE: &str = "active";
@@ -309,8 +315,7 @@ impl GoalStore {
         self.list(Some(ACTIVE)).into_iter().filter(|g| g.next_review_at.unwrap_or(0.0) <= now).collect()
     }
 
-    /// A review was started: the next one is due `every_hours` from now (before it runs, so a
-    /// crash never repeats it).
+    /// A review was queued: the next one is due `every_hours` from now.
     pub fn scheduled(&self, goal_id: &str, now: f64) -> Result<(), GoalError> {
         self.with_locked(|goals| {
             let i = Self::find_index(goals, goal_id)?;
@@ -391,6 +396,69 @@ pub fn review_prompt(goal: &Goal) -> String {
             .into(),
     );
     lines.join("\n")
+}
+
+/// Queue a review for each active goal that is due and has none still open; returns how many
+/// were queued. Finding work is always allowed: running it is the loop's (and the guard's) call.
+pub fn discover_goal_reviews(queue: &TaskQueue, goals: &GoalStore, now: f64) -> usize {
+    let open_reviews: std::collections::HashSet<String> = queue
+        .list(None)
+        .iter()
+        .filter(|t| {
+            crate::tasks::text(t, "source") == "goal" && OPEN_STATES.contains(&crate::tasks::status(t))
+        })
+        .map(goal_of)
+        .collect();
+    let mut made = 0;
+    for goal in goals.list(Some(ACTIVE)) {
+        let due_at = goal.next_review_at.unwrap_or(0.0);
+        if open_reviews.contains(&goal.id) || due_at > now {
+            continue;
+        }
+        let key_at = if goal.next_review_at.is_some_and(|at| at != 0.0) { due_at } else { now };
+        let new = NewTask {
+            title: format!("Goal review: {}", clip(&goal.title, 80)),
+            source: "goal".into(),
+            dedupe_key: Some(format!("goal:{}:{}", goal.id, key_at as i64)),
+            reason: format!("long-term goal {}, reviewed every {} h", goal.id, hours_text(goal.every_hours)),
+            goal: goal.id.clone(),
+            ..NewTask::new(review_prompt(&goal))
+        };
+        match queue.add(new, now) {
+            Ok(task) => {
+                if let Err(e) = goals.scheduled(&goal.id, now) {
+                    tracing::info!("goal {} changed while its review was queued: {e}", goal.id);
+                }
+                made += usize::from(task.is_some());
+            }
+            Err(e) => tracing::warn!("the review of goal {} was not queued: {e}", goal.id),
+        }
+    }
+    made
+}
+
+/// The goal a review task belongs to (also read from its dedupe key, for older tasks).
+pub fn goal_of(task: &Task) -> String {
+    let goal = crate::tasks::text(task, "goal");
+    if !goal.is_empty() {
+        return goal;
+    }
+    let key = crate::tasks::text(task, "dedupe_key");
+    if crate::tasks::text(task, "source") == "goal"
+        && let Some(rest) = key.strip_prefix("goal:")
+    {
+        return rest.split(':').next().unwrap_or("").to_string();
+    }
+    String::new()
+}
+
+/// Store what a verified review task said about its goal.
+pub fn report_review(goals: &GoalStore, task: &Task, text: &str, now: f64) -> Option<Goal> {
+    let goal_id = goal_of(task);
+    if goal_id.is_empty() {
+        return None;
+    }
+    goals.report_review(&goal_id, text, now)
 }
 
 #[cfg(test)]

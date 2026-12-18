@@ -319,7 +319,7 @@ pub fn run_hook(hook: &ShellHook, args: &HookArgs) -> HookRun {
         argv[0] = base.join(&argv[0]).to_string_lossy().into_owned();
     }
     let started = Instant::now();
-    let mut command = Command::new(&argv[0]);
+    let mut command = Command::new(clite_tools::env::program(&argv[0]));
     command.args(&argv[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(cwd) = payload.get("cwd").and_then(Value::as_str).filter(|c| Path::new(c).is_dir()) {
         command.current_dir(cwd);

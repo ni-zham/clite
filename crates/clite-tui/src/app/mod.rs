@@ -154,6 +154,8 @@ pub enum Effect {
     },
     Quit(i32),
     Copy(String),
+    /// Copy what the selection covers on screen (the driver has the frame).
+    CopySelection(crate::selection::Selection),
     RefreshInfo,
     LoadModels,
     LoadSessions,
@@ -221,6 +223,8 @@ pub struct App {
     /// Slash commands sent to the runtime and not answered yet.
     pub slash_pending: usize,
     pub mouse: bool,
+    /// The text being selected with the mouse, while the button is held.
+    pub selection: Option<crate::selection::Selection>,
     pub now: Instant,
     /// Set whenever something visible changed; the driver clears it after a frame.
     pub dirty: bool,
@@ -258,6 +262,7 @@ impl App {
             size: (80, 24),
             slash_pending: 0,
             mouse,
+            selection: None,
             now,
             dirty: true,
             last_latency: None,
@@ -362,7 +367,7 @@ impl App {
             }
             AppInput::Key(key) => self.key(key, &mut fx),
             AppInput::Paste(text) => self.paste(&text),
-            AppInput::Mouse(m) => self.mouse_event(m),
+            AppInput::Mouse(m) => self.mouse_event(m, &mut fx),
             AppInput::Resize(w, h) => self.size = (w, h),
             AppInput::Agent { turn_id, event } => self.agent_event(turn_id, event),
             AppInput::TurnDone { turn_id, outcome } => self.turn_done(turn_id, outcome, &mut fx),
@@ -577,12 +582,41 @@ impl App {
         }
     }
 
-    fn mouse_event(&mut self, m: Mouse) {
+    fn mouse_event(&mut self, m: Mouse, fx: &mut Vec<Effect>) {
         match m.kind {
             MouseKind::ScrollUp => self.scroll_up(WHEEL_LINES),
             MouseKind::ScrollDown => self.scroll_down(WHEEL_LINES),
-            _ => {}
+            MouseKind::Press => {
+                self.selection = Some(crate::selection::Selection::at(m.x, m.y));
+                self.dirty = true;
+            }
+            MouseKind::Drag => {
+                if let Some(sel) = &mut self.selection {
+                    sel.head = (m.x, m.y);
+                    self.dirty = true;
+                }
+            }
+            MouseKind::Release => {
+                if let Some(mut sel) = self.selection.take() {
+                    sel.head = (m.x, m.y);
+                    if !sel.is_empty() {
+                        fx.push(Effect::CopySelection(sel));
+                    }
+                    self.dirty = true;
+                }
+            }
+            MouseKind::Other => {}
         }
+    }
+
+    /// The driver copied a selection of `chars` characters.
+    pub fn note_copied(&mut self, chars: usize) {
+        if chars == 0 {
+            self.flash("Nothing to copy there", Level::Warn);
+        } else {
+            self.flash(format!("Copied {chars} characters"), Level::Success);
+        }
+        self.dirty = true;
     }
 
     fn dialog_key(&mut self, key: Key, fx: &mut Vec<Effect>) {

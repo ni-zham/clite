@@ -42,7 +42,6 @@ tracing.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 reqwest.workspace = true
-libc = "0.2"
 # mikrotik/: RouterOS API over TLS (8729)
 tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
@@ -54,6 +53,9 @@ fancy-regex = "0.14"
 unicode-normalization = "0.1"
 # media/browser/: the Chrome DevTools Protocol over a WebSocket
 tokio-tungstenite.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true

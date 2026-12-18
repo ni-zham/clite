@@ -726,3 +726,31 @@ fn no_sessions_says_so() {
         matches!(&h.app.transcript.items()[0].kind, ItemKind::System { body, .. } if body == "No saved sessions yet.")
     );
 }
+
+#[test]
+fn dragging_selects_and_letting_go_copies() {
+    use crate::input::{Mouse, MouseKind};
+    use crate::selection::Selection;
+    let mut h = Harness::new();
+    let m = |kind, x, y| AppInput::Mouse(Mouse { kind, x, y });
+    h.send(m(MouseKind::Press, 2, 1));
+    h.send(m(MouseKind::Drag, 8, 3));
+    assert_eq!(h.app.selection, Some(Selection { anchor: (2, 1), head: (8, 3) }));
+    let fx = h.app.handle(m(MouseKind::Release, 9, 3), std::time::Instant::now());
+    assert_eq!(fx, vec![Effect::CopySelection(Selection { anchor: (2, 1), head: (9, 3) })]);
+    assert_eq!(h.app.selection, None);
+    h.app.note_copied(12);
+    assert_eq!(h.app.flash_text().unwrap().0, "Copied 12 characters");
+}
+
+#[test]
+fn a_click_copies_nothing() {
+    use crate::input::{Mouse, MouseKind};
+    let mut h = Harness::new();
+    h.send(AppInput::Mouse(Mouse { kind: MouseKind::Press, x: 4, y: 4 }));
+    let fx = h
+        .app
+        .handle(AppInput::Mouse(Mouse { kind: MouseKind::Release, x: 4, y: 4 }), std::time::Instant::now());
+    assert!(fx.is_empty());
+    assert_eq!(h.app.selection, None);
+}

@@ -81,6 +81,18 @@ pub async fn command(
 ) -> anyhow::Result<i32> {
     let profile = profile(global);
     let user_home = dirs::home_dir().unwrap_or_else(|| paths.home.clone());
+    let manages_service = matches!(
+        action,
+        GatewayAction::Install
+            | GatewayAction::Uninstall
+            | GatewayAction::Start
+            | GatewayAction::Stop
+            | GatewayAction::Restart
+    );
+    if manages_service && !service::service_supported() {
+        eprintln!("{}", service::SERVICE_UNSUPPORTED);
+        return Ok(1);
+    }
     match action {
         GatewayAction::Run { drain } => {
             let stop = CancellationToken::new();
@@ -106,6 +118,7 @@ pub async fn command(
             let executable = std::env::current_exe()?.display().to_string();
             let path = service::install(&executable, &profile, &user_home)?;
             println!("Wrote {}.", path.display());
+            println!("{}", seal_first_deploy(&paths, &config));
             if cfg!(target_os = "macos") {
                 println!("Start it with: clite-rust gateway start");
             } else {
@@ -189,5 +202,53 @@ fn pair(paths: &Paths, action: PairAction) -> i32 {
                 1
             }
         }
+    }
+}
+
+/// A deploy seals the crucial code: the first one on a machine seals the binary the service
+/// runs. Once sealed, only `clite-rust integrity seal` (which the agent may never run) seals
+/// again, so a service installed again cannot paper over a changed binary.
+pub fn seal_first_deploy(paths: &Paths, config: &Config) -> String {
+    let integrity = clite_cron::integrity::Integrity::for_home(paths);
+    if integrity.sealed_at().is_some() {
+        return if clite_cron::integrity::tampered(&integrity.check()) {
+            "The binary differs from this machine's seal: if this deploy is yours, run: clite-rust integrity seal"
+                .into()
+        } else {
+            "The crucial code matches this machine's seal.".into()
+        };
+    }
+    let by = crate::commands::sealed_by("clite-rust gateway install");
+    match clite_cron::integrity::seal_home(paths, config, &by, clite_cron::now()) {
+        Ok(lines) => lines.join("\n"),
+        Err(e) => format!("The crucial code was not sealed ({e}); run: clite-rust integrity seal"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_deploy_seals_and_a_later_one_only_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("home"));
+        paths.ensure().unwrap();
+        let config = Config::default();
+        let said = seal_first_deploy(&paths, &config);
+        assert!(said.starts_with("Sealed 1 crucial file(s)."), "{said}");
+        let integrity = clite_cron::integrity::Integrity::for_home(&paths);
+        assert!(integrity.check().is_empty());
+        let first = integrity.sealed_at().unwrap();
+        assert_eq!(seal_first_deploy(&paths, &config), "The crucial code matches this machine's seal.");
+        assert_eq!(integrity.sealed_at(), Some(first));
+        // A seal that names other code: the deploy does not paper over it.
+        std::fs::write(
+            paths.home.join("integrity.json"),
+            r#"{"sealed_at": 1.0, "by": "x", "files": {"clite-rust": "fake-hash-not-real"}}"#,
+        )
+        .unwrap();
+        assert!(seal_first_deploy(&paths, &config).contains("run: clite-rust integrity seal"));
+        assert_eq!(integrity.sealed_at(), Some(1.0));
     }
 }

@@ -5,6 +5,9 @@
 //! Usage: `clite-desktop [--profile NAME] [--cwd DIR]`. `CLITE_DESKTOP_BACKEND` replaces the
 //! `clite-rust` command (for development, e.g. `"cargo run -q -p clite-cli --"`).
 
+// A release build on Windows is a window app: no console opens beside it.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 

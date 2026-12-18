@@ -65,6 +65,7 @@ async fn read_redacts_and_refuses_protected_files() {
     assert!(s(&r["error"]).starts_with("Refused"), "{r}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_fifo_is_refused_instead_of_blocking() {
     let d = tmp();

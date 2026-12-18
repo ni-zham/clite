@@ -168,7 +168,7 @@ impl StdioTransport {
             .map(|a| a.iter().map(py_str).collect())
             .unwrap_or_default();
         let child_env = server.child_env()?;
-        let mut cmd = tokio::process::Command::new(&command);
+        let mut cmd = tokio::process::Command::new(clite_tools::env::program(&command));
         cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

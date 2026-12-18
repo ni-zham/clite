@@ -544,6 +544,7 @@ pub fn help_rows(app: &App, w: usize, theme: &Theme) -> Vec<WLine> {
         ("ctrl+t", "show / hide reasoning"),
         ("ctrl+g", "show / hide the subagent panes"),
         ("ctrl+y", "copy the last answer"),
+        ("drag", "select text and copy it (shift+drag: the terminal's own selection)"),
         ("ctrl+x · ctrl+q", "drop the next queued message · clear the queue"),
         ("pgup pgdn · shift+↑↓ · wheel", "scroll the transcript"),
         ("ctrl+home · ctrl+end", "top / bottom of the transcript"),

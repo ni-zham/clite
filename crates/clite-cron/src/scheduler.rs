@@ -18,8 +18,6 @@ use clite_core::{Config, Paths, Usage};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::goals::{GoalStore, review_prompt};
-use crate::guard::{Guard, Limits};
 use crate::history::CronHistory;
 use crate::jobs::{Job, JobStore};
 use crate::verify::verify_output;
@@ -33,7 +31,7 @@ pub const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 /// One unattended run the runner should make.
 #[derive(Debug, Clone, Default)]
 pub struct RunRequest {
-    /// `<job id>` or `goal-<goal id>`.
+    /// `<job id>`, or the id of the autonomous task the run works on.
     pub id: String,
     /// Shown as the session's title.
     pub label: String,
@@ -223,7 +221,7 @@ impl Deliverer for GatewayDeliverer {
     }
 }
 
-/// The settings a tick follows (the `cron.*` and `autonomy.*` config).
+/// The settings a tick follows (the `cron.*` config).
 #[derive(Debug, Clone)]
 pub struct TickOptions {
     pub enabled: bool,
@@ -232,11 +230,6 @@ pub struct TickOptions {
     pub delivery_max_attempts: u64,
     pub verify_output: bool,
     pub inactivity_timeout: Duration,
-    /// Review due goals in this tick (`autonomy.enabled`).
-    pub goals: bool,
-    /// Where goal reviews are reported (`autonomy.escalate_to`); empty or `local` = nowhere.
-    pub escalate_to: String,
-    pub limits: Limits,
 }
 
 impl Default for TickOptions {
@@ -248,9 +241,6 @@ impl Default for TickOptions {
             delivery_max_attempts: 3,
             verify_output: true,
             inactivity_timeout: Duration::from_secs(600),
-            goals: false,
-            escalate_to: String::new(),
-            limits: Limits::default(),
         }
     }
 }
@@ -272,9 +262,6 @@ impl TickOptions {
             inactivity_timeout: config
                 .get_f64("cron.inactivity_timeout_seconds")
                 .map_or(d.inactivity_timeout, |s| Duration::from_secs_f64(s.max(0.0))),
-            goals: config.get_bool("autonomy.enabled", false),
-            escalate_to: config.get_str("autonomy.escalate_to"),
-            limits: Limits::from_config(config),
         }
     }
 }
@@ -284,6 +271,23 @@ impl TickOptions {
 /// Only these reach a collector script: no API keys, no tokens.
 const SCRIPT_ENV: &[&str] =
     &["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "SHELL"];
+/// What a Windows program needs to start at all (no secrets either).
+#[cfg(windows)]
+const SCRIPT_ENV_SYSTEM: &[&str] = &[
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "USERNAME",
+    "TEMP",
+    "TMP",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
+#[cfg(not(windows))]
+const SCRIPT_ENV_SYSTEM: &[&str] = &[];
 
 /// Run a user-owned collector from `cron/scripts`: `(stdout, failure)`. A `.py` file runs
 /// under `python3`, anything else must be executable.
@@ -301,14 +305,16 @@ pub async fn run_script(job: &Job, cron_dir: &Path) -> (String, Option<String>) 
         return (String::new(), Some(format!("script {script:?} does not exist in cron/scripts")));
     }
     let mut command = if real.extension().is_some_and(|e| e == "py") {
-        let mut c = tokio::process::Command::new("python3");
+        // Windows installs Python as `python`; `python3` there is often only a Store alias.
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut c = tokio::process::Command::new(python);
         c.arg(&real);
         c
     } else {
         tokio::process::Command::new(&real)
     };
     command.env_clear().current_dir(&root).kill_on_drop(true).stdin(std::process::Stdio::null());
-    for key in SCRIPT_ENV {
+    for key in SCRIPT_ENV.iter().chain(SCRIPT_ENV_SYSTEM) {
         if let Ok(value) = std::env::var(key) {
             command.env(key, value);
         }
@@ -462,67 +468,7 @@ pub async fn run_job(
     outcome
 }
 
-// ── goal reviews ─────────────────────────────────────────────────────────────────────────
-
 type Pending<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>>;
-
-/// What a goal review needs from its tick.
-struct ReviewContext<'a> {
-    goals: &'a GoalStore,
-    guard: &'a Guard,
-    runner: &'a dyn JobRunner,
-    deliver: Option<&'a Arc<dyn Deliverer>>,
-    history: &'a CronHistory,
-    options: &'a TickOptions,
-    now: f64,
-}
-
-async fn review_goal(goal: crate::goals::Goal, ctx: &ReviewContext<'_>) -> Value {
-    let ReviewContext { goals, guard, runner, deliver, history, options, now } = *ctx;
-    let id = format!("goal-{}", goal.id);
-    let mut outcome = json!({"goal_id": goal.id, "job_id": id, "status": "failed", "delivered": false});
-    let request = RunRequest {
-        id: id.clone(),
-        label: format!("Goal review: {}", goal.title.chars().take(80).collect::<String>()),
-        prompt: review_prompt(&goal),
-        inactivity_timeout: options.inactivity_timeout,
-        ..RunRequest::default()
-    };
-    let mut tokens = 0;
-    match runner.run(request).await {
-        Ok(result) => {
-            tokens = result.usage.input_tokens + result.usage.output_tokens;
-            let verdict = verify_output(&result.text, &json!({}), false);
-            let status = if !result.completed {
-                "failed"
-            } else if verdict.ok() {
-                "ok"
-            } else {
-                "unverified"
-            };
-            outcome["status"] = json!(status);
-            outcome["error"] = json!(result.error);
-            outcome["session_id"] = json!(result.session_id);
-            if status == "ok"
-                && let Some(updated) = goals.report_review(&goal.id, &result.text, now)
-            {
-                outcome["progress"] = json!(updated.latest_progress());
-                outcome["goal_status"] = json!(updated.status);
-                let target = options.escalate_to.trim();
-                if !target.is_empty() && target != "local" {
-                    let job = json!({"id": id, "name": format!("goal {}", goal.id), "deliver": target});
-                    let text = format!("Goal review: {}\n{}", goal.title, updated.latest_progress());
-                    Delivery { deliver, history }.send(&job, &text, now, &mut outcome).await;
-                }
-            }
-        }
-        Err(e) => {
-            outcome["error"] = json!(format!("{e:#}"));
-        }
-    }
-    guard.record_run(&id, outcome["status"].as_str().unwrap_or("failed"), tokens, 0.0, now);
-    outcome
-}
 
 // ── the tick ─────────────────────────────────────────────────────────────────────────────
 
@@ -550,12 +496,18 @@ impl TickLock {
                 return None;
             }
         }
+        // The standard library's lock (`LockFileEx` on Windows); released when the file closes.
+        #[cfg(not(unix))]
+        if file.try_lock().is_err() {
+            return None;
+        }
         Some(TickLock { _file: file })
     }
 }
 
-/// Run every due job once (and, with `options.goals`, every due goal review). Returns one
-/// outcome per run; empty when another tick holds the lock or scheduling is disabled.
+/// Run every due job once. Returns one outcome per run; empty when another tick holds the
+/// lock or scheduling is disabled. (Goal reviews are tasks of the autonomous loop:
+/// [`crate::goals::discover_goal_reviews`].)
 pub async fn tick(
     store: &JobStore,
     runner: &dyn JobRunner,
@@ -611,41 +563,7 @@ pub async fn tick(
             run_job(job, store, runner, deliver, options, now).await
         }));
     }
-    let mut outcomes = futures::future::join_all(runs).await;
-    if options.goals {
-        let guard = Guard::new(store.directory.join("autonomy"), options.limits.clone());
-        match guard.blocked(now) {
-            Some(reason) => tracing::info!("goal reviews wait: {reason}"),
-            None => {
-                let goals = GoalStore::new(guard.clone());
-                let mut reviews = Vec::new();
-                for goal in goals.due(now) {
-                    if goals.scheduled(&goal.id, now).is_ok() {
-                        reviews.push(goal);
-                    }
-                }
-                let ctx = ReviewContext {
-                    goals: &goals,
-                    guard: &guard,
-                    runner,
-                    deliver,
-                    history: &history,
-                    options,
-                    now,
-                };
-                let mut runs: Vec<Pending<'_>> = Vec::new();
-                for goal in reviews {
-                    let (limit, ctx) = (&limit, &ctx);
-                    runs.push(Box::pin(async move {
-                        let _permit = limit.acquire().await;
-                        review_goal(goal, ctx).await
-                    }));
-                }
-                outcomes.extend(futures::future::join_all(runs).await);
-            }
-        }
-    }
-    outcomes
+    futures::future::join_all(runs).await
 }
 
 // ── the background loop ──────────────────────────────────────────────────────────────────
@@ -671,8 +589,15 @@ impl Scheduler {
         let channels = crate::channels::Channels::for_home(&self.paths, &config);
         channels.beat("cron", self.interval.as_secs_f64(), crate::now());
         let deliver = crate::channels::resilient(self.deliver.clone(), channels);
-        tick(&store, self.runner.as_ref(), deliver.as_ref(), &TickOptions::from_config(&config), crate::now())
-            .await
+        let options = TickOptions::from_config(&config);
+        if options.enabled
+            && !crate::integrity::enforce_for_home(&self.paths, &config, deliver.as_ref(), crate::now())
+                .await
+                .is_empty()
+        {
+            return Vec::new(); // crucial code changed: unattended jobs wait until a person seals it again
+        }
+        tick(&store, self.runner.as_ref(), deliver.as_ref(), &options, crate::now()).await
     }
 
     /// Tick until `stop` is cancelled.

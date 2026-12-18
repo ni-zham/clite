@@ -126,12 +126,54 @@ pub fn max_output_chars(config: &Config) -> usize {
 }
 
 /// `bash` from PATH, else `/bin/sh`.
+#[cfg(unix)]
 pub fn find_shell() -> PathBuf {
     static SHELL: Lazy<PathBuf> = Lazy::new(|| which("bash").unwrap_or_else(|| PathBuf::from("/bin/sh")));
     SHELL.clone()
 }
 
-/// The first executable `name` on PATH.
+/// Git Bash (from PATH, next to `git`, or under Program Files), else `%COMSPEC%` (cmd.exe).
+/// `System32\bash.exe` is the WSL launcher, not Git Bash, and is never picked.
+#[cfg(windows)]
+pub fn find_shell() -> PathBuf {
+    static SHELL: Lazy<PathBuf> = Lazy::new(|| {
+        let mut candidates: Vec<PathBuf> = which("bash").into_iter().collect();
+        if let Some(git) = which("git")
+            && let Some(root) = git.parent().and_then(Path::parent)
+        {
+            candidates.push(root.join("bin").join("bash.exe"));
+        }
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(dir) = std::env::var_os(var).filter(|d| !d.is_empty()) {
+                candidates.push(PathBuf::from(dir).join("Git").join("bin").join("bash.exe"));
+            }
+        }
+        let in_system32 = |p: &Path| {
+            p.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("system32"))
+        };
+        candidates.into_iter().find(|p| p.is_file() && !in_system32(p)).unwrap_or_else(|| {
+            std::env::var_os("COMSPEC")
+                .filter(|c| !c.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("cmd.exe"))
+        })
+    });
+    SHELL.clone()
+}
+
+/// Whether `shell` is cmd.exe, which takes `/c` and batch syntax instead of `-c`.
+pub(crate) fn is_cmd_shell(shell: &Path) -> bool {
+    cfg!(windows)
+        && shell
+            .file_name()
+            .map(|n| {
+                let n = n.to_string_lossy();
+                n.eq_ignore_ascii_case("cmd") || n.eq_ignore_ascii_case("cmd.exe")
+            })
+            .unwrap_or(false)
+}
+
+/// The first executable `name` on PATH (on Windows also `name` plus each `%PATHEXT%` suffix).
 pub fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
@@ -139,13 +181,60 @@ pub fn which(name: &str) -> Option<PathBuf> {
         if is_executable(&candidate) {
             return Some(candidate);
         }
+        #[cfg(windows)]
+        for ext in path_extensions() {
+            let mut with_ext = candidate.clone().into_os_string();
+            with_ext.push(&ext);
+            let with_ext = PathBuf::from(with_ext);
+            if is_executable(&with_ext) {
+                return Some(with_ext);
+            }
+        }
     }
     None
 }
 
+/// The program to start for a bare command name. On Windows `Command::new` looks for
+/// `name.exe` only, so `npx` (npx.cmd) and other scripts on PATH are found here first;
+/// elsewhere, and for a path or a name with an extension, `name` is returned as is.
+pub fn program(name: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = Path::new(name);
+        if path.extension().is_none()
+            && path.components().count() == 1
+            && let Some(found) = which(name)
+        {
+            return found;
+        }
+    }
+    PathBuf::from(name)
+}
+
+#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+}
+
+/// Windows has no execute bit: a file with an extension from `%PATHEXT%` runs.
+#[cfg(windows)]
+fn is_executable(path: &Path) -> bool {
+    let Some(ext) = path.extension() else { return false };
+    let ext = format!(".{}", ext.to_string_lossy());
+    path.is_file() && path_extensions().iter().any(|e| e.eq_ignore_ascii_case(&ext))
+}
+
+#[cfg(windows)]
+fn path_extensions() -> Vec<String> {
+    let raw = std::env::var("PATHEXT").ok().filter(|v| !v.trim().is_empty());
+    raw.as_deref()
+        .unwrap_or(".COM;.EXE;.BAT;.CMD")
+        .split(';')
+        .map(str::trim)
+        .filter(|e| e.starts_with('.') && e.len() > 1)
+        .map(String::from)
+        .collect()
 }
 
 /// The environment of a child process: the gate's scrubbed environment plus the pager and
@@ -162,6 +251,7 @@ pub(crate) fn child_env(ctx: &ToolContext) -> Vec<(String, String)> {
 }
 
 /// Signal a whole process group (every command starts its own: its pid is the group id).
+#[cfg(unix)]
 pub(crate) fn kill_group(pid: u32, force: bool) {
     if pid == 0 {
         return;
@@ -171,6 +261,13 @@ pub(crate) fn kill_group(pid: u32, force: bool) {
     unsafe {
         libc::killpg(pid as libc::pid_t, signal);
     }
+}
+
+/// End the command's whole process tree: Windows has no process-group signals, and no gentle
+/// stop for a console program, so both steps force it.
+#[cfg(windows)]
+pub(crate) fn kill_group(pid: u32, _force: bool) {
+    clite_core::process::kill_tree(pid);
 }
 
 /// Merged output, kept up to a byte budget.
@@ -220,27 +317,45 @@ pub async fn execute(command: &str, opts: ExecOptions, cancel: &CancellationToke
         .track_key
         .as_ref()
         .map(|_| std::env::temp_dir().join(format!("clite-cwd-{}", uuid::Uuid::new_v4().simple())));
-    let mut script = format!("exec 2>&1\n{command}");
-    if let Some(file) = &cwd_file {
-        let quoted = shell_words::quote(&file.to_string_lossy()).into_owned();
-        script = format!("{script}\n__clite_ec=$?\npwd -P > {quoted} 2>/dev/null\nexit $__clite_ec");
+    let shell = find_shell();
+    let mut cmd = tokio::process::Command::new(&shell);
+    // cmd.exe (Windows without Git Bash) runs the command from a batch file instead.
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut batch_file: Option<PathBuf> = None;
+    if is_cmd_shell(&shell) {
+        #[cfg(windows)]
+        match write_batch(command, cwd_file.as_deref()) {
+            Ok(file) => {
+                cmd.args(["/d", "/s", "/c"])
+                    .raw_arg(format!("chcp 65001 >nul & call \"{}\"", file.display()));
+                batch_file = Some(file);
+            }
+            Err(e) => return ExecResult::failed(format!("could not start command: {e}"), 126),
+        }
+    } else {
+        let mut script = format!("exec 2>&1\n{command}");
+        if let Some(file) = &cwd_file {
+            let quoted = shell_words::quote(&shell_path(file)).into_owned();
+            let pwd = if cfg!(windows) { "pwd -W" } else { "pwd -P" };
+            script = format!("{script}\n__clite_ec=$?\n{pwd} > {quoted} 2>/dev/null\nexit $__clite_ec");
+        }
+        cmd.arg("-c").arg(&script);
     }
-
-    let mut cmd = tokio::process::Command::new(find_shell());
-    cmd.arg("-c")
-        .arg(&script)
-        .current_dir(&opts.cwd)
+    cmd.current_dir(&opts.cwd)
         .env_clear()
         .envs(opts.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(if opts.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
         .kill_on_drop(false);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(clite_core::process::CREATE_NEW_PROCESS_GROUP);
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            if let Some(f) = &cwd_file {
+            for f in cwd_file.iter().chain(&batch_file) {
                 let _ = std::fs::remove_file(f);
             }
             return ExecResult::failed(format!("could not start command: {e}"), 126);
@@ -262,7 +377,32 @@ pub async fn execute(command: &str, opts: ExecOptions, cancel: &CancellationToke
         }
         let _ = std::fs::remove_file(file);
     }
+    if let Some(file) = &batch_file {
+        let _ = std::fs::remove_file(file);
+    }
     result
+}
+
+/// `path` as a POSIX shell writes it: forward slashes, which Git Bash also takes on Windows.
+fn shell_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) { text.replace('\\', "/") } else { text.into_owned() }
+}
+
+/// A batch file that runs `command` under cmd.exe and keeps its exit code; with `cwd_file`,
+/// it also records the directory the command left the shell in (port of the Python
+/// `LocalEnvironment.execute` for cmd.exe: `ERRORLEVEL` and `CD` expand on later lines).
+#[cfg(windows)]
+fn write_batch(command: &str, cwd_file: Option<&Path>) -> std::io::Result<PathBuf> {
+    let file = std::env::temp_dir().join(format!("clite-command-{}.cmd", uuid::Uuid::new_v4().simple()));
+    let mut text = format!("@echo off\n{command}\nset \"__clite_ec=%errorlevel%\"\n");
+    if let Some(cwd) = cwd_file {
+        text.push_str(&format!("cd > \"{}\"\n", cwd.display()));
+    }
+    text.push_str("exit /b %__clite_ec%\n");
+    let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    std::fs::write(&file, text)?;
+    Ok(file)
 }
 
 /// How [`capture`] ends a command that timed out or was interrupted.
@@ -374,6 +514,13 @@ pub(crate) async fn capture(
 }
 
 pub(crate) fn exit_code_of(status: std::process::ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt;
-    status.code().unwrap_or_else(|| status.signal().map(|s| -s).unwrap_or(-1))
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.code().unwrap_or_else(|| status.signal().map(|s| -s).unwrap_or(-1))
+    }
+    #[cfg(not(unix))]
+    {
+        status.code().unwrap_or(-1)
+    }
 }

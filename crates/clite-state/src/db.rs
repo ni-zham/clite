@@ -22,7 +22,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::search::{self, ELLIPSIS, MARK_CLOSE, MARK_OPEN};
-use crate::{SearchHit, SessionInfo, StateError, now_secs, schema};
+use crate::{SearchHit, SessionEnd, SessionInfo, StateError, now_secs, schema};
 
 /// Longest stored title, in characters (as the Python build).
 const TITLE_MAX_CHARS: usize = 120;
@@ -362,6 +362,41 @@ impl SessionDb {
     }
 
     /// `column` is always one of the literals above, never caller text.
+    /// Record that the session was closed, and why. Ok(false) when there is no such session.
+    pub fn end_session(&self, session_id: &str, reason: &str) -> Result<bool> {
+        let changed = self.write(|tx| {
+            Ok(tx
+                .prepare_cached("UPDATE sessions SET ended_at = ?1, end_reason = ?2 WHERE id = ?3")?
+                .execute(params![now_secs(), reason, session_id])?)
+        })?;
+        Ok(changed > 0)
+    }
+
+    /// The session is live again (resumed): clear when and why it ended.
+    pub fn reopen_session(&self, session_id: &str) -> Result<bool> {
+        let changed = self.write(|tx| {
+            Ok(tx
+                .prepare_cached("UPDATE sessions SET ended_at = NULL, end_reason = NULL WHERE id = ?1")?
+                .execute(params![session_id])?)
+        })?;
+        Ok(changed > 0)
+    }
+
+    /// When the session ended and why; None while it is live (or there is no such session).
+    pub fn session_end(&self, session_id: &str) -> Result<Option<SessionEnd>> {
+        let conn = self.conn();
+        let row: Option<(Option<f64>, Option<String>)> = conn
+            .prepare_cached("SELECT ended_at, end_reason FROM sessions WHERE id = ?1")?
+            .query_row([session_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(match row {
+            Some((Some(ended_at), reason)) => {
+                Some(SessionEnd { ended_at, reason: reason.unwrap_or_default() })
+            }
+            _ => None,
+        })
+    }
+
     fn update_column(&self, session_id: &str, column: &'static str, value: SqlValue) -> Result<()> {
         let changed = self.write(|tx| {
             Ok(tx
@@ -613,6 +648,19 @@ impl SessionDb {
         include_inactive: bool,
     ) -> Result<Vec<StoredMessage>> {
         load_rows(&self.conn(), session_id, include_inactive)
+    }
+
+    /// The searchable text of a session's first active message from `role` (one row read).
+    pub fn first_message_text(&self, session_id: &str, role: &str) -> Result<Option<String>> {
+        let conn = self.conn();
+        let text = conn
+            .prepare_cached(
+                "SELECT search_text FROM messages WHERE session_id = ?1 AND role = ?2 AND active = 1 \
+                 AND search_text IS NOT NULL ORDER BY id LIMIT 1",
+            )?
+            .query_row([session_id, role], |row| row.get::<_, String>(0))
+            .optional()?;
+        Ok(text)
     }
 
     /// Active messages in a session.

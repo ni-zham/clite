@@ -37,6 +37,10 @@ pub enum McpAction {
         #[arg(long)]
         port: Option<u32>,
     },
+    /// Run one chat of `mcp serve` in this process: the request comes on stdin, the answer
+    /// goes to stdout as JSON lines (started by `mcp serve` itself, one per chat).
+    #[command(hide = true)]
+    Worker,
     /// Add an MCP server to the config.
     Add {
         /// The server name used in tool names (mcp_<name>_<tool>).
@@ -270,8 +274,13 @@ pub async fn mcp(
                 provider: global.provider.clone(),
                 model: global.model.clone(),
                 overrides: clite_mcp_server::Overrides { transport, timeout, cancel_grace, host, port },
+                worker: Some(clite_mcp_server::WorkerCommand::current_exe()?),
             };
             clite_mcp_server::serve(paths.clone(), config, options).await?;
+            Ok(0)
+        }
+        McpAction::Worker => {
+            clite_mcp_server::worker::serve_worker().await?;
             Ok(0)
         }
         McpAction::Add { name, command, args, url, header, env, server_cwd, timeout, disabled } => {
