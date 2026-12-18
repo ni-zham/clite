@@ -92,7 +92,10 @@ impl Key {
 pub enum MouseKind {
     ScrollUp,
     ScrollDown,
+    /// The left button went down.
     Press,
+    /// The pointer moved with the left button held.
+    Drag,
     Release,
     Other,
 }
@@ -366,14 +369,17 @@ fn csi_event(params: &str, fin: u8) -> Step {
             let b = p.first().and_then(|g| g.first()).copied().unwrap_or(0);
             let x = p.get(1).and_then(|g| g.first()).copied().unwrap_or(1).saturating_sub(1) as u16;
             let y = p.get(2).and_then(|g| g.first()).copied().unwrap_or(1).saturating_sub(1) as u16;
+            let left = b & 3 == 0;
             let kind = if b & 64 != 0 {
                 if b & 1 == 0 { MouseKind::ScrollUp } else { MouseKind::ScrollDown }
             } else if b & 32 != 0 {
-                MouseKind::Other
-            } else if fin == b'M' {
+                if left { MouseKind::Drag } else { MouseKind::Other }
+            } else if fin == b'm' {
+                MouseKind::Release
+            } else if left {
                 MouseKind::Press
             } else {
-                MouseKind::Release
+                MouseKind::Other
             };
             return Step::Done(Some(InputEvent::Mouse(Mouse { kind, x, y })), 0);
         }
@@ -466,7 +472,7 @@ fn code_key(code: u32) -> Option<KeyCode> {
 
 /// Convert a crossterm event (the non-unix input path) into ours.
 pub fn from_crossterm(ev: crossterm::event::Event) -> Option<InputEvent> {
-    use crossterm::event::{Event, KeyCode as K, KeyEventKind, KeyModifiers, MouseEventKind};
+    use crossterm::event::{Event, KeyCode as K, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
     match ev {
         Event::Key(k) => {
             if k.kind == KeyEventKind::Release {
@@ -506,7 +512,8 @@ pub fn from_crossterm(ev: crossterm::event::Event) -> Option<InputEvent> {
             let kind = match m.kind {
                 MouseEventKind::ScrollUp => MouseKind::ScrollUp,
                 MouseEventKind::ScrollDown => MouseKind::ScrollDown,
-                MouseEventKind::Down(_) => MouseKind::Press,
+                MouseEventKind::Down(MouseButton::Left) => MouseKind::Press,
+                MouseEventKind::Drag(MouseButton::Left) => MouseKind::Drag,
                 MouseEventKind::Up(_) => MouseKind::Release,
                 _ => MouseKind::Other,
             };
@@ -611,6 +618,20 @@ mod tests {
         let mut p = Parser::new();
         assert!(p.feed(b"\x1b[200~abc\x1b[20").is_empty());
         assert_eq!(p.feed(b"1~"), vec![InputEvent::Paste("abc".into())]);
+    }
+
+    #[test]
+    fn sgr_mouse_drag_selects_with_the_left_button_only() {
+        let ev = |s: &str| Parser::new().feed(s.as_bytes());
+        let kind = |s: &str| match ev(s).as_slice() {
+            [InputEvent::Mouse(m)] => m.kind,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(kind("\x1b[<0;5;2M"), MouseKind::Press);
+        assert_eq!(kind("\x1b[<32;6;2M"), MouseKind::Drag);
+        assert_eq!(kind("\x1b[<0;6;2m"), MouseKind::Release);
+        assert_eq!(kind("\x1b[<2;6;2M"), MouseKind::Other);
+        assert_eq!(kind("\x1b[<34;6;2M"), MouseKind::Other);
     }
 
     #[test]

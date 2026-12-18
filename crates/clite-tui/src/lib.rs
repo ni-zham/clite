@@ -12,6 +12,7 @@ pub mod highlight;
 pub mod input;
 pub mod markdown;
 pub mod render;
+pub mod selection;
 pub mod text;
 pub mod theme;
 

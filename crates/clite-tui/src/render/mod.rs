@@ -65,6 +65,9 @@ impl Renderer {
     pub fn draw(&mut self, f: &mut Frame, app: &App, theme: &Theme) -> DrawReport {
         let area = f.area();
         let report = self.draw_buffer(f.buffer_mut(), area, app, theme);
+        if let Some(sel) = &app.selection {
+            crate::selection::highlight(f.buffer_mut(), sel);
+        }
         if let Some((x, y)) = report.cursor {
             f.set_cursor_position(Position::new(x, y));
         }

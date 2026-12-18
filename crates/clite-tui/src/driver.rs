@@ -116,8 +116,12 @@ const MODIFY_OTHER_KEYS_ON: &str = "\x1b[>4;1m";
 const MODIFY_OTHER_KEYS_OFF: &str = "\x1b[>4m";
 const PASTE_ON: &str = "\x1b[?2004h";
 const PASTE_OFF: &str = "\x1b[?2004l";
-const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
-const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1000l";
+// 1002 reports drags as well as clicks, so the TUI can select text itself. Unix only: Windows
+// goes through crossterm (see `mouse_on`).
+#[cfg(unix)]
+const MOUSE_ON: &str = "\x1b[?1002h\x1b[?1006h";
+#[cfg(unix)]
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 const SYNC_BEGIN: &str = "\x1b[?2026h";
 const SYNC_END: &str = "\x1b[?2026l";
 
@@ -125,7 +129,7 @@ fn restore_terminal(mouse: bool) {
     let mut out = std::io::stdout();
     let mut seq = String::new();
     if mouse {
-        seq.push_str(MOUSE_OFF);
+        mouse_off(&mut out, &mut seq);
     }
     seq.push_str(PASTE_OFF);
     seq.push_str(MODIFY_OTHER_KEYS_OFF);
@@ -146,7 +150,7 @@ impl TermGuard {
         seq.push_str(MODIFY_OTHER_KEYS_ON);
         seq.push_str(PASTE_ON);
         if mouse {
-            seq.push_str(MOUSE_ON);
+            mouse_on(&mut out, &mut seq);
         }
         out.write_all(seq.as_bytes())?;
         out.flush()?;
@@ -167,8 +171,36 @@ impl Drop for TermGuard {
 
 fn set_mouse(on: bool) {
     let mut out = std::io::stdout();
-    let _ = out.write_all(if on { MOUSE_ON } else { MOUSE_OFF }.as_bytes());
+    let mut seq = String::new();
+    if on {
+        mouse_on(&mut out, &mut seq);
+    } else {
+        mouse_off(&mut out, &mut seq);
+    }
+    let _ = out.write_all(seq.as_bytes());
     let _ = out.flush();
+}
+
+// On unix the input is read raw from the tty, so the escape sequences are all it takes. On
+// Windows crossterm reads console records, and only its own call turns mouse records on.
+#[cfg(unix)]
+fn mouse_on(_out: &mut Stdout, seq: &mut String) {
+    seq.push_str(MOUSE_ON);
+}
+
+#[cfg(unix)]
+fn mouse_off(_out: &mut Stdout, seq: &mut String) {
+    seq.push_str(MOUSE_OFF);
+}
+
+#[cfg(not(unix))]
+fn mouse_on(out: &mut Stdout, _seq: &mut String) {
+    let _ = execute!(out, crossterm::event::EnableMouseCapture);
+}
+
+#[cfg(not(unix))]
+fn mouse_off(out: &mut Stdout, _seq: &mut String) {
+    let _ = execute!(out, crossterm::event::DisableMouseCapture);
 }
 
 /// Re-print each link's text wrapped in OSC 8, over what the frame drew, so the terminal makes
@@ -386,14 +418,18 @@ impl Driver {
         let mut mouse = app.mouse;
         let mut last_title = self.runtime.title();
 
+        // What the last frame showed, for copying a selection.
+        let mut screen = ratatui::buffer::Buffer::default();
         let draw = |app: &mut App,
                     renderer: &mut Renderer,
+                    screen: &mut ratatui::buffer::Buffer,
                     term: &mut Terminal<Backend>,
                     theme: &Theme|
          -> anyhow::Result<()> {
             term.backend_mut().write_all(SYNC_BEGIN.as_bytes())?;
             let mut report = crate::render::DrawReport::default();
-            term.draw(|f| report = renderer.draw(f, app, theme))?;
+            let frame = term.draw(|f| report = renderer.draw(f, app, theme))?;
+            *screen = frame.buffer.clone();
             let w = term.backend_mut();
             overlay_links(w, &report.links, report.cursor)?;
             w.write_all(SYNC_END.as_bytes())?;
@@ -402,10 +438,10 @@ impl Driver {
             app.dirty = false;
             Ok(())
         };
-        draw(&mut app, &mut renderer, &mut term, &self.theme)?;
+        draw(&mut app, &mut renderer, &mut screen, &mut term, &self.theme)?;
         // The frame just drawn measured the transcript; scrolling needs that from the start.
         if app.dirty {
-            draw(&mut app, &mut renderer, &mut term, &self.theme)?;
+            draw(&mut app, &mut renderer, &mut screen, &mut term, &self.theme)?;
         }
 
         while exit_code.is_none() {
@@ -501,6 +537,19 @@ impl Driver {
                             }
                             let _ = crate::clipboard::copy_desktop(&text);
                         }
+                        Effect::CopySelection(sel) => {
+                            let text = crate::selection::text(&screen, &sel);
+                            let chars = text.trim().chars().count();
+                            if chars > 0 {
+                                let w = term.backend_mut();
+                                if let Some(seq) = crate::clipboard::osc52(&text) {
+                                    let _ = w.write_all(seq.as_bytes());
+                                    let _ = w.flush();
+                                }
+                                let _ = crate::clipboard::copy_desktop(&text);
+                            }
+                            app.note_copied(chars);
+                        }
                         Effect::RefreshInfo => {
                             last_title = self.runtime.title();
                             let _ = self.tx.send(AppInput::Info(runtime_info(&self.runtime)));
@@ -539,7 +588,7 @@ impl Driver {
                 break;
             }
             if app.dirty && last_draw.elapsed() >= FRAME {
-                draw(&mut app, &mut renderer, &mut term, &self.theme)?;
+                draw(&mut app, &mut renderer, &mut screen, &mut term, &self.theme)?;
                 last_draw = Instant::now();
             }
         }
