@@ -123,6 +123,11 @@ cargo build --release                 # LTO penuh
 scripts/package.sh                    # arsip rilis untuk target host, ke dist/
 ```
 
+Arsip rilis Linux, Windows dan macOS (Intel dan Apple Silicon) dibangun oleh workflow
+[Release](.github/workflows/release.yml): jalankan manual dari tab Actions, atau push tag `v*`.
+Arsip dan `SHA256SUMS` hanya disimpan sebagai artifact workflow; tidak ada yang dipublikasikan
+atau ditandatangani.
+
 Dashboard (Node 22 atau lebih baru), dari folder `apps/`:
 
 ```bash
