@@ -45,8 +45,10 @@ jobs:
             os: ubuntu-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
+          # Built on the Intel runner too: the Apple SDK targets both CPUs, and the arm64
+          # runners did not pick the job up.
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
           - target: x86_64-apple-darwin
             os: macos-15-intel
     defaults:
@@ -98,7 +100,13 @@ jobs:
           dir="$(echo "$unpacked"/clite-rust-*-"$TARGET")"
           ls -l "$dir"
           test -f "$dir/clite-desktop$exe"
-          CLITE_RUST_HOME="$(mktemp -d)" "$dir/clite-rust$exe" --version
+          # Run the binary only where the runner's CPU can; a cross-built one is checked by type.
+          case "$TARGET" in
+            aarch64-apple-darwin)
+              if [[ "$(uname -m)" == arm64 ]]; then CLITE_RUST_HOME="$(mktemp -d)" "$dir/clite-rust" --version
+              else file "$dir/clite-rust" | grep -q arm64; fi ;;
+            *) CLITE_RUST_HOME="$(mktemp -d)" "$dir/clite-rust$exe" --version ;;
+          esac
 
       - name: Upload the archive
         uses: actions/upload-artifact@v4
