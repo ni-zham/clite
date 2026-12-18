@@ -3,16 +3,18 @@
 //! the `clite_task` prompt) to other MCP clients, over stdio or authenticated Streamable HTTP.
 
 pub mod http;
+pub mod process;
 pub mod protocol;
 pub mod service;
 pub mod settings;
 pub mod stdio;
+pub mod worker;
 
 use std::path::PathBuf;
 
 use clite_core::{Config, Paths};
 
-pub use service::{ChatError, ChatTurn, McpService, chat_result};
+pub use service::{ChatControl, ChatError, ChatTurn, McpService, WorkerCommand, chat_result};
 pub use settings::{McpSettings, Overrides};
 
 /// What `mcp serve` was asked for.
@@ -24,6 +26,9 @@ pub struct ServeOptions {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub overrides: Overrides,
+    /// Run each chat in a worker process started with this command (`clite-rust mcp
+    /// worker`); None runs chats in this process.
+    pub worker: Option<WorkerCommand>,
 }
 
 /// Build the service for `paths`/`config` and serve it on the configured transport.
@@ -48,6 +53,9 @@ pub async fn serve(paths: Paths, config: Config, options: ServeOptions) -> anyho
         options.provider,
         options.model,
     );
+    if let Some(worker) = options.worker {
+        service.set_worker(worker);
+    }
     if settings.transport == "http" {
         // Fail before binding when the token is missing.
         http::load_token(&service).map_err(anyhow::Error::msg)?;

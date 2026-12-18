@@ -22,7 +22,11 @@ uuid.workspace = true
 regex.workspace = true
 tracing.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 clite-ext.workspace = true
+clite-state.workspace = true
 tempfile.workspace = true
 reqwest.workspace = true

@@ -385,3 +385,202 @@ async fn http_end_to_end_auth_and_sessions() {
     assert_eq!(r.status(), 404);
     client.stop();
 }
+
+// ── worker processes ─────────────────────────────────────────────────────────────────────
+
+const WORKER_ENV: &str = "CLITE_FAKE_MCP_WORKER";
+
+/// Not a test of its own: a worker test runs this binary with only this entry selected and
+/// `CLITE_FAKE_MCP_WORKER` set, making it a chat's worker process.
+#[test]
+fn worker_entry() {
+    if std::env::var(WORKER_ENV).is_err() {
+        return;
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(crate::worker::run(tokio::io::stdin(), std::io::stdout(), crate::worker::terminated()))
+        .unwrap();
+}
+
+fn worker_command() -> crate::service::WorkerCommand {
+    crate::service::WorkerCommand {
+        program: std::env::current_exe().unwrap(),
+        args: ["--exact", "tests::worker_entry", "--nocapture", "--test-threads=1", "-q"]
+            .map(str::to_string)
+            .to_vec(),
+        env: vec![(WORKER_ENV.into(), "1".into())],
+    }
+}
+
+fn worker_service(paths: &Paths, settings: McpSettings) -> Arc<McpService> {
+    let service = service_at(paths, settings);
+    service.set_worker(worker_command());
+    service
+}
+
+#[cfg(unix)]
+fn alive(pid: u32) -> bool {
+    // A zombie still answers signal 0; on Linux its state says it is gone.
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        && stat.rfind(')').is_some_and(|i| stat[i + 1..].trim_start().starts_with('Z'))
+    {
+        return false;
+    }
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+#[tokio::test]
+async fn chats_run_in_worker_processes() {
+    let (_dir, paths) = home();
+    let service = worker_service(&paths, McpSettings { timeout: 60.0, ..Default::default() });
+
+    let first = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "hello worker"})).await;
+    assert_eq!(first["isError"], false, "{first}");
+    let chat = structured(&first);
+    assert_eq!(chat["response"], "You said: hello worker");
+    assert_eq!(chat["completed"], true);
+    let session = chat["session_id"].as_str().unwrap().to_string();
+    assert!(!session.is_empty());
+    // The worker told the server which tools its session has.
+    let tools = service.worker_tools();
+    assert!(tools.contains("terminal") && tools.contains("skills_list"), "{tools:?}");
+
+    // The next chat runs in a fresh worker that resumes the same session.
+    let again =
+        protocol::call_tool(&service, "clite_chat", &json!({"prompt": "again", "session_id": session})).await;
+    assert_eq!(structured(&again)["session_id"], json!(session), "{again}");
+    let db = clite_state::SessionDb::open(&paths.state_db()).unwrap();
+    assert_eq!(db.count_messages(&session).unwrap(), 4);
+
+    // The worker is not this process: the file tools read its own /proc/self.
+    #[cfg(target_os = "linux")]
+    {
+        let r = protocol::call_tool(
+            &service,
+            "clite_chat",
+            &json!({"prompt": r#"!read_file {"path": "/proc/self/status"}"#}),
+        )
+        .await;
+        let text = structured(&r)["response"].as_str().unwrap().to_string();
+        let pid = text
+            .lines()
+            .find_map(|l| l.split("Pid:").nth(1).filter(|_| !l.contains("PPid") && !l.contains("TracerPid")))
+            .map(|p| p.trim().to_string())
+            .unwrap_or_else(|| panic!("no Pid line in {text}"));
+        assert_ne!(pid, std::process::id().to_string(), "{text}");
+    }
+
+    // A session this server never issued is refused before any worker starts.
+    let r = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "x", "session_id": "nope"})).await;
+    assert_eq!(structured(&r)["error"], "Unknown session_id; use one returned by this MCP server");
+}
+
+#[tokio::test]
+async fn a_worker_is_stopped_on_timeout_and_on_cancel() {
+    let (_dir, paths) = home();
+    let settings = McpSettings { timeout: 1.5, cancel_grace: 1.0, ..Default::default() };
+    let service = worker_service(&paths, settings);
+
+    let started = std::time::Instant::now();
+    let r = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "!sleep 30"})).await;
+    assert_eq!(structured(&r)["error"], "C-lite chat exceeded its configured timeout", "{r}");
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+
+    // Cancelled from outside: the chat ends interrupted, soon.
+    let chat = {
+        let service = service.clone();
+        tokio::spawn(async move { service.chat("!sleep 30".into(), None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let started = std::time::Instant::now();
+    service.interrupt();
+    let turn = chat.await.unwrap().unwrap();
+    assert!(turn.report.interrupted, "{turn:?}");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+
+    // The next chat still runs.
+    let r = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "after"})).await;
+    assert_eq!(structured(&r)["response"], "You said: after", "{r}");
+}
+
+#[tokio::test]
+async fn a_worker_that_fails_or_cannot_start_is_reported() {
+    let (_dir, paths) = home();
+    let service = service_at(&paths, McpSettings::default());
+    service.set_worker(crate::service::WorkerCommand {
+        program: paths.home.join("no-such-program"),
+        args: Vec::new(),
+        env: Vec::new(),
+    });
+    let r = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "hi"})).await;
+    assert_eq!(r["isError"], true);
+    assert!(
+        structured(&r)["error"].as_str().unwrap().contains("could not start the MCP agent worker"),
+        "{r}"
+    );
+
+    // A worker that exits without a result.
+    service.set_worker(crate::service::WorkerCommand {
+        program: "sh".into(),
+        args: vec!["-c".into(), "cat >/dev/null; echo not json".into()],
+        env: Vec::new(),
+    });
+    let r = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "hi"})).await;
+    assert_eq!(
+        structured(&r)["error"],
+        "MCP agent worker exited without a result; see stderr or profile logs",
+        "{r}"
+    );
+
+    // A provider that cannot be built fails inside the worker, which still answers.
+    let config = Config::load(&paths.config_file()).unwrap();
+    let broken = McpService::with(
+        paths.clone(),
+        paths.home.clone(),
+        config,
+        McpSettings::default(),
+        None,
+        Some("fake-provider-not-real".into()),
+        None,
+    );
+    broken.set_worker(worker_command());
+    let r = protocol::call_tool(&broken, "clite_chat", &json!({"prompt": "hi"})).await;
+    assert_eq!(r["isError"], true, "{r}");
+    let result = structured(&r);
+    assert_eq!(result["exit_reason"], crate::worker::WORKER_ERROR, "{r}");
+    assert!(!result["error"].as_str().unwrap_or_default().is_empty(), "{r}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping_a_worker_kills_its_whole_tree() {
+    // A worker that ignores SIGTERM and leaves a grandchild behind.
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.args(["-c", "trap '' TERM; sleep 60 & echo $!; wait"])
+        .stdout(std::process::Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().unwrap();
+    let pid = child.id().unwrap();
+    let mut out = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    tokio::io::AsyncBufReadExt::read_line(&mut out, &mut line).await.unwrap();
+    let grandchild: u32 = line.trim().parse().unwrap();
+    assert!(alive(grandchild));
+    #[cfg(target_os = "linux")]
+    assert!(crate::process::descendants(pid).contains(&grandchild));
+
+    let started = std::time::Instant::now();
+    crate::process::stop(&mut child, Duration::from_millis(300)).await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(!alive(pid), "the worker survived");
+    for _ in 0..50 {
+        if !alive(grandchild) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!alive(grandchild), "its child survived");
+}

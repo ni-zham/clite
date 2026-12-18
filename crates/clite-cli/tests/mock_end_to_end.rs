@@ -243,6 +243,41 @@ fn mcp_serve_over_stdio() {
     assert!(replies.iter().any(|r| r["error"]["code"] == -32700));
 }
 
+/// `mcp serve` runs each chat in its own `mcp worker` child process.
+#[cfg(target_os = "linux")]
+#[test]
+fn mcp_serve_runs_chats_in_worker_processes() {
+    use std::io::Write;
+    let home = Home::new();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_clite-rust"))
+        .args(["--provider", "mock", "mcp", "serve"])
+        .env("CLITE_RUST_HOME", home.dir.path().join("home"))
+        .env_remove("CLITE_HOME")
+        .current_dir(home.dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let server = child.id();
+    let chat = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "clite_chat",
+        "arguments": {"prompt": r#"!read_file {"path": "/proc/self/status"}"#},
+    }});
+    child.stdin.take().unwrap().write_all(format!("{chat}\n").as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let reply: serde_json::Value = serde_json::from_str(stdout(&out).lines().next().unwrap_or("{}")).unwrap();
+    let status = reply["result"]["structuredContent"]["response"].as_str().unwrap_or_default().to_string();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.split_once(&format!("{name}:")).map(|(_, v)| v.trim().to_string()))
+            .unwrap_or_else(|| panic!("no {name} in {reply}"))
+    };
+    assert_eq!(field("PPid"), server.to_string(), "the chat did not run in a child of the server");
+    assert_ne!(field("Pid"), server.to_string());
+}
+
 #[test]
 fn skills_list_search_and_view() {
     let home = Home::new();
