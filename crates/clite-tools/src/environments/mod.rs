@@ -328,5 +328,6 @@ pub fn cleanup_all() {
     }
 }
 
-#[cfg(test)]
+// The fake clients are shell scripts.
+#[cfg(all(test, unix))]
 mod tests;

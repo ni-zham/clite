@@ -187,7 +187,6 @@ fn shown(path: &Path, base: &Path) -> String {
 
 /// Order of the Python walk: in each directory its files (by name), then its subdirectories.
 fn walk_key(path: &Path, root: &Path) -> Vec<(u8, Vec<u8>)> {
-    use std::os::unix::ffi::OsStrExt;
     let rel = path.strip_prefix(root).unwrap_or(path);
     let parts: Vec<&std::ffi::OsStr> = rel
         .components()
@@ -197,7 +196,20 @@ fn walk_key(path: &Path, root: &Path) -> Vec<(u8, Vec<u8>)> {
         })
         .collect();
     let last = parts.len().saturating_sub(1);
-    parts.iter().enumerate().map(|(i, p)| ((i != last) as u8, p.as_bytes().to_vec())).collect()
+    parts.iter().enumerate().map(|(i, p)| ((i != last) as u8, name_bytes(p))).collect()
+}
+
+/// A file name's raw bytes (on Windows, its UTF-8 form) for sorting.
+fn name_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_string_lossy().as_bytes().to_vec()
+    }
 }
 
 /// `fnmatch`-style matcher (a `*` matches `/` too; case-sensitive on POSIX).

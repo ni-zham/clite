@@ -265,6 +265,9 @@ impl DockerEnvironment {
         ]
         .map(String::from)
         .to_vec();
+        // Files the container writes into a bind mount belong to this user. Docker Desktop on
+        // Windows maps bind mounts itself and has no host uid to pass.
+        #[cfg(unix)]
         if self.settings.user.is_empty() {
             // SAFETY: getuid and getgid cannot fail.
             let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -278,6 +281,14 @@ impl DockerEnvironment {
 
     /// The `docker run` command line that starts the container.
     pub fn run_argv(&self) -> Result<Vec<String>, String> {
+        if cfg!(windows) {
+            // The workspace is mounted at its own host path, and a Windows path (C:\...) is no
+            // path inside a Linux container.
+            return Err("the Docker backend is not available on Windows (it mounts the workspace at \
+                        the same path inside the container); use the local or ssh backend, or run \
+                        clite-rust inside WSL"
+                .into());
+        }
         let s = &self.settings;
         if s.image.is_empty() {
             return Err("terminal.docker.image is empty; set it in config.yaml \

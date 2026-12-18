@@ -9,6 +9,7 @@ pub mod hooks;
 pub mod io;
 pub mod messaging;
 pub mod paths;
+pub mod process;
 pub mod provider;
 pub mod tool;
 pub mod types;
