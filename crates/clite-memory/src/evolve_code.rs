@@ -176,6 +176,11 @@ pub fn run_limited(mut command: Command, limit: Duration) -> std::io::Result<Opt
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        &mut command,
+        clite_core::process::CREATE_NEW_PROCESS_GROUP,
+    );
     let mut child = command.spawn()?;
     let pipe = |reader: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
@@ -200,6 +205,9 @@ pub fn run_limited(mut command: Command, limit: Duration) -> std::io::Result<Opt
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
+            // Without this, a grandchild that holds the pipes open keeps the readers waiting.
+            #[cfg(windows)]
+            clite_core::process::kill_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
             break None;

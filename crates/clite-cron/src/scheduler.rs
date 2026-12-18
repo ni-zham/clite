@@ -271,6 +271,23 @@ impl TickOptions {
 /// Only these reach a collector script: no API keys, no tokens.
 const SCRIPT_ENV: &[&str] =
     &["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "SHELL"];
+/// What a Windows program needs to start at all (no secrets either).
+#[cfg(windows)]
+const SCRIPT_ENV_SYSTEM: &[&str] = &[
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "USERNAME",
+    "TEMP",
+    "TMP",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
+#[cfg(not(windows))]
+const SCRIPT_ENV_SYSTEM: &[&str] = &[];
 
 /// Run a user-owned collector from `cron/scripts`: `(stdout, failure)`. A `.py` file runs
 /// under `python3`, anything else must be executable.
@@ -288,14 +305,16 @@ pub async fn run_script(job: &Job, cron_dir: &Path) -> (String, Option<String>) 
         return (String::new(), Some(format!("script {script:?} does not exist in cron/scripts")));
     }
     let mut command = if real.extension().is_some_and(|e| e == "py") {
-        let mut c = tokio::process::Command::new("python3");
+        // Windows installs Python as `python`; `python3` there is often only a Store alias.
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut c = tokio::process::Command::new(python);
         c.arg(&real);
         c
     } else {
         tokio::process::Command::new(&real)
     };
     command.env_clear().current_dir(&root).kill_on_drop(true).stdin(std::process::Stdio::null());
-    for key in SCRIPT_ENV {
+    for key in SCRIPT_ENV.iter().chain(SCRIPT_ENV_SYSTEM) {
         if let Ok(value) = std::env::var(key) {
             command.env(key, value);
         }
@@ -476,6 +495,11 @@ impl TickLock {
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
                 return None;
             }
+        }
+        // The standard library's lock (`LockFileEx` on Windows); released when the file closes.
+        #[cfg(not(unix))]
+        if file.try_lock().is_err() {
+            return None;
         }
         Some(TickLock { _file: file })
     }

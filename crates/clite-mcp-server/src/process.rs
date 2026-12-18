@@ -46,6 +46,10 @@ pub(crate) async fn isolated_turn(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    // CREATE_NEW_PROCESS_GROUP: like its own process group on Unix, the console's Ctrl+C
+    // does not reach the worker; the server stops it.
+    #[cfg(windows)]
+    cmd.creation_flags(clite_core::process::CREATE_NEW_PROCESS_GROUP);
     let mut child =
         cmd.spawn().map_err(|e| ChatError::Failed(format!("could not start the MCP agent worker: {e}")))?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -166,7 +170,14 @@ fn terminate(pid: u32, _child: &mut Child) {
     }
 }
 
-#[cfg(not(unix))]
+/// Windows has no SIGTERM for a console program: end the worker and everything it started.
+#[cfg(windows)]
+fn terminate(pid: u32, child: &mut Child) {
+    clite_core::process::kill_tree(pid);
+    let _ = child.start_kill();
+}
+
+#[cfg(not(any(unix, windows)))]
 fn terminate(_pid: u32, child: &mut Child) {
     let _ = child.start_kill();
 }
@@ -179,7 +190,12 @@ fn kill_group(pid: u32) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn kill_group(pid: u32) {
+    clite_core::process::kill_tree(pid);
+}
+
+#[cfg(not(any(unix, windows)))]
 fn kill_group(_pid: u32) {}
 
 /// Deepest first.

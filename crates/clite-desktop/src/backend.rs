@@ -125,8 +125,8 @@ impl RunningBackend {
         self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
     }
 
-    /// Ask the server to stop (Ctrl-C, which it handles by closing its sessions), and kill it
-    /// if it has not stopped after a few seconds.
+    /// Ask the server to stop (Ctrl-C, which it handles by closing its sessions; on Windows its
+    /// process tree is ended), and kill it if it has not stopped after a few seconds.
     pub fn stop(&mut self) {
         let Some(mut child) = self.child.take() else { return };
         if matches!(child.try_wait(), Ok(Some(_))) {
@@ -160,10 +160,29 @@ fn interrupt(child: &Child) {
         .status();
 }
 
-#[cfg(not(unix))]
-fn interrupt(_child: &Child) {
-    // No signal to send a console-less process on Windows: `stop` kills it after the grace.
+/// A server started without a console gets no Ctrl-C on Windows: end it and everything it
+/// started (tool commands, MCP servers) with `taskkill /T /F`, which a plain kill would leave.
+#[cfg(windows)]
+fn interrupt(child: &Child) {
+    use std::os::windows::process::CommandExt;
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &child.id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
 }
+
+#[cfg(not(any(unix, windows)))]
+fn interrupt(_child: &Child) {
+    // No signal to send: `stop` kills it after the grace.
+}
+
+/// `CREATE_NO_WINDOW`: the server and the commands it runs share a console that has no
+/// window, so none flashes up beside the app.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// The origin the backend serves plugin dashboard pages from, read from its
 /// `/api/plugin-pages`; None when no plugin has a page or the backend does not answer.
@@ -217,6 +236,11 @@ pub fn start_backend(
         .stderr(Stdio::piped());
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let program = command.program.to_string_lossy().to_string();
     let mut child = cmd.spawn().map_err(|e| format!("could not start the backend ({program}): {e}"))?;

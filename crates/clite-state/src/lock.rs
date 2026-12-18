@@ -2,7 +2,7 @@
 //!
 //! The lock file is kept, never deleted: every process must lock the same inode. The OS
 //! drops the lock when the process exits, so a crash never leaves a stale lock. Elsewhere
-//! than Unix only the in-process mutex is taken.
+//! than Unix the standard library's lock is used (`LockFileEx` on Windows).
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -47,6 +47,7 @@ fn lock_exclusive(file: &File) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn lock_exclusive(_file: &File) -> io::Result<()> {
-    Ok(())
+fn lock_exclusive(file: &File) -> io::Result<()> {
+    // Released when the file is closed, like flock.
+    file.lock()
 }
