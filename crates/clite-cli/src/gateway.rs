@@ -81,6 +81,18 @@ pub async fn command(
 ) -> anyhow::Result<i32> {
     let profile = profile(global);
     let user_home = dirs::home_dir().unwrap_or_else(|| paths.home.clone());
+    let manages_service = matches!(
+        action,
+        GatewayAction::Install
+            | GatewayAction::Uninstall
+            | GatewayAction::Start
+            | GatewayAction::Stop
+            | GatewayAction::Restart
+    );
+    if manages_service && !service::service_supported() {
+        eprintln!("{}", service::SERVICE_UNSUPPORTED);
+        return Ok(1);
+    }
     match action {
         GatewayAction::Run { drain } => {
             let stop = CancellationToken::new();

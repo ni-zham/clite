@@ -424,7 +424,12 @@ pub fn doctor(paths: &Paths, config: Result<&Config, &anyhow::Error>, global: &G
         &backend,
         false,
     );
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    // Windows has no $SHELL: report what the terminal tool runs (Git Bash or cmd.exe).
+    let shell = if cfg!(windows) {
+        clite_tools::env::find_shell().display().to_string()
+    } else {
+        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
+    };
     c.check("Shell for the terminal tool", std::path::Path::new(&shell).exists(), &shell, false);
     let problems = clite_cron::integrity::Integrity::for_home(paths).check();
     let tampered = clite_cron::integrity::tampered(&problems);

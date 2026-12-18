@@ -39,6 +39,8 @@ fn hosts_list_shows_the_inventory() {
     assert_eq!(stdout(&out), "- vm-db (deploy@vm-db): database; no restarts at night\n- box (10.0.0.9)\n");
 }
 
+// The fake ssh is a shell script.
+#[cfg(unix)]
 #[test]
 fn hosts_check_connects_through_ssh() {
     use std::os::unix::fs::PermissionsExt;

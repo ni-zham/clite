@@ -24,6 +24,7 @@ const FRAME: Duration = Duration::from_millis(16);
 /// Spinner and timers.
 const TICK: Duration = Duration::from_millis(90);
 /// A lone ESC is a key only after this long without the rest of a sequence.
+#[cfg(unix)]
 const ESC_TIMEOUT: Duration = Duration::from_millis(25);
 /// How often an idle UI looks for a title made in the background.
 const TITLE_POLL: Duration = Duration::from_secs(1);
