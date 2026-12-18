@@ -17,4 +17,6 @@ Pekerjaan yang diketahui masih terbuka.
 
 ## Rilis
 
-- Build rilis Windows dan macOS dari `scripts/package.sh` (sejauh ini hanya Linux yang dibangun).
+- Build Windows dan macOS kini datang dari workflow Release (`.github/workflows/release.yml`) sebagai
+  artifact. Yang tersisa: menerbitkan rilis GitHub dari artifact itu dan menandatangani binary
+  (Windows, macOS).
