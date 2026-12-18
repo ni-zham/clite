@@ -809,6 +809,65 @@ mod tests {
         assert!(text.contains("status report please"));
     }
 
+    fn autonomy_home(dir: &std::path::Path) -> (Paths, Config) {
+        let paths = Paths::at(dir);
+        let yaml = "autonomy:\n  enabled: true\n  assess: false\n  critic: false\n  lessons: false\n  \
+                    proposals: false\n  daily_digest: false\n  morning_brief: false\n";
+        std::fs::write(paths.config_file(), yaml).unwrap();
+        let config = Config::load(&paths.config_file()).unwrap();
+        (paths, config)
+    }
+
+    #[tokio::test]
+    async fn agent_task_in_an_autonomous_run_queues_a_child_with_the_mock_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, _config) = autonomy_home(dir.path());
+        let queue = clite_cron::tasks::TaskQueue::for_home(&paths);
+        let parent =
+            queue.add(clite_cron::tasks::NewTask::new("Audit the repo"), clite_cron::now()).unwrap().unwrap();
+        let parent_id = clite_cron::tasks::id(&parent).to_string();
+        let mut runner = AgentRunner::new(paths.clone(), &mock_global());
+        runner.cwd = Some(dir.path().to_path_buf());
+        let args = serde_json::json!({"action": "add", "prompt": "Fix lint errors", "title": "lint"});
+        let result = runner
+            .run(RunRequest {
+                id: parent_id.clone(),
+                label: "audit".into(),
+                prompt: format!("!agent_task {args}"),
+                toolsets: Some(vec!["autonomy".into()]),
+                task_id: Some(parent_id.clone()),
+                inactivity_timeout: Duration::from_secs(60),
+                ..RunRequest::default()
+            })
+            .await
+            .unwrap();
+        assert!(result.completed, "{result:?}");
+        let child = queue
+            .list(None)
+            .into_iter()
+            .find(|t| clite_cron::tasks::text(t, "title") == "lint")
+            .unwrap_or_else(|| panic!("no child queued: {result:?}"));
+        assert_eq!(clite_cron::tasks::text(&child, "parent_id"), parent_id);
+        assert_eq!(clite_cron::tasks::int(&child, "depth"), 1);
+        // The run's session is no longer tied to the task once it ends.
+        assert_eq!(clite_cron::autonomy::task_of_session(result.session_id.as_deref().unwrap()), None);
+        // Goals stay the user's: the same run cannot add one.
+        let goal = serde_json::json!({"action": "goal_add", "title": "x"});
+        let refused = runner
+            .run(RunRequest {
+                id: parent_id.clone(),
+                label: "audit".into(),
+                prompt: format!("!agent_task {goal}"),
+                toolsets: Some(vec!["autonomy".into()]),
+                task_id: Some(parent_id),
+                inactivity_timeout: Duration::from_secs(60),
+                ..RunRequest::default()
+            })
+            .await
+            .unwrap();
+        assert!(refused.tools[0].result_head.contains("not from an unattended run"), "{refused:?}");
+    }
+
     #[test]
     fn skill_messages_load_installed_skills() {
         let dir = tempfile::tempdir().unwrap();
