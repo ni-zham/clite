@@ -52,6 +52,27 @@ fn an_older_database_is_migrated_and_its_messages_become_searchable() {
 }
 
 #[test]
+fn a_version_2_database_gains_the_session_end_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    {
+        let mut conn = rusqlite::Connection::open(&path).unwrap();
+        schema::migrate_to(&mut conn, 2).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions(id, source, created_at, updated_at) VALUES ('old', 'mcp', 1, 1);",
+        )
+        .unwrap();
+    }
+    let db = SessionDb::open(&path).unwrap();
+    assert_eq!(db.raw(|c| schema::current_version(c).unwrap()), SCHEMA_VERSION);
+    assert_eq!(db.session_end("old").unwrap(), None);
+    db.end_session("old", "mcp_shutdown").unwrap();
+    drop(db);
+    let db = SessionDb::open(&path).unwrap();
+    assert_eq!(db.session_end("old").unwrap().unwrap().reason, "mcp_shutdown");
+}
+
+#[test]
 fn a_database_from_a_newer_build_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");

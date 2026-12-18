@@ -12,6 +12,7 @@ publish.workspace = true
 clite-core.workspace = true
 clite-tools.workspace = true
 clite-agent.workspace = true
+clite-state.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
@@ -27,6 +28,5 @@ libc = "0.2"
 
 [dev-dependencies]
 clite-ext.workspace = true
-clite-state.workspace = true
 tempfile.workspace = true
 reqwest.workspace = true

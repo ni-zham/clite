@@ -680,3 +680,184 @@ async fn a_chat_reports_its_tools_for_the_catalog() {
     assert!(tools.contains("read_file") && !tools.contains("terminal"), "{tools:?}");
     assert!(!searched(&service, "").await.contains(&"terminal-tool-helper".to_string()));
 }
+
+// ── why a session ended ──────────────────────────────────────────────────────────────────
+
+use crate::service::end_reason;
+
+fn ended(paths: &Paths, session: &str) -> Option<String> {
+    clite_state::SessionDb::open(&paths.state_db()).unwrap().session_end(session).unwrap().map(|e| e.reason)
+}
+
+async fn wait_for_session(paths: &Paths) -> String {
+    for _ in 0..200 {
+        if std::fs::metadata(paths.state_db()).is_ok() {
+            let db = clite_state::SessionDb::open(&paths.state_db()).unwrap();
+            if let Some(s) = db.list_sessions(1, true).unwrap().first() {
+                return s.id.clone();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no session was stored");
+}
+
+/// Every way a chat ends, recorded on its session, in process or in a worker.
+async fn end_reasons(worker: bool) {
+    let (_dir, paths) = home();
+    let settings = McpSettings { timeout: 1.5, cancel_grace: 1.0, ..Default::default() };
+    let service = if worker { worker_service(&paths, settings) } else { service_at(&paths, settings) };
+
+    // Answered.
+    let r = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "hello"})).await;
+    let session = structured(&r)["session_id"].as_str().unwrap().to_string();
+    assert_eq!(ended(&paths, &session).as_deref(), Some(end_reason::COMPLETE));
+
+    // The provider failed.
+    let r =
+        protocol::call_tool(&service, "clite_chat", &json!({"prompt": "!error 401", "session_id": session}))
+            .await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(ended(&paths, &session).as_deref(), Some(end_reason::ERROR));
+
+    // Past the timeout.
+    let r =
+        protocol::call_tool(&service, "clite_chat", &json!({"prompt": "!sleep 30", "session_id": session}))
+            .await;
+    assert_eq!(structured(&r)["error"], "C-lite chat exceeded its configured timeout", "{r}");
+    assert_eq!(ended(&paths, &session).as_deref(), Some(end_reason::TIMEOUT));
+
+    // The caller gave up on it.
+    let chat = {
+        let service = service.clone();
+        tokio::spawn(async move { service.chat("!sleep 30".into(), None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cancelled = wait_for_session_after(&paths, &session).await;
+    chat.abort();
+    let _ = chat.await;
+    wait_until_idle(&service).await;
+    assert_eq!(ended(&paths, &cancelled).as_deref(), Some(end_reason::CANCELLED));
+
+    // The server is closing.
+    let chat = {
+        let service = service.clone();
+        tokio::spawn(async move { service.chat("!sleep 30".into(), None).await })
+    };
+    let closing = wait_for_session_after(&paths, &cancelled).await;
+    service.shutdown().await;
+    assert!(service.idle());
+    let turn = chat.await.unwrap().unwrap();
+    assert!(turn.report.interrupted, "{turn:?}");
+    assert_eq!(ended(&paths, &closing).as_deref(), Some(end_reason::SHUTDOWN));
+
+    // A resumed session is live while its chat runs, then ends again.
+    let r =
+        protocol::call_tool(&service, "clite_chat", &json!({"prompt": "back", "session_id": closing})).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(ended(&paths, &closing).as_deref(), Some(end_reason::COMPLETE));
+
+    // The client closed the stdio transport while a chat ran.
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let (server_read, server_write) = tokio::io::split(server);
+    let serving = tokio::spawn(crate::stdio::serve_io(service.clone(), server_read, server_write));
+    let (_client_read, mut client_write) = tokio::io::split(client);
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "clite_chat", "arguments": {"prompt": "!sleep 30"}}});
+    tokio::io::AsyncWriteExt::write_all(&mut client_write, format!("{call}\n").as_bytes()).await.unwrap();
+    let left = wait_for_session_after(&paths, &closing).await;
+    tokio::io::AsyncWriteExt::shutdown(&mut client_write).await.unwrap();
+    serving.await.unwrap().unwrap();
+    wait_until_idle(&service).await;
+    assert_eq!(ended(&paths, &left).as_deref(), Some(end_reason::CLIENT_CLOSED));
+}
+
+/// A session newer than `previous`.
+async fn wait_for_session_after(paths: &Paths, previous: &str) -> String {
+    for _ in 0..400 {
+        let newest = wait_for_session(paths).await;
+        if newest != previous {
+            return newest;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no new session was stored");
+}
+
+async fn wait_until_idle(service: &McpService) {
+    for _ in 0..400 {
+        if service.idle() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the chat did not finish");
+}
+
+#[tokio::test]
+async fn every_end_of_an_in_process_chat_is_recorded() {
+    end_reasons(false).await;
+}
+
+#[tokio::test]
+async fn every_end_of_a_worker_chat_is_recorded() {
+    end_reasons(true).await;
+}
+
+#[tokio::test]
+async fn a_worker_that_dies_leaves_its_session_marked_as_failed() {
+    let (_dir, paths) = home();
+    let db = clite_state::SessionDb::open(&paths.state_db()).unwrap();
+    db.create_session("fake-crashed-session", "mcp", "mock-1", None).unwrap();
+    let service = service_at(&paths, McpSettings::default());
+    service.set_worker(crate::service::WorkerCommand {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            r#"cat >/dev/null; echo '{"session_id": "fake-crashed-session", "tools": []}'; exit 3"#.into(),
+        ],
+        env: Vec::new(),
+    });
+    let r = protocol::call_tool(&service, "clite_chat", &json!({"prompt": "hi"})).await;
+    assert!(structured(&r)["error"].as_str().unwrap().contains("exited without a result"), "{r}");
+    assert_eq!(ended(&paths, "fake-crashed-session").as_deref(), Some(end_reason::ERROR));
+}
+
+#[tokio::test]
+async fn a_cancelled_request_stops_only_its_own_chat() {
+    let (_dir, paths) = home();
+    let service = service_at(&paths, McpSettings { timeout: 30.0, ..Default::default() });
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let (server_read, server_write) = tokio::io::split(server);
+    let serving = tokio::spawn(crate::stdio::serve_io(service.clone(), server_read, server_write));
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let call = |id: i64, prompt: &str| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "clite_chat", "arguments": {"prompt": prompt}}})
+    };
+    let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}});
+    let mut input = String::new();
+    for message in [call(1, "!sleep 1"), call(2, "queued behind the first")] {
+        input.push_str(&format!("{message}\n"));
+    }
+    tokio::io::AsyncWriteExt::write_all(&mut client_write, input.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::io::AsyncWriteExt::write_all(&mut client_write, format!("{cancel}\n").as_bytes()).await.unwrap();
+    let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(client_read));
+    let first =
+        tokio::time::timeout(Duration::from_secs(20), lines.next_line()).await.unwrap().unwrap().unwrap();
+    let first: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(first["id"], 1, "{first}");
+    let chat = structured(&first["result"]);
+    assert_eq!(
+        (chat["completed"].clone(), chat["interrupted"].clone()),
+        (json!(true), json!(false)),
+        "{chat}"
+    );
+    tokio::io::AsyncWriteExt::shutdown(&mut client_write).await.unwrap();
+    serving.await.unwrap().unwrap();
+    // The cancelled chat never ran and got no reply.
+    assert!(lines.next_line().await.unwrap().is_none());
+    let db = clite_state::SessionDb::open(&paths.state_db()).unwrap();
+    assert_eq!(db.list_sessions(10, true).unwrap().len(), 1);
+}

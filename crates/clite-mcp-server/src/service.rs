@@ -71,19 +71,46 @@ impl WorkerCommand {
     }
 }
 
-/// How one chat is stopped from outside: its caller went away, the client cancelled it, or
-/// the server is closing.
+/// Why a chat's session ended, as recorded in the session database (`sessions.end_reason`).
+pub mod end_reason {
+    /// The turn ran to its end (answered, or stopped by its own limits).
+    pub const COMPLETE: &str = "mcp_complete";
+    /// The turn failed: the provider or the runtime gave an error, or the worker died.
+    pub const ERROR: &str = "mcp_error";
+    /// The chat ran past `mcp_server.timeout`.
+    pub const TIMEOUT: &str = "mcp_timeout";
+    /// The client cancelled the request, or dropped the connection waiting for it.
+    pub const CANCELLED: &str = "mcp_cancelled";
+    /// The client closed its side of the stdio transport.
+    pub const CLIENT_CLOSED: &str = "mcp_client_closed";
+    /// The server was asked to stop (SIGTERM, Ctrl-C).
+    pub const SHUTDOWN: &str = "mcp_shutdown";
+}
+
+/// How one chat is stopped from outside: its caller went away, the client cancelled it or
+/// closed the transport, or the server is closing. The first reason given is the one kept.
 #[derive(Default)]
 pub struct ChatControl {
     pub cancel: CancellationToken,
+    reason: Mutex<Option<&'static str>>,
 }
 
 impl ChatControl {
+    /// Stop the chat because its caller gave up on it.
     pub fn stop(&self) {
+        self.stop_for(end_reason::CANCELLED);
+    }
+    /// Stop the chat for `reason` (one of [`end_reason`]).
+    pub fn stop_for(&self, reason: &'static str) {
+        self.reason.lock().unwrap().get_or_insert(reason);
         self.cancel.cancel();
     }
     pub fn stopped(&self) -> bool {
         self.cancel.is_cancelled()
+    }
+    /// Why it was stopped; None while it was not.
+    pub fn reason(&self) -> Option<&'static str> {
+        if self.stopped() { Some(self.reason.lock().unwrap().unwrap_or(end_reason::CANCELLED)) } else { None }
     }
 }
 
@@ -218,10 +245,49 @@ impl McpService {
         }
     }
 
-    /// Stop every chat that runs or waits for its turn.
+    /// Stop every chat that runs or waits for its turn (their caller gave up on them).
     pub fn interrupt(&self) {
+        self.interrupt_for(end_reason::CANCELLED);
+    }
+
+    /// Stop every chat that runs or waits for its turn, for `reason`.
+    pub fn interrupt_for(&self, reason: &'static str) {
         for control in self.controls.lock().unwrap().iter() {
-            control.stop();
+            control.stop_for(reason);
+        }
+    }
+
+    /// Whether no chat runs or waits.
+    pub fn idle(&self) -> bool {
+        self.controls.lock().unwrap().is_empty()
+    }
+
+    /// The server is closing: stop every chat and wait (bounded) until they have closed their
+    /// sessions and their workers are gone.
+    pub async fn shutdown(&self) {
+        self.interrupt_for(end_reason::SHUTDOWN);
+        let bound = Duration::from_secs_f64(self.settings.cancel_grace * 3.0 + 1.0);
+        let _ = tokio::time::timeout(bound, async {
+            while !self.idle() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+
+    /// Record in the session database that `session_id` ended, and why.
+    pub(crate) async fn record_end(&self, session_id: &str, reason: &'static str) {
+        if session_id.is_empty() {
+            return;
+        }
+        let (db, id) = (self.paths.state_db(), session_id.to_string());
+        let written =
+            tokio::task::spawn_blocking(move || clite_state::SessionDb::open(&db)?.end_session(&id, reason))
+                .await;
+        match written {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!("could not record why MCP session {session_id} ended: {e:#}"),
+            Err(e) => tracing::warn!("could not record why MCP session {session_id} ended: {e}"),
         }
     }
 
@@ -324,13 +390,21 @@ impl McpService {
             cwd: Some(self.cwd.clone()),
             yolo: false,
             mode: None,
-            resume: session_id,
+            resume: session_id.clone(),
             max_turns: self.max_turns,
         };
         let rt = Runtime::new(options, Arc::new(DenyAll))
             .await
             .map_err(|e| ChatError::Failed(clite_tools::gate::redact(&format!("{e:#}"))))?;
+        let resumed = session_id.is_some();
         let session_id = rt.session_id();
+        if resumed {
+            // Live again until this chat ends it.
+            let (db, id) = (self.paths.state_db(), session_id.clone());
+            let _ =
+                tokio::task::spawn_blocking(move || clite_state::SessionDb::open(&db)?.reopen_session(&id))
+                    .await;
+        }
         if let Some(started) = on_started {
             let mut tools: Vec<String> = rt.agent().tool_names().iter().cloned().collect();
             tools.sort();
@@ -361,6 +435,14 @@ impl McpService {
             },
         };
         watcher.abort();
+        let reason = match (&outcome, control.reason()) {
+            (Err(ChatError::Timeout), _) => end_reason::TIMEOUT,
+            (_, Some(stopped)) => stopped,
+            (Err(_), None) => end_reason::ERROR,
+            (Ok(report), None) if report.error.is_some() && !report.interrupted => end_reason::ERROR,
+            (Ok(_), None) => end_reason::COMPLETE,
+        };
+        self.record_end(&session_id, reason).await;
         // As C-lite closes the agent after every chat: the background processes the chat
         // started are stopped, its containers and remote connections released.
         let released = session_id.clone();
@@ -371,7 +453,7 @@ impl McpService {
             hook_args([
                 ("session_id", json!(session_id)),
                 ("platform", json!("mcp")),
-                ("reason", json!("mcp_complete")),
+                ("reason", json!(reason)),
                 ("message_count", json!(rt.history().len())),
             ]),
         );

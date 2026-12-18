@@ -17,7 +17,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
-use crate::service::{ChatControl, ChatError, ChatTurn, McpService, WorkerCommand};
+use crate::service::{ChatControl, ChatError, ChatTurn, McpService, WorkerCommand, end_reason};
 use crate::worker;
 
 /// What the worker said so far.
@@ -98,15 +98,20 @@ pub(crate) async fn isolated_turn(
         }
     }
     let heard = std::mem::take(&mut *heard.lock().unwrap());
+    // The worker records how its session ended; a worker the server had to stop, or one that
+    // died, cannot say, so the server records it after the worker is gone.
     if timed_out {
+        service.record_end(&heard.session_id, end_reason::TIMEOUT).await;
         return Err(ChatError::Timeout);
     }
     if stopped {
+        service.record_end(&heard.session_id, control.reason().unwrap_or(end_reason::CANCELLED)).await;
         let report =
             TurnReport { interrupted: true, exit_reason: "interrupted".into(), ..TurnReport::default() };
         return Ok(ChatTurn { session_id: heard.session_id, report });
     }
     let Some(result) = heard.result else {
+        service.record_end(&heard.session_id, end_reason::ERROR).await;
         return Err(ChatError::Failed(
             "MCP agent worker exited without a result; see stderr or profile logs".into(),
         ));

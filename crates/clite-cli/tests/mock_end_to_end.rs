@@ -278,6 +278,50 @@ fn mcp_serve_runs_chats_in_worker_processes() {
     assert_ne!(field("Pid"), server.to_string());
 }
 
+/// SIGTERM to `mcp serve` stops the running chat, kills its worker and records why the
+/// session ended before the server exits.
+#[cfg(target_os = "linux")]
+#[test]
+fn mcp_serve_closes_its_chats_on_sigterm() {
+    use std::io::Write;
+    let home = Home::new();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_clite-rust"))
+        .args(["--provider", "mock", "mcp", "serve", "--cancel-grace", "1"])
+        .env("CLITE_RUST_HOME", home.dir.path().join("home"))
+        .env_remove("CLITE_HOME")
+        .current_dir(home.dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let chat = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "clite_chat", "arguments": {"prompt": "!sleep 60"}}});
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(format!("{chat}\n").as_bytes()).unwrap();
+    let db_path = home.dir.path().join("home/state.db");
+    let mut session = None;
+    for _ in 0..400 {
+        if db_path.exists()
+            && let Ok(db) = clite_state::SessionDb::open(&db_path)
+            && let Some(s) = db.list_sessions(1, true).unwrap().first()
+        {
+            session = Some(s.id.clone());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let session = session.expect("the chat stored no session");
+    let started = std::time::Instant::now();
+    assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+    let out = child.wait_with_output().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(15), "{:?}", started.elapsed());
+    assert!(out.status.success(), "{}", stderr(&out));
+    drop(stdin);
+    let db = clite_state::SessionDb::open(&db_path).unwrap();
+    assert_eq!(db.session_end(&session).unwrap().map(|e| e.reason).as_deref(), Some("mcp_shutdown"));
+}
+
 #[test]
 fn skills_list_search_and_view() {
     let home = Home::new();

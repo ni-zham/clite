@@ -45,6 +45,14 @@ pub struct SessionInfo {
     pub archived: bool,
 }
 
+/// When and why a session was closed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionEnd {
+    /// Unix seconds.
+    pub ended_at: f64,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub session_id: String,

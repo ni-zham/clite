@@ -12,8 +12,11 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::{StateError, now_secs};
 
 /// `(version, name, sql)`. Append only: never edit a migration that has shipped.
-pub(crate) const MIGRATIONS: &[(i64, &str, &str)] =
-    &[(1, "base tables", BASE_SQL), (2, "fts5 index over message text", FTS_SQL)];
+pub(crate) const MIGRATIONS: &[(i64, &str, &str)] = &[
+    (1, "base tables", BASE_SQL),
+    (2, "fts5 index over message text", FTS_SQL),
+    (3, "session end reason", END_SQL),
+];
 
 /// The newest schema version this build understands.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
@@ -112,6 +115,13 @@ END;
 
 -- Rows written before this migration (none on a fresh database) enter the index.
 INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
+"#;
+
+// When a session was closed and why (`mcp_complete`, `mcp_timeout` ...); both NULL while it
+// is live or was never closed.
+const END_SQL: &str = r#"
+ALTER TABLE sessions ADD COLUMN ended_at REAL;
+ALTER TABLE sessions ADD COLUMN end_reason TEXT;
 "#;
 
 /// The schema version recorded in `conn` (0 for an empty database).
