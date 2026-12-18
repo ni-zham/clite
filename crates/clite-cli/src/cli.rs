@@ -122,7 +122,7 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<CronCommand>,
     },
-    /// Long-term goals the scheduler reviews on its own (with autonomy.enabled).
+    /// Long-term goals the autonomous loop reviews on its own (with autonomy.enabled).
     Goals {
         #[command(subcommand)]
         action: Option<GoalsCommand>,

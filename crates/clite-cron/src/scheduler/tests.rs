@@ -262,33 +262,15 @@ async fn skills_and_script_output_lead_the_prompt() {
 }
 
 #[tokio::test]
-async fn due_goals_are_reviewed_when_autonomy_is_on() {
+async fn the_cron_tick_leaves_goal_reviews_to_the_autonomous_loop() {
     let (_d, store) = setup();
-    let guard = Guard::new(store.directory.join("autonomy"), Limits::default());
-    let goals = GoalStore::new(guard.clone());
-    let goal =
-        goals.add("Keep backups fresh", "every host has a backup from today", 6.0, "cli", NOW).unwrap();
-    let runner = FakeRunner::answering("Looked at all hosts.\nPROGRESS: 2 of 3 hosts backed up today");
-    let fake = Arc::new(FakeDeliverer::default());
-    let deliver: Arc<dyn Deliverer> = fake.clone();
-    assert!(tick(&store, &runner, Some(&deliver), &options(), NOW).await.is_empty(), "autonomy is off");
-    let on = TickOptions { goals: true, escalate_to: "telegram:9".into(), ..options() };
-    let outcomes = tick(&store, &runner, Some(&deliver), &on, NOW).await;
-    assert_eq!(outcomes.len(), 1);
-    assert_eq!(
-        (outcomes[0]["goal_id"].as_str(), outcomes[0]["status"].as_str()),
-        (Some(goal.id.as_str()), Some("ok"))
-    );
-    assert!(runner.prompts()[0].starts_with(&format!("Review the long-term goal {}", goal.id)));
-    let after = goals.get(&goal.id).unwrap();
-    assert_eq!(after.latest_progress(), "2 of 3 hosts backed up today");
-    assert_eq!(after.next_review_at, Some(NOW + 6.0 * 3600.0));
-    assert_eq!(fake.sent.lock().unwrap()[0].0, "telegram:9");
-    assert_eq!(guard.today(NOW)["runs"], 1);
-    // Not due again until six hours later; a stopped guard holds reviews back.
-    assert!(tick(&store, &runner, Some(&deliver), &on, NOW + 60.0).await.is_empty());
-    guard.engage("maintenance", "cli", NOW);
-    assert!(tick(&store, &runner, Some(&deliver), &on, NOW + 7.0 * 3600.0).await.is_empty());
+    let guard = crate::guard::Guard::new(store.directory.join("autonomy"), crate::guard::Limits::default());
+    let goals = crate::goals::GoalStore::new(guard);
+    let goal = goals.add("Keep backups fresh", "", 6.0, "cli", NOW).unwrap();
+    let runner = FakeRunner::answering("PROGRESS: nothing");
+    assert!(tick(&store, &runner, None, &options(), NOW).await.is_empty());
+    assert!(runner.prompts().is_empty());
+    assert_eq!(goals.get(&goal.id).unwrap().next_review_at, Some(NOW)); // still due for the loop
 }
 
 #[tokio::test]

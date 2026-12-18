@@ -819,6 +819,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_goal_review_runs_on_the_autonomous_loop_with_the_mock_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, config) = autonomy_home(dir.path());
+        let now = clite_cron::now();
+        let goals = GoalStore::for_home(&paths, &config);
+        let goal =
+            goals.add("Keep backups fresh", "every host has a backup from today", 6.0, "cli", now).unwrap();
+        let mut runner = AgentRunner::new(paths.clone(), &mock_global());
+        runner.cwd = Some(dir.path().to_path_buf());
+        // The cron tick leaves goals alone: their reviews are tasks of the autonomous loop.
+        let store = JobStore::for_home(&paths, &config);
+        assert!(
+            clite_cron::tick(&store, &runner, None, &TickOptions::from_config(&config), now).await.is_empty()
+        );
+        let ctx = clite_cron::LoopContext::for_home(&paths, &config, Arc::new(runner), None);
+        let outcomes = clite_cron::autonomy_tick(&ctx, false).await;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0]["status"], "done", "{}", outcomes[0]);
+        let task = ctx.home.queue.get(outcomes[0]["task_id"].as_str().unwrap()).unwrap();
+        assert_eq!(task["source"], "goal");
+        assert_eq!(task["goal"], goal.id.as_str());
+        let after = goals.get(&goal.id).unwrap();
+        assert_eq!(after.reviews, 1);
+        assert!(after.next_review_at.unwrap() > now);
+        assert!(clite_cron::autonomy_tick(&ctx, false).await.is_empty()); // not due again yet
+    }
+
+    #[tokio::test]
     async fn agent_task_in_an_autonomous_run_queues_a_child_with_the_mock_provider() {
         let dir = tempfile::tempdir().unwrap();
         let (paths, _config) = autonomy_home(dir.path());

@@ -2,7 +2,7 @@
 //! it, checks it, and asks a person for help.
 //!
 //! * **inbound** (world → agent): discoverers turn signals into queued tasks (a cron job that
-//!   failed, a file dropped in `cron/autonomy/inbox/`), a person runs `clite-rust tasks add`,
+//!   failed, a file dropped in `cron/autonomy/inbox/`, a long-term goal whose review is due),
 //!   or the model calls the `agent_task` tool;
 //! * **outbound** (agent → world): a run's answer can queue its own follow-ups
 //!   (`FOLLOWUP[high]: title :: what to do`) and can stop and ask a person
@@ -708,10 +708,9 @@ async fn settle(
     };
     let queued = queue_followups(ctx, task, &followups);
     set(outcome, json!({"status": "done", "result": answer, "followups": queued}));
-    let goal = text(task, "goal");
-    if !goal.is_empty() {
+    if text(task, "source") == "goal" {
         // The goal keeps what this verified review found.
-        GoalStore::new(home.guard.clone()).report_review(&goal, &answer, ctx.now());
+        crate::goals::report_review(&GoalStore::new(home.guard.clone()), task, &answer, ctx.now());
     }
     let deliver_to = text(task, "deliver");
     if (!deliver_to.is_empty() && deliver_to != "local") || settings.notify_done {
@@ -737,6 +736,8 @@ pub async fn autonomy_tick(ctx: &LoopContext, force: bool) -> Vec<Value> {
         channels.probe(ctx.deliver.as_ref(), now).await;
     }
     run_discovery(home, ctx.jobs.as_ref(), settings, now); // finding work is always allowed
+    // Goals are the user's own standing orders: a due one gets its review queued.
+    crate::goals::discover_goal_reviews(&home.queue, &GoalStore::new(home.guard.clone()), now);
     announce_budget_level(home, &ctx.deliver, settings, now).await;
     notify_proposals(home, &ctx.deliver, settings, now).await;
     settle_escalations(home, &ctx.deliver, settings, now).await;
