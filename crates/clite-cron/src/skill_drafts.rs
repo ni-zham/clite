@@ -326,11 +326,11 @@ mod tests {
                 .filter(|t| text(t, "dedupe_key").starts_with("skill_draft:"))
                 .count()
         };
-        crate::discovery::run_discovery(&home, None, &settings, NOW);
+        crate::discovery::run_discovery(&home, None, &settings, None, NOW);
         run(&home, "vm-app", true, true);
-        crate::discovery::run_discovery(&home, None, &settings, NOW + 60.0); // within the hour
+        crate::discovery::run_discovery(&home, None, &settings, None, NOW + 60.0); // within the hour
         assert_eq!(drafts(&home), 0);
-        crate::discovery::run_discovery(&home, None, &settings, NOW + 3700.0);
+        crate::discovery::run_discovery(&home, None, &settings, None, NOW + 3700.0);
         assert_eq!(drafts(&home), 1);
     }
 }

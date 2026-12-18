@@ -12,6 +12,7 @@ publish.workspace = true
 clite-core.workspace = true
 clite-tools.workspace = true
 clite-state.workspace = true
+clite-cron.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 tokio.workspace = true

@@ -28,6 +28,8 @@ fn main() {
     clite_cron::memory::install_memory(clite_memory::cron_link::cron_memory_opener(Some(
         std::sync::Arc::new(clite_tools::gate::redact),
     )));
+    // ... and the skills curator, for the discoverer that offers to repair failing skills.
+    clite_ext::skills::curator::install_for_loop();
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {

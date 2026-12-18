@@ -182,6 +182,8 @@ pub struct LoopContext {
     pub channels: Option<Channels>,
     /// Where overnight ideas find what C-lite knows about the user.
     pub sources: crate::ideas::Sources,
+    /// The home, for the proposals that read past sessions and skills (`None`: skipped).
+    pub paths: Option<Paths>,
 }
 
 impl LoopContext {
@@ -202,6 +204,7 @@ impl LoopContext {
             poll: crate::operator::POLL,
             channels: None,
             sources: Default::default(),
+            paths: None,
         }
     }
 
@@ -215,6 +218,7 @@ impl LoopContext {
         );
         ctx.jobs = Some(JobStore::for_home(paths, config));
         ctx.sources = crate::ideas::Sources::for_home(paths);
+        ctx.paths = Some(paths.clone());
         ctx
     }
 
@@ -736,7 +740,7 @@ pub async fn autonomy_tick(ctx: &LoopContext, force: bool) -> Vec<Value> {
     if let Some(channels) = &ctx.channels {
         channels.probe(ctx.deliver.as_ref(), now).await;
     }
-    run_discovery(home, ctx.jobs.as_ref(), settings, now); // finding work is always allowed
+    run_discovery(home, ctx.jobs.as_ref(), settings, ctx.paths.as_ref(), now); // finding work is always allowed
     announce_budget_level(home, &ctx.deliver, settings, now).await;
     notify_proposals(home, &ctx.deliver, settings, now).await;
     settle_escalations(home, &ctx.deliver, settings, now).await;

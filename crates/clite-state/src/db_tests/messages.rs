@@ -307,3 +307,17 @@ fn exports_render_the_transcript() {
     assert!(db.export_markdown("ghost").is_err());
     assert!(db.export_json("ghost").is_err());
 }
+
+#[test]
+fn the_first_message_text_of_a_role_is_one_row() {
+    let db = db();
+    seed(&db, "s1");
+    assert_eq!(db.first_message_text("s1", "user").unwrap(), None);
+    db.append_messages(
+        "s1",
+        &[Message::assistant("hello"), Message::user("first ask"), Message::user("second")],
+    )
+    .unwrap();
+    assert_eq!(db.first_message_text("s1", "user").unwrap().as_deref(), Some("first ask"));
+    assert_eq!(db.first_message_text("s1", "assistant").unwrap().as_deref(), Some("hello"));
+}

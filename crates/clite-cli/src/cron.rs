@@ -329,6 +329,10 @@ pub fn spawn_scheduler(paths: Paths, global: &GlobalArgs, gateway: bool, stop: C
         clite_cron::initiative::InitiativeLoop { paths: paths.clone(), runner: runner.clone(), post }
             .spawn(stop.clone());
     }
+    // The plugins' own discoverers join the autonomous loop when the plugins load.
+    let config = Config::load(&paths.config_file()).unwrap_or_default();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| paths.home.clone());
+    clite_ext::plugins::ensure_loaded(&paths, &config, &cwd);
     // The autonomous task loop reads `autonomy.enabled` on every tick: off, it does nothing.
     clite_cron::AutonomyLoop::new(paths, runner, deliver).spawn(stop);
 }
