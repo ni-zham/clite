@@ -37,6 +37,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
+      # One target failing must not cancel the others; the SHA256SUMS job lists what built.
       fail-fast: false
       matrix:
         include:
