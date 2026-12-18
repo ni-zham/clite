@@ -429,9 +429,16 @@ pub async fn command(
             apply(removed, &job_id, "removed")
         }
         CronCommand::Tick => {
+            let options = TickOptions::from_config(&config);
+            if options.enabled {
+                let changed = clite_cron::integrity::enforce_for_home(&paths, &config, None, now).await;
+                if !changed.is_empty() {
+                    println!("Not run: crucial code changed since it was sealed (see clite-rust integrity).");
+                    return Ok(1);
+                }
+            }
             let runner = AgentRunner::new(paths.clone(), global);
-            let outcomes =
-                clite_cron::tick(&store, &runner, None, &TickOptions::from_config(&config), now).await;
+            let outcomes = clite_cron::tick(&store, &runner, None, &options, now).await;
             for o in &outcomes {
                 let error = o["error"]
                     .as_str()

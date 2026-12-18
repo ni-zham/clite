@@ -163,6 +163,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(Command::Memory { action }) => Ok(memory::command(&paths, &config, action).await),
         Some(Command::Journal { action }) => Ok(journal::command(&paths, &config, action)),
         Some(Command::Insights { days, json }) => Ok(memory::insights(&paths, days, json)),
+        Some(Command::Integrity { action }) => Ok(commands::integrity(&paths, &config, action)),
         Some(Command::Eval { action }) => Ok(evals::eval(&paths, &global, action).await),
         Some(Command::Evolve { action }) => Ok(evals::evolve(&paths, &config, &global, action).await),
         Some(Command::Doctor) | Some(Command::Config { .. }) => unreachable!("handled above"),
@@ -494,6 +495,11 @@ mod tests {
         assert!(matches!(parse(&["model", "openai:gpt-x"]).command, Some(Command::Model { name: Some(_) })));
         assert!(matches!(parse(&["providers"]).command, Some(Command::Providers)));
         assert!(matches!(parse(&["doctor"]).command, Some(Command::Doctor)));
+        assert!(matches!(parse(&["integrity"]).command, Some(Command::Integrity { action: None })));
+        assert!(matches!(
+            parse(&["integrity", "seal"]).command,
+            Some(Command::Integrity { action: Some(cli::IntegrityAction::Seal) })
+        ));
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub mod guard;
 pub mod history;
 pub mod ideas;
 pub mod initiative;
+pub mod integrity;
 pub mod jobs;
 pub mod learning;
 pub mod memory;
