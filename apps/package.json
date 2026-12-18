@@ -1,0 +1,17 @@
+{
+  "name": "clite-workspace",
+  "private": true,
+  "description": "Node workspaces for the clite-rust dashboard: the shared protocol client and the browser dashboard served by clite-rust serve.",
+  "workspaces": [
+    "shared",
+    "web"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces",
+    "test": "npm run test --workspaces",
+    "build": "npm run build --workspace web"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

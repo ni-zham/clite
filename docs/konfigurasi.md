@@ -1,0 +1,160 @@
+# Konfigurasi
+
+Konfigurasi ada di `<home>/config.yaml` (`~/.clite-rust/config.yaml`, atau di bawah
+`$CLITE_RUST_HOME`). File ini digabung di atas nilai bawaan (`crates/clite-core/src/defaults.yaml`),
+jadi cukup tulis kunci yang ingin diubah. Kunci yang tidak dikenal dibiarkan dan diabaikan.
+
+```bash
+clite-rust config path                  # lokasi file
+clite-rust config show                  # kunci yang Anda ubah (--all: dengan nilai bawaan)
+clite-rust config get compression.threshold
+clite-rust config set model.default deepseek-chat
+clite-rust config unset model.default   # kembali ke nilai bawaan
+```
+
+API key dan token tidak ditulis di sini, melainkan di `<home>/.env` atau environment. Di tempat
+yang menerimanya (misalnya `env` dan `headers` MCP server), tulis `${NAMA}` dan nilainya diambil
+dari `.env`.
+
+## Model dan provider
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `model.default` | `""` | Id model. Kosong sampai dipilih dengan `clite-rust model` |
+| `model.provider` | `""` | Nama provider. Kosong: provider pertama yang punya kredensial |
+| `model.base_url` | `""` | Hanya untuk endpoint kustom |
+| `model.api_mode` | `""` | `chat_completions` atau `anthropic_messages`; kosong: menurut provider |
+| `model.context_length` | `null` | Paksa panjang konteks, menimpa katalog |
+| `model.max_tokens` | `null` | Batas token keluaran |
+| `providers` | `{}` | Provider tambahan: `{nama: {base_url, api_key_env, api_mode, models}}` |
+| `fallback_providers` | `[]` | `[{provider, model}]`, dicoba berurutan bila provider utama gagal |
+
+Nama provider bawaan dan status kredensialnya: `clite-rust providers`.
+
+## Agent
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `agent.max_turns` | `null` | Batas iterasi tool per giliran; `null` tanpa batas |
+| `agent.api_max_retries` | `3` | Retry panggilan model |
+| `agent.api_timeout` | `600` | Detik per panggilan model |
+| `agent.reasoning_effort` | `""` | Untuk model yang mendukungnya |
+| `agent.max_tool_workers` | `8` | Tool yang boleh jalan bersamaan |
+| `compression.enabled` | `true` | Kompresi riwayat saat konteks hampir penuh |
+| `compression.threshold` | `0.85` | Bagian jendela konteks yang memicu kompresi |
+| `delegation.max_concurrent_children` | `3` | Subagent yang jalan bersamaan |
+| `delegation.max_spawn_depth` | `1` | Kedalaman subagent di dalam subagent |
+| `timezone` | `""` | Zona waktu untuk jadwal dan prompt; kosong: offset UTC mesin |
+
+## Tool dan persetujuan
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `toolsets` | `["clite-cli"]` | Toolset yang aktif. Tambahkan `mikrotik` atau `artex` untuk tool tersebut |
+| `disabled_toolsets` | `[]` | Toolset yang selalu dimatikan, menang atas `toolsets` |
+| `approvals.mode` | `manual` | Mode izin saat start: `normal` (sama dengan `manual`), `accept-edits`, `plan`, `auto` |
+| `approvals.edits` | tidak diisi | `all`: setiap edit file ditanyakan, kecuali di mode `accept-edits` |
+| `approvals.timeout` | `300` | Detik menunggu jawaban persetujuan |
+| `approvals.deny` | `[]` | Glob perintah yang selalu diblokir, juga dalam mode bypass |
+| `command_allowlist` | `[]` | Pola yang sudah disetujui dengan "always" |
+| `terminal.backend` | `local` | `local`, `docker`, atau `ssh` (blok `terminal.docker` dan `terminal.ssh`) |
+| `terminal.timeout` | `180` | Detik per perintah |
+| `terminal.env_passthrough` | `[]` | Variabel environment yang diteruskan ke perintah |
+| `hosts` | `{}` | Mesin yang boleh dijangkau tool terminal lewat SSH, per nama |
+| `tools.computer.enabled` | `false` | Tool `computer` (butuh build dengan fitur `computer`) |
+| `web.timeout` | `30` | Detik untuk `web_fetch` |
+
+`approvals.mode: off` tidak mematikan persetujuan; ia jatuh ke `normal`. Bypass hanya lewat flag
+`--dangerously-skip-approvals` saat start.
+
+## Memori dan sesi
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `memory.memory_enabled` | `true` | `MEMORY.md` dimuat ke prompt |
+| `memory.user_profile_enabled` | `true` | `USER.md` dimuat ke prompt |
+| `memory.memory_char_limit` | `2200` | Batas panjang `MEMORY.md` |
+| `memory.user_char_limit` | `1375` | Batas panjang `USER.md` |
+| `memory.session_recall` | `true` | Potongan sesi lama yang relevan ditambahkan ke giliran |
+| `memory.vault_enabled` | `true` | Vault memori jangka panjang |
+| `memory.consolidation.enabled` | `true` | Konsolidasi sesi yang selesai ke vault |
+| `sessions.retention_days` | `90` | Umur checkpoint file sebelum dibersihkan |
+| `journal.enabled` | `true` | Jurnal sesi untuk pemulihan setelah crash |
+| `journal.keep_days` | `30` | Umur file jurnal |
+
+## Tampilan
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `display.show_reasoning` | `false` | Tampilkan reasoning model bila ada |
+| `display.tool_progress` | `all` | Seberapa banyak progres tool ditampilkan |
+| `display.busy_input_mode` | `queue` | Pesan saat agent sibuk: `queue` atau `interrupt` |
+| `title.enabled` | `true` | Judul sesi dibuat otomatis |
+| `logging.level` | `info` | Level log di `logs/clite-rust.log` |
+
+## Server
+
+Dipakai oleh `clite-rust serve`, `clite-rust dashboard`, dan aplikasi.
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `server.host` | `127.0.0.1` | Alamat bind. Di luar loopback butuh `--tls-cert`/`--tls-key` |
+| `server.port` | `0` | Port; `0` memilih port bebas |
+| `server.allowed_hosts` | `[]` | Nama host yang diterima saat server di-bind di luar loopback |
+| `server.audit_log` | `true` | Catat tindakan klien di `logs/audit.log` (tanpa nilai token) |
+| `server.openai_api_enabled` | `false` | API kompatibel OpenAI di `/v1` |
+| `server.webhooks_enabled` | `false` | Webhook di `/api/webhooks/` |
+| `server.dashboard_dir` | `""` | Folder build dashboard lain sebagai pengganti yang tertanam |
+
+Token akses dibuat dengan `clite-rust serve token create <nama>`.
+
+## Gateway
+
+```yaml
+gateway:
+  platforms:
+    telegram:
+      enabled: true
+      allowed_users: [123456789]
+```
+
+Token bot di `.env` (misalnya `TELEGRAM_BOT_TOKEN`). Platform yang tersedia: `telegram`,
+`discord`, `slack`, `whatsapp`.
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `gateway.allow_all_users` | `false` | Terima semua pengguna, bukan hanya `allowed_users` dan yang sudah dipasangkan |
+| `gateway.group_sessions_per_user` | `true` | Di grup, satu sesi per pengguna |
+| `gateway.session_reset.mode` | tidak diisi | `idle` atau `daily`: kapan sesi chat dimulai ulang |
+| `gateway.session_reset.idle_minutes` | `120` | Untuk mode `idle` |
+| `gateway.session_reset.daily_hour` | `4` | Untuk mode `daily` |
+
+## Jadwal dan otonomi
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `cron.enabled` | `true` | Penjadwal tugas |
+| `cron.catch_up_missed` | `true` | Jalankan tugas yang terlewat saat mesin mati |
+| `cron.max_concurrent_jobs` | `4` | Tugas yang jalan bersamaan |
+| `cron.verify_output` | `true` | Periksa hasil tugas sebelum dikirim |
+| `autonomy.enabled` | `false` | Loop tugas otonom dan peninjauan goal |
+
+## MCP server
+
+```yaml
+mcp_servers:
+  files:
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/home/saya/catatan"]
+    env: {SOME_TOKEN: "${SOME_TOKEN}"}
+    timeout: 60
+    tools: {include: [read_file], exclude: []}
+    enabled: true
+  remote:
+    url: https://mcp.example.com/mcp
+    headers: {Authorization: "Bearer ${REMOTE_MCP_TOKEN}"}
+```
+
+Tool sebuah server muncul sebagai `mcp_<server>_<tool>`. Tambah dan uji lewat
+`clite-rust mcp add` dan `clite-rust mcp test <nama>`. Contoh lengkap untuk satu server:
+[konektor-artex.md](konektor-artex.md).

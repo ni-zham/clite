@@ -1,6 +1,6 @@
 // Build the dashboard into crates/clite-server/static/, which the clite-rust binary embeds, so a
 // release ships a working dashboard without a Node build step on the user's machine.
-// Run with: npm run build
+// Run with: npm run build (from apps/)
 //
 // The build also records a hash of the sources it was made from (build-info.json). A Rust
 // test recomputes that hash, so a bundle that was not rebuilt after a source change fails the
@@ -17,7 +17,7 @@ const repoRoot = resolve(here, "../..");
 const packagedDir = resolve(repoRoot, "crates/clite-server/static");
 
 // Everything that ends up in the bundle. Keep in sync with crates/clite-server/src/tests.rs.
-const SOURCE_DIRS = ["packages/shared/src", "apps/web/src"];
+const SOURCE_DIRS = ["apps/shared/src", "apps/web/src"];
 const SOURCE_FILES = ["apps/web/index.html"];
 const EXTENSIONS = [".ts", ".tsx", ".css"];
 

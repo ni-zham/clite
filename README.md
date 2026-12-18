@@ -1,67 +1,149 @@
 # clite-rust
 
-C-lite yang ditulis ulang dari nol dalam Rust. Programnya terpisah dari C-lite Python: folder
-sendiri, binary sendiri (`clite-rust`), dan home sendiri (`~/.clite-rust`), jadi versi lama tetap
-dipakai seperti biasa.
-
-| Panggilan | Isi |
-| --- | --- |
-| `clite-tui` | C-lite lama: backend Python + TUI Node (`clite --tui`) |
-| `clite-rust` | C-lite baru: satu binary Rust, TUI ratatui, tanpa Python dan Node |
+clite-rust adalah agent terminal: ia membaca dan menulis file, menjalankan perintah, mencari di
+web, dan memakai skill atas permintaan Anda, dengan persetujuan untuk tindakan yang berisiko.
+Semuanya satu binary Rust (`clite-rust`): TUI, mode satu pertanyaan, server untuk dashboard web
+dan aplikasi, gateway chat (Telegram, Discord, Slack, WhatsApp), penjadwal tugas, serta MCP
+client dan server.
 
 ## Pasang
 
+Butuh Rust 1.97 atau lebih baru.
+
 ```bash
-cd clite-rust
-cargo install --path crates/clite-cli      # memasang binary clite-rust ke ~/.cargo/bin
-# opsional, nama untuk versi lama:
-alias clite-tui='clite --tui'
+git clone https://github.com/ni-zham/clite.git
+cd clite
+cargo install --path crates/clite-cli      # memasang clite-rust ke ~/.cargo/bin
 ```
 
-Butuh Rust 1.88 atau lebih baru. Build rilis memakai LTO penuh (`cargo build --release`).
+Fitur opsional saat build:
+
+```bash
+cargo install --path crates/clite-cli --features computer          # tool computer (X11, Windows, macOS)
+cargo install --path crates/clite-cli --features computer-wayland  # tool computer di Wayland
+```
+
+Dashboard web sudah tertanam di binary, jadi tidak perlu Node untuk memakainya.
 
 ## Pakai
 
 ```bash
-clite-rust                      # TUI
-clite-rust --provider mock      # coba tanpa API key
-clite-rust chat -q "halo"       # satu pertanyaan, jawaban ke stdout
-clite-rust -c                   # lanjutkan sesi terakhir
-clite-rust -r <id>              # buka sesi tertentu
+clite-rust                          # TUI
+clite-rust --provider mock          # coba tanpa API key
+clite-rust chat -q "halo"           # satu pertanyaan, jawaban ke stdout
+clite-rust -c                       # lanjutkan sesi terakhir
+clite-rust -r <id>                  # buka sesi tertentu
+clite-rust model [nama]             # lihat atau ganti model default
+clite-rust providers                # provider dan status kredensialnya
 clite-rust sessions list|show|search|export|delete|rename
 clite-rust config path|show|get|set|unset
-clite-rust model [nama]
-clite-rust providers
-clite-rust doctor
+clite-rust doctor                   # periksa instalasi
+clite-rust dashboard                # server + buka dashboard di browser
+clite-rust serve                    # server HTTP/WebSocket untuk dashboard dan aplikasi
+clite-rust gateway                  # gateway chat
+clite-rust cron list|add|run|...    # tugas terjadwal
+clite-rust mcp list|add|test|serve  # sambungkan MCP server, atau jalankan clite-rust sebagai MCP server
 ```
 
-Konfigurasi memakai nama kunci yang sama dengan `config.yaml` C-lite Python, jadi file lama
-bisa disalin ke `~/.clite-rust/config.yaml`. API key dibaca dari environment, lalu
-`~/.clite-rust/.env`, lalu (hanya dibaca) `~/.clite/.env`. Database sesi tidak dibagi: clite-rust
-tidak pernah menulis ke `~/.clite`.
+Mode izin dipilih dengan `--permission-mode normal|accept-edits|plan|auto` atau digilir dengan
+Shift+Tab di TUI. Mode tanpa persetujuan sama sekali hanya bisa dinyalakan saat start, lewat
+`--dangerously-skip-approvals`. Daftar lengkap perintah: `clite-rust --help`.
+
+## Konfigurasi dan home
+
+Semua data ada di satu folder home: `~/.clite-rust`, atau `$CLITE_RUST_HOME` bila diisi. Profil
+(`-p nama`) memakai home sendiri di `<home>/profiles/<nama>`.
+
+| Path | Isi |
+| --- | --- |
+| `config.yaml` | Konfigurasi; kunci yang tidak ditulis memakai nilai bawaan |
+| `.env` | API key dan token, format `KUNCI=nilai` |
+| `state.db` | Sesi dan transkrip (SQLite, pencarian FTS5) |
+| `journal/` | Jurnal sesi append-only untuk pemulihan setelah crash |
+| `memories/` | `MEMORY.md`, `USER.md`, dan vault memori jangka panjang (`vault.sqlite3`) |
+| `skills/` | Skill yang dipasang |
+| `logs/` | `clite-rust.log` dan log audit server |
+| `SOUL.md` | Opsional: mengganti identitas agent di prompt sistem |
+
+API key dibaca dari environment lebih dulu, lalu dari `<home>/.env`. Bila ada, `.env` di
+`~/.clite` (atau `$CLITE_HOME`) juga dibaca, hanya baca; clite-rust tidak pernah menulis ke sana.
+
+Contoh `config.yaml` minimal, dengan `DEEPSEEK_API_KEY` di `.env`:
+
+```yaml
+model:
+  provider: deepseek
+  default: deepseek-chat
+approvals:
+  mode: normal
+```
+
+Satu nilai bisa diubah tanpa membuka editor: `clite-rust config set model.default <model>`.
+Kunci yang tersedia: [docs/konfigurasi.md](docs/konfigurasi.md).
 
 ## Struktur
 
+Workspace Cargo dengan 16 crate di `crates/`:
+
 | Crate | Isi |
 | --- | --- |
-| `clite-core` | Tipe pesan, trait Provider/Tool/Approver, config, path |
-| `clite-providers` | OpenAI-compatible (OpenAI, OpenRouter, DeepSeek, Gemini, Ollama, kustom), Anthropic Messages, mock |
-| `clite-tools` | read/write/patch/search file, terminal, process, execute_code, todo, clarify, delegate_task, web_fetch, web_search (Tavily), skills, dan gate persetujuan |
-| `clite-state` | Sesi SQLite + FTS5, MEMORY.md / USER.md |
-| `clite-agent` | Loop agent, retry/fallback, kompresi konteks, delegasi, prompt sistem, runtime sesi, slash command |
-| `clite-tui` | TUI ratatui |
-| `clite-cli` | Binary `clite-rust` |
+| `clite-cli` | Binary `clite-rust`: argumen, subcommand, logging |
+| `clite-core` | Tipe pesan, trait Provider/Tool, konfigurasi, path home, mode izin, hook |
+| `clite-providers` | Provider model: Chat Completions kompatibel OpenAI (OpenAI, OpenRouter, DeepSeek, Gemini, Groq, Mistral, Ollama, endpoint kustom, dan lainnya), Anthropic Messages, mock offline |
+| `clite-tools` | Tool bawaan (file, terminal, process, execute_code, todo, web, skills, delegate_task, mikrotik, artex, computer) dan gerbang persetujuan |
+| `clite-agent` | Loop agent, retry dan fallback, kompresi konteks, subagent, prompt sistem, runtime sesi, slash command |
+| `clite-state` | Penyimpanan sesi (SQLite + FTS5), `MEMORY.md`/`USER.md`, jurnal sesi |
+| `clite-memory` | Memori jangka panjang: vault fakta, episode, pelajaran dan open loop, recall hibrida, konsolidasi |
+| `clite-ext` | MCP client, plugin, shell hook, skills hub dan skill bawaan |
+| `clite-tui` | TUI (ratatui) |
+| `clite-rpc` | Protokol JSON-RPC untuk semua front-end (stdio dan WebSocket), ACP untuk editor |
+| `clite-server` | Server HTTP dan WebSocket: dashboard tertanam, token akses, API kompatibel OpenAI opsional, webhook |
+| `clite-gateway` | Gateway chat: Telegram, Discord, Slack, WhatsApp |
+| `clite-cron` | Tugas terjadwal, goal jangka panjang, loop tugas otonom |
+| `clite-mcp-server` | clite-rust sebagai MCP server (stdio, dan Streamable HTTP dengan autentikasi) |
+| `clite-computer` | Tangkapan layar dan input mouse/keyboard untuk tool `computer` |
+| `clite-desktop` | Aplikasi desktop: jendela native yang menjalankan `clite-rust serve` dan membuka dashboard |
 
-## Belum diport
+## Aplikasi
 
-Gateway (Telegram, WhatsApp, email, webhook), server HTTP/dashboard, desktop dan Android, cron
-dan loop otonom, plugin dan hook, MCP client/server, ACP, vault memori dan konsolidasi,
-browser/vision/gambar/suara, backend terminal docker/ssh, checkpoint/rollback, OAuth, Bedrock,
-Vertex, dan Responses API OpenAI. Mode persetujuan `smart` berjalan seperti `manual`.
+| Folder | Isi |
+| --- | --- |
+| `apps/web` | Dashboard web (React + Vite). Hasil build-nya ada di `crates/clite-server/static` dan tertanam di binary |
+| `apps/shared` | Klien protokol JSON-RPC yang dipakai dashboard |
+| `crates/clite-desktop` | Aplikasi desktop, butuh webview sistem: `cargo build -p clite-desktop --features window --release` |
+| `apps/android` | Aplikasi Android (Java, Gradle) yang tersambung ke `clite-rust serve`; lihat [README-nya](apps/android/README.md) |
 
-## Cek
+## Pengembangan
 
 ```bash
-cargo test --workspace
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release                 # LTO penuh
+scripts/package.sh                    # arsip rilis untuk target host, ke dist/
 ```
+
+Dashboard (Node 22 atau lebih baru), dari folder `apps/`:
+
+```bash
+cd apps
+npm ci
+npm test
+npm run typecheck
+npm run build      # menulis ulang crates/clite-server/static
+```
+
+Hasil build dashboard ikut di-commit. Sebuah tes Rust mencocokkan hash sumber dashboard dengan
+`crates/clite-server/static/build-info.json`, jadi setiap perubahan di `apps/web` atau
+`apps/shared` harus diikuti `npm run build`.
+
+## Dokumentasi
+
+- [Arsitektur](docs/arsitektur.md): peta crate dan alur satu giliran
+- [Konfigurasi](docs/konfigurasi.md): kunci utama `config.yaml`
+- [Konektor ARTEX](docs/konektor-artex.md): contoh menyambungkan MCP server
+- [Roadmap](ROADMAP.md): pekerjaan yang masih terbuka
+
+## Lisensi
+
+MIT, lihat [LICENSE](LICENSE).

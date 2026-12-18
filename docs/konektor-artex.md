@@ -68,8 +68,8 @@ untuk melihat yang sebenarnya.
 
 ## Verifikasi
 
-- `clite-rust mcp test artex` — connect sekali dan cetak tool yang ditemukan.
-- `clite-rust mcp list` — status server yang terkonfigurasi.
+- `clite-rust mcp test artex`: connect sekali dan cetak tool yang ditemukan.
+- `clite-rust mcp list`: status server yang terkonfigurasi.
 - Dalam sesi, minta agent memanggil `mcp_artex_artex_health` untuk memastikan sambungan ke ARTEX
   hidup.
 
@@ -79,7 +79,7 @@ yang kurang.
 ## Alternatif: tool Rust tipis `artex_*`
 
 Kalau ingin nama tool rapi tanpa prefiks `mcp_artex_` (dan tanpa menjalankan `artex-mcp-server`),
-nyalakan toolset `artex`. Ini pembungkus HTTP tipis langsung ke HTTP API ARTEX — satu tool per
+nyalakan toolset `artex`. Ini pembungkus HTTP tipis langsung ke HTTP API ARTEX, satu tool per
 operasi, dipanggil dengan nama bersih:
 
 - `artex_health`
@@ -112,14 +112,14 @@ Token tetap di `~/.clite-rust/.env` (`ARTEX_TOKEN=token-asli-anda`), bukan di `c
 ### Asumsi yang harus Anda cek
 
 HTTP API ARTEX belum dipastikan, jadi path, metode, dan bentuk request di bawah ini **tebakan
-wajar** — semuanya bisa Anda ubah tanpa menyentuh kode:
+wajar**; semuanya bisa Anda ubah tanpa menyentuh kode:
 
 - **Path** diambil dari `artex.paths.*`. `{id}` diganti id tugas (di-URL-encode). Ganti path mana
   pun agar cocok dengan API Anda.
 - **Autentikasi** default `Authorization: Bearer <token>`. Kalau ARTEX pakai header atau skema
   lain (misalnya `X-API-Key` tanpa prefiks), set `token_header` dan `token_scheme` (`""` untuk
   mengirim token mentah).
-- **`artex_health`** (GET) tidak wajib pakai token — berguna untuk cek sambungan sebelum token
+- **`artex_health`** (GET) tidak wajib pakai token; berguna untuk cek sambungan sebelum token
   diisi. Endpoint lain mengirim header token bila `ARTEX_TOKEN` ada.
 - **`artex_list_tasks`** (GET): argumen `query` (objek) jadi query string, misalnya
   `{"status": "running"}`.

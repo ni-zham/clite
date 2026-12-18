@@ -4,6 +4,9 @@ description = "Shared types, traits, config and paths for clite-rust"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true

@@ -1,5 +1,5 @@
-//! Agent loop and the session runtime every surface uses.
-//! OWNER: agent subagent. Keep the public signatures of `runtime` (the TUI and CLI build on it).
+//! Agent loop and the session runtime every surface uses. The TUI, the CLI, the RPC server and
+//! the gateway all build on the public API of [`runtime`].
 
 pub mod agent;
 pub mod compress;

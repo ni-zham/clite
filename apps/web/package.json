@@ -3,7 +3,7 @@
   "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "Browser dashboard for C-lite, built with Vite and React into the clite-rust server.",
+  "description": "Browser dashboard for clite-rust, built with Vite and React into the clite-rust server.",
   "scripts": {
     "typecheck": "tsc --noEmit -p .",
     "build": "node build.mjs",

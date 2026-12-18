@@ -23,7 +23,7 @@
 //! Each run is assessed first ([`crate::metacog`]), retries skip outward actions already
 //! done ([`crate::effects`]), finished runs leave lessons ([`crate::learning`]), each tick
 //! probes a degraded operator channel ([`crate::channels`]) and, in the quiet hours, thinks of
-//! ideas ([`crate::ideas`]). What is not ported is listed in `docs/PORTING.md`.
+//! ideas ([`crate::ideas`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;

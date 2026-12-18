@@ -4,6 +4,9 @@ description = "Messaging gateway for clite-rust: chat platforms (Telegram first)
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 clite-core.workspace = true

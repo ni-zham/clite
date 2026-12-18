@@ -1,6 +1,7 @@
 target/
 dist/
 
-# Node workspaces (apps/web, packages/shared); the dashboard build goes to crates/clite-server/static
+# Node workspaces (apps/web, apps/shared, rooted at apps/); the dashboard build goes to
+# crates/clite-server/static
 node_modules/
 *.tsbuildinfo

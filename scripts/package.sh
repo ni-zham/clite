@@ -9,7 +9,7 @@
 #   scripts/package.sh --out DIR            where the archives go (default: dist/)
 #
 # One archive per target: clite-rust-<version>-<target>.tar.gz (Linux, macOS) or .zip
-# (Windows), holding the binaries, README.md and docs/PORTING.md. The dashboard is inside
+# (Windows), holding the binaries, README.md, ROADMAP.md and LICENSE. The dashboard is inside
 # the clite-rust binary. A SHA256SUMS file lists every archive.
 #
 # Nothing is signed and nothing is uploaded: the archives stay in the output folder.
@@ -110,7 +110,7 @@ for target in "${targets[@]}"; do
         cp "$target_dir/$target/release/$bin$exe" "$stage/$name/"
     done
     cp README.md "$stage/$name/"
-    cp docs/PORTING.md "$stage/$name/PORTING.md"
+    cp ROADMAP.md LICENSE "$stage/$name/"
     if [[ "$target" == *windows* ]]; then
         archive="$out/$name.zip"
         rm -f "$archive"
