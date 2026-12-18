@@ -11,6 +11,7 @@ pub mod messaging;
 pub mod paths;
 pub mod process;
 pub mod provider;
+pub mod signals;
 pub mod tool;
 pub mod types;
 

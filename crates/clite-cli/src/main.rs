@@ -30,6 +30,22 @@ fn main() {
     )));
     // ... and the skills curator, for the discoverer that offers to repair failing skills.
     clite_ext::skills::curator::install_for_loop();
+    // ... and memory consolidation, for the initiative's reflection when the user goes quiet.
+    clite_cron::wake::install_reflector(std::sync::Arc::new(|paths, config, idle_seconds| {
+        Box::pin(async move {
+            let redact: clite_memory::vault::Redactor = std::sync::Arc::new(clite_tools::gate::redact);
+            let cancel = clite_core::CancellationToken::new();
+            match clite_memory::commands::reflect_home(&paths, &config, Some(redact), idle_seconds, &cancel)
+                .await
+            {
+                Ok(report) => report.map(|r| r.summary()),
+                Err(e) => {
+                    tracing::warn!("idle reflection failed: {e}");
+                    None
+                }
+            }
+        })
+    }));
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {

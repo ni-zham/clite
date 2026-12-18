@@ -1,11 +1,21 @@
 //! C-lite opens the conversation: a question about unfinished work.
 //!
-//! Every `initiative.check_minutes` the [`InitiativeLoop`] asks [`initiative_tick`] whether now
-//! is a good moment. If it is, the material for a question is gathered: tasks that gave up,
-//! questions the operator has not answered for hours, proposals waiting for a decision, and
-//! long-term goals that are blocked or make no progress. A side model (`initiative`) picks at
-//! most one topic and writes one short, natural message, or decides that nothing is worth
-//! interrupting for.
+//! The [`InitiativeLoop`] wakes when something changes, not on a clock: a signal
+//! ([`clite_core::signals`]) that a task now needs someone, a file arrived in the inbox, memory
+//! learned something, or a session in any process was written to (its journal changed,
+//! [`crate::wake`]). A short wait gathers a burst of signals into one look. When the user has
+//! been quiet for `initiative.idle_minutes` after talking, it reflects once: the conversation
+//! just finished is consolidated into memory right away, so what was left open in it can be
+//! asked about. `initiative.check_minutes` (60) remains as a slow fallback.
+//!
+//! At each wake [`initiative_tick`] gathers the material for a question: tasks that gave up,
+//! questions the operator has not answered for hours, proposals waiting for a decision,
+//! long-term goals that are blocked or make no progress, facts that a later conversation
+//! contradicted, and hits of the user's standing watches ([`crate::watches`]). Each kind
+//! weighs something ([`weight`]); together they make the **tension** ([`tension`]), and only
+//! above `initiative.tension_threshold` (0.75) is a model asked at all. A side model
+//! (`initiative`) then picks at most one topic and writes one short, natural message, or
+//! decides that nothing is worth interrupting for.
 //!
 //! Restraint, all checked before any model is called:
 //!
@@ -86,6 +96,13 @@ pub struct InitiativeSettings {
     /// `initiative.stale_fact_uses` (3) and `initiative.stale_fact_days` (90).
     pub stale_fact_uses: i64,
     pub stale_fact_days: f64,
+    /// `initiative.tension_threshold` (0.75): how much must be waiting before a model is asked.
+    pub tension_threshold: f64,
+    /// `initiative.idle_minutes` (5; 0 turns it off): quiet time after which the finished
+    /// conversation is reflected on.
+    pub idle_minutes: f64,
+    /// `initiative.wake_seconds` (20): how long to gather a burst of signals before looking.
+    pub wake_seconds: f64,
 }
 
 impl InitiativeSettings {
@@ -103,7 +120,7 @@ impl InitiativeSettings {
             max_per_day: f("initiative.max_per_day", 2.0).max(0.0) as usize,
             min_gap_hours: f("initiative.min_gap_hours", 3.0).max(0.0),
             offer_automation: config.get_bool("initiative.offer_automation", true),
-            check_minutes: f("initiative.check_minutes", 20.0),
+            check_minutes: f("initiative.check_minutes", 60.0),
             check_stale_facts: config.get_bool("initiative.check_stale_facts", true),
             stale_fact_uses: match f("initiative.stale_fact_uses", 3.0) as i64 {
                 0 => 3,
@@ -112,6 +129,9 @@ impl InitiativeSettings {
             stale_fact_days: Some(f("initiative.stale_fact_days", 90.0))
                 .filter(|d| *d != 0.0)
                 .unwrap_or(90.0),
+            tension_threshold: f("initiative.tension_threshold", 0.75).clamp(0.0, 1.0),
+            idle_minutes: f("initiative.idle_minutes", 5.0).max(0.0),
+            wake_seconds: f("initiative.wake_seconds", 20.0).clamp(1.0, 600.0),
         }
     }
 }
@@ -198,6 +218,7 @@ impl InitiativeState {
     /// The user said something in the operator chat: they are active, and the latest open
     /// question (if recent) counts as answered.
     pub fn note_user_message(&self, now: f64) {
+        clite_core::signals::emit(clite_core::signals::SignalKind::UserMessage, "operator chat");
         let open = |data: &Map<String, Value>| {
             data["asked"].as_array().and_then(|a| a.last()).is_some_and(|last| {
                 last.get("answered_at").is_none_or(Value::is_null)
@@ -282,6 +303,14 @@ pub fn blocked_reason(now: f64, data: &Map<String, Value>, settings: &Initiative
     None
 }
 
+/// When the only thing in the way is that the user is active: the moment that ends, so a wake
+/// can be put off until then instead of dropped.
+pub fn active_until(now: f64, data: &Map<String, Value>, settings: &InitiativeSettings) -> Option<f64> {
+    let last = data.get("last_user_at").and_then(Value::as_f64)?;
+    let until = last + settings.active_grace_minutes * 60.0;
+    (blocked_reason(now, data, settings).as_deref() == Some("the user is active")).then_some(until)
+}
+
 // ── what ─────────────────────────────────────────────────────────────────────────────────
 
 fn age(seconds: f64) -> String {
@@ -363,6 +392,20 @@ static BLOCKED: Lazy<Regex> =
 
 /// An active goal whose last reviews brought no progress line, or whose latest one says it is
 /// blocked: worth asking the user about.
+fn watch_topics(home: &Autonomy, now: f64) -> Vec<Topic> {
+    crate::watches::WatchStore::for_home(home)
+        .recent_hits(now)
+        .into_iter()
+        .map(|h| Topic {
+            key: format!("watch:{}:{}", h.watch_id, h.source),
+            kind: "watch".into(),
+            text: format!("You asked to be told about \"{}\". New: {}", clip(&h.query, 120), h.passage),
+            why_now: format!("matches a standing watch ({:.2})", h.score),
+            subject: h.query,
+        })
+        .collect()
+}
+
 fn goal_topics(home: &Autonomy) -> Vec<Topic> {
     let mut topics = Vec::new();
     for goal in GoalStore::new(home.guard.clone()).list(Some(ACTIVE)) {
@@ -433,6 +476,17 @@ fn memory_topics(home: &Autonomy, settings: &InitiativeSettings, now: f64) -> Ve
         why_now: "may be out of date: ask whether it still holds".into(),
         subject: clip(&i.text, 300),
     }));
+    topics.extend(memory.changed_facts(now - 7.0 * 86400.0, 5, now).into_iter().map(|(old, new)| Topic {
+        key: format!("changed:{}", old.id),
+        kind: "changed_fact".into(),
+        text: format!(
+            "Memory changed: it used to say \"{}\", a later conversation says \"{}\"",
+            clip(&old.text, 200),
+            clip(&new.text, 200)
+        ),
+        why_now: "two conversations disagree: ask which one holds".into(),
+        subject: clip(&new.text, 300),
+    }));
     topics.extend(context.iter().map(|i| Topic {
         key: format!("memory:{}", i.id),
         kind: "context".into(),
@@ -453,6 +507,7 @@ pub fn gather_topics(
     let asked: Vec<&Value> = data.get("asked").and_then(Value::as_array).into_iter().flatten().collect();
     let mut topics = task_topics(home, now);
     topics.extend(goal_topics(home));
+    topics.extend(watch_topics(home, now));
     topics.extend(memory_topics(home, settings, now));
     topics
         .into_iter()
@@ -473,6 +528,28 @@ pub fn gather_topics(
             home.feedback.muted(&format!("initiative:{}", topic.kind), topic.about(), now).is_none()
         })
         .collect()
+}
+
+/// How much one topic of `kind` presses for a question, 0..1. Recent context only colours a
+/// message; it never starts one.
+pub fn weight(kind: &str) -> f64 {
+    match kind {
+        "watch" => 0.85,
+        "task" => 0.8,
+        "changed_fact" => 0.7,
+        "goal" => 0.6,
+        "proposal" => 0.5,
+        "open_loop" => 0.35,
+        "stale_fact" => 0.3,
+        _ => 0.0,
+    }
+}
+
+/// How much is waiting for the user, 0..1: the topics' weights combined so that each adds
+/// to the rest without passing 1 (`1 - Π(1 - w)`). One task that gave up is enough; one open
+/// loop is not, four are.
+pub fn tension(topics: &[Topic]) -> f64 {
+    1.0 - topics.iter().map(|t| 1.0 - weight(&t.kind)).product::<f64>()
 }
 
 pub const INITIATIVE_PROMPT: &str = "\
@@ -562,6 +639,11 @@ pub async fn initiative_tick(
     if topics.is_empty() {
         return None;
     }
+    let pressure = tension(&topics);
+    if pressure < settings.tension_threshold {
+        tracing::debug!("no initiative now: tension {pressure:.2} < {:.2}", settings.tension_threshold);
+        return None;
+    }
     let side = side?;
     let preferences = home.feedback.preferences_text(8, now);
     let (topic, message) = compose(&topics, &preferences, settings.offer_automation, side).await?;
@@ -573,13 +655,14 @@ pub async fn initiative_tick(
     home.guard.audit(
         "initiative_asked",
         now,
-        json!({"topic": topic.key, "kind": topic.kind, "message": clip(&message, 300)}),
+        json!({"topic": topic.key, "kind": topic.kind, "message": clip(&message, 300),
+               "tension": (pressure * 100.0).round() / 100.0}),
     );
-    Some(json!({"topic": topic.key, "kind": topic.kind, "message": message}))
+    Some(json!({"topic": topic.key, "kind": topic.kind, "message": message, "tension": pressure}))
 }
 
-/// Calls [`initiative_tick`] every `initiative.check_minutes` (at least one minute) until
-/// stopped, with the config read again each time.
+/// Runs the initiative until stopped: wakes on signals, reflects when the user goes quiet, and
+/// looks on a slow clock ([`crate::wake::Plan`]); the config is read again at every wake.
 pub struct InitiativeLoop {
     pub paths: Paths,
     pub runner: Arc<dyn JobRunner>,
@@ -588,24 +671,62 @@ pub struct InitiativeLoop {
 
 impl InitiativeLoop {
     pub async fn run(self, stop: CancellationToken) {
-        loop {
+        use crate::wake::{Due, Plan, Why};
+        use tokio::sync::broadcast::error::RecvError;
+        let mut signals = clite_core::signals::subscribe();
+        let settings_now = || {
             let config = Config::load(&self.paths.config_file()).unwrap_or_default();
-            let settings = InitiativeSettings::from_config(&config);
-            let wait = Duration::from_secs_f64((settings.check_minutes * 60.0).max(60.0));
+            (InitiativeSettings::from_config(&config), config)
+        };
+        let state = InitiativeState::for_home(&self.paths);
+        let last_user =
+            |s: &InitiativeState| s.read().get("last_user_at").and_then(Value::as_f64).unwrap_or(0.0);
+        let mut plan = Plan::new(crate::now(), last_user(&state), &settings_now().0);
+        loop {
+            let (settings, config) = settings_now();
+            let wait = Duration::from_secs_f64((plan.next(&settings) - crate::now()).clamp(0.0, 86_400.0));
             tokio::select! {
                 _ = stop.cancelled() => return,
-                _ = tokio::time::sleep(wait) => {}
+                received = signals.recv() => match received {
+                    Ok(signal) => {
+                        tracing::debug!("initiative heard {} ({})", signal.kind.as_str(), signal.detail);
+                        plan.signal(signal.kind, crate::now(), &settings);
+                    }
+                    // Missed some: something happened, so look.
+                    Err(RecvError::Lagged(_)) => {
+                        plan.signal(clite_core::signals::SignalKind::MemoryChanged, crate::now(), &settings)
+                    }
+                    Err(RecvError::Closed) => return,
+                },
+                _ = tokio::time::sleep(wait) => {
+                    let now = crate::now();
+                    match plan.take(now, &settings) {
+                        Some(Due::Reflect) => {
+                            if let Some(done) = crate::wake::reflect(&self.paths, &config, settings.idle_minutes * 60.0).await {
+                                tracing::info!("initiative reflected on the quiet conversation: {done}");
+                            }
+                        }
+                        Some(Due::Look(why)) => {
+                            let home = Autonomy::for_home(&self.paths, &config);
+                            crate::watches::WatchStore::for_home(&home).scan(&home, now);
+                            if crate::spending::lean(&home, now) {
+                                continue; // the budget is for the work, not for small talk
+                            }
+                            let side = self.runner.side_model();
+                            let asked =
+                                initiative_tick(&home, &state, &settings, side.as_deref(), self.post.as_ref(), now)
+                                    .await;
+                            if asked.is_none()
+                                && why != Why::Clock
+                                && let Some(until) = active_until(now, &state.read(), &settings)
+                            {
+                                plan.defer(until + 1.0);
+                            }
+                        }
+                        None => {}
+                    }
+                }
             }
-            let config = Config::load(&self.paths.config_file()).unwrap_or_default();
-            let settings = InitiativeSettings::from_config(&config);
-            let home = Autonomy::for_home(&self.paths, &config);
-            if crate::spending::lean(&home, crate::now()) {
-                continue; // the budget is for the work, not for small talk
-            }
-            let side = self.runner.side_model();
-            let state = InitiativeState::for_home(&self.paths);
-            initiative_tick(&home, &state, &settings, side.as_deref(), self.post.as_ref(), crate::now())
-                .await;
         }
     }
 
@@ -859,5 +980,83 @@ mod tests {
         assert_eq!(find(format!("memory:{fresh}")).kind, "context");
         let quiet = InitiativeSettings { check_stale_facts: false, ..w.settings.clone() };
         assert!(!gather_topics(&home, &quiet, NOW, &Map::new()).iter().any(|t| t.kind == "stale_fact"));
+    }
+
+    fn topic(kind: &str) -> Topic {
+        Topic {
+            key: kind.into(),
+            kind: kind.into(),
+            text: String::new(),
+            why_now: String::new(),
+            subject: String::new(),
+        }
+    }
+
+    #[test]
+    fn tension_adds_up_without_passing_one() {
+        assert_eq!(tension(&[]), 0.0);
+        assert!(tension(&[topic("task")]) >= 0.75, "a task that gave up is enough");
+        assert!(tension(&[topic("open_loop")]) < 0.75, "one open loop is not");
+        assert!(tension(&vec![topic("open_loop"); 4]) >= 0.75, "four are");
+        assert_eq!(tension(&vec![topic("context"); 10]), 0.0, "context never starts a conversation");
+        assert!(tension(&vec![topic("watch"); 20]) <= 1.0);
+    }
+
+    #[tokio::test]
+    async fn below_the_threshold_no_model_is_asked() {
+        let w = world();
+        let memory = crate::testing::FakeMemory::default();
+        memory.push("open_loop", "Send the signed lease back", 0.7, NOW - 86400.0);
+        let home = w.home.clone().with_memory(Some(std::sync::Arc::new(memory)));
+        let side = Scripted::new(&[]);
+        assert!(
+            initiative_tick(&home, &w.state, &w.settings, Some(&side), &Posted::default(), NOW)
+                .await
+                .is_none()
+        );
+        assert!(side.prompts.lock().unwrap().is_empty());
+        let eager = InitiativeSettings { tension_threshold: 0.3, ..w.settings.clone() };
+        let side = choose("loop:1");
+        let sent =
+            initiative_tick(&home, &w.state, &eager, Some(&side), &Posted::default(), NOW).await.unwrap();
+        assert!(sent["tension"].as_f64().unwrap() >= 0.3);
+    }
+
+    #[test]
+    fn a_contradicted_fact_and_a_watch_hit_are_topics() {
+        let w = world();
+        let memory = crate::testing::FakeMemory::default();
+        let old = memory.push("fact", "The warehouse is in Cikarang", 0.9, NOW - 10.0 * 86400.0);
+        memory.push("fact", "The warehouse moved to Karawang", 0.7, NOW - 3600.0);
+        let items = memory.items.lock().unwrap().clone();
+        memory.changed.lock().unwrap().push((items[0].clone(), items[1].clone()));
+        let home = w.home.clone().with_memory(Some(std::sync::Arc::new(memory)));
+        let watches = crate::watches::WatchStore::for_home(&home);
+        watches.add("harga resin PLA", None, NOW - 100.0).unwrap();
+        watches.scan(&home, NOW - 90.0);
+        let mut t = NewTask::new("Email pemasok");
+        t.prompt = "Pemasok: harga resin PLA naik 15 persen mulai Januari.".into();
+        home.queue.add(t, NOW - 80.0).unwrap();
+        assert_eq!(watches.scan(&home, NOW - 70.0).len(), 1);
+        let topics = gather_topics(&home, &w.settings, NOW, &Map::new());
+        let changed = topics.iter().find(|t| t.key == format!("changed:{old}")).unwrap();
+        assert_eq!(changed.kind, "changed_fact");
+        assert!(changed.text.contains("Cikarang") && changed.text.contains("Karawang"));
+        let hit = topics.iter().find(|t| t.kind == "watch").unwrap();
+        assert!(hit.text.contains("resin"), "{}", hit.text);
+        assert!(tension(&topics) >= w.settings.tension_threshold);
+    }
+
+    #[test]
+    fn a_look_while_the_user_is_active_is_put_off_until_it_ends() {
+        let w = world();
+        let data = data(json!({"asked": [], "last_user_at": NOW - 600.0}));
+        assert_eq!(active_until(NOW, &data, &w.settings), Some(NOW - 600.0 + 1800.0));
+        let idle = data_with_last(NOW - 7200.0);
+        assert_eq!(active_until(NOW, &idle, &w.settings), None);
+    }
+
+    fn data_with_last(at: f64) -> Map<String, Value> {
+        data(json!({"asked": [], "last_user_at": at}))
     }
 }

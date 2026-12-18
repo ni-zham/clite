@@ -148,7 +148,7 @@ pub async fn consolidate_home(
         Some(redact) => e.with_redactor(redact.clone()),
         None => e,
     });
-    Ok(if force {
+    let report = if force {
         Some(
             crate::consolidate::consolidate(&db, &vault, &settings, &consolidator, embedder.as_mut(), None)
                 .await,
@@ -156,5 +156,45 @@ pub async fn consolidate_home(
     } else {
         crate::consolidate::maybe_consolidate(&db, &vault, &settings, &consolidator, embedder.as_mut(), None)
             .await
-    })
+    };
+    announce(report.as_ref());
+    Ok(report)
+}
+
+/// Tell the initiative that memory changed, when a pass changed something it may ask about.
+fn announce(report: Option<&Report>) {
+    if let Some(r) = report
+        && r.add + r.update + r.end + r.open_loop > 0
+    {
+        clite_core::signals::emit(clite_core::signals::SignalKind::MemoryChanged, r.summary());
+    }
+}
+
+/// The initiative's idle reflection: the user has been quiet for `idle_seconds`, so the
+/// sessions quiet that long are consolidated now (`crate::consolidate::reflect`), not after
+/// the usual interval. `None` when consolidation is off or a pass is already running.
+pub async fn reflect_home(
+    paths: &Paths,
+    config: &Config,
+    redact: Option<Redactor>,
+    idle_seconds: f64,
+    cancel: &CancellationToken,
+) -> anyhow::Result<Option<Report>> {
+    let mut settings = ConsolidationSettings::from_config(config);
+    if !settings.enabled {
+        return Ok(None);
+    }
+    settings.idle_seconds = idle_seconds.max(60.0);
+    let db = SessionDb::open(&paths.state_db())?;
+    let vault = open_home_vault(paths, config, redact.clone())?;
+    let (model, provider) = consolidation_model(paths, config)?;
+    let consolidator = Consolidator { provider: provider.as_ref(), model, cancel: cancel.clone() };
+    let mut embedder = clite_providers::embeddings::provider_embedder(paths, config).map(|e| match &redact {
+        Some(redact) => e.with_redactor(redact.clone()),
+        None => e,
+    });
+    let report =
+        crate::consolidate::reflect(&db, &vault, &settings, &consolidator, embedder.as_mut(), None).await;
+    announce(report.as_ref());
+    Ok(report)
 }

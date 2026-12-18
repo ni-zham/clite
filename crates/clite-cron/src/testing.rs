@@ -37,6 +37,8 @@ impl SideModel for Scripted {
 pub struct FakeMemory {
     pub items: Mutex<Vec<crate::memory::MemoryItem>>,
     pub added: Mutex<Vec<crate::memory::NewMemory>>,
+    /// What [`crate::memory::CronMemory::changed_facts`] answers.
+    pub changed: Mutex<Vec<(crate::memory::MemoryItem, crate::memory::MemoryItem)>>,
     /// Refuse every write.
     pub refuse: bool,
 }
@@ -68,6 +70,15 @@ impl FakeMemory {
 }
 
 impl crate::memory::CronMemory for FakeMemory {
+    fn changed_facts(
+        &self,
+        _since: f64,
+        limit: usize,
+        _now: f64,
+    ) -> Vec<(crate::memory::MemoryItem, crate::memory::MemoryItem)> {
+        self.changed.lock().unwrap().iter().take(limit).cloned().collect()
+    }
+
     fn search(&self, query: &str, kinds: &[&str], limit: usize, _now: f64) -> Vec<crate::memory::MemoryItem> {
         use clite_providers::embeddings::{HashingEmbedder, cosine};
         let embedder = HashingEmbedder::new(256);

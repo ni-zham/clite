@@ -365,7 +365,12 @@ pub fn propose(
         ..NewTask::new(prompt)
     };
     match home.queue.add(new, now) {
-        Ok(task) => usize::from(task.is_some()),
+        Ok(task) => {
+            if task.is_some() {
+                clite_core::signals::emit(clite_core::signals::SignalKind::TaskChanged, key);
+            }
+            usize::from(task.is_some())
+        }
         Err(e) => {
             tracing::info!("proposal not made: {e}");
             0

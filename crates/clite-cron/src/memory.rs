@@ -61,6 +61,12 @@ pub trait CronMemory: Send + Sync + std::fmt::Debug {
     fn items(&self, kinds: &[&str], limit: usize, now: f64) -> Vec<MemoryItem>;
     /// Facts relied on at least `min_uses` times that nobody confirmed for `older_than_days`.
     fn stale_facts(&self, min_uses: i64, older_than_days: f64, limit: usize, now: f64) -> Vec<MemoryItem>;
+    /// Facts replaced since `since` where the old and the new one came from different
+    /// conversations (or the old one was the user's own words): `(old, new)`, newest first.
+    fn changed_facts(&self, since: f64, limit: usize, now: f64) -> Vec<(MemoryItem, MemoryItem)> {
+        let _ = (since, limit, now);
+        Vec::new()
+    }
     /// Store an item; its id, or `None` when the vault refused it.
     fn add(&self, item: NewMemory) -> Option<i64>;
     /// Raise or lower how sure to be about items (kept within 0.05..1.0).

@@ -805,6 +805,7 @@ impl TaskQueue {
         })
         .ok()
         .flatten()
+        .inspect(|_| clite_core::signals::emit(clite_core::signals::SignalKind::TaskChanged, task_id))
     }
 
     // ── the human side ───────────────────────────────────────────────────────────────────

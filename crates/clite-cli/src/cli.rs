@@ -357,6 +357,18 @@ pub enum CronCommand {
         /// Only lessons about this.
         query: Option<String>,
     },
+    /// Standing watches: new information that matches one is raised with the user.
+    Watch {
+        /// Start watching for this (a few words).
+        #[arg(long, conflicts_with = "remove")]
+        add: Option<String>,
+        /// With --add: how close a match must be (0.1-0.95, default 0.45).
+        #[arg(long, requires = "add")]
+        threshold: Option<f64>,
+        /// Stop the watch with this id.
+        #[arg(long)]
+        remove: Option<String>,
+    },
     /// Conversations C-lite started; silence or resume them.
     Initiative {
         /// Start no conversation for this long ('30m', '3h', '2d'; 'off' for until resumed).

@@ -139,6 +139,30 @@ Token bot di `.env` (misalnya `TELEGRAM_BOT_TOKEN`). Platform yang tersedia: `te
 | `cron.verify_output` | `true` | Periksa hasil tugas sebelum dikirim |
 | `autonomy.enabled` | `false` | Loop tugas otonom dan peninjauan goal |
 
+## Inisiatif (C-lite menyapa duluan)
+
+C-lite bangun saat ada kejadian, bukan karena jam: tugas yang butuh jawaban, file baru di
+inbox, memori yang berubah, atau sesi yang ditulis proses lain (jurnalnya berubah). Setiap
+topik punya bobot; jumlahnya jadi skor ketegangan, dan model baru ditanya kalau skor itu
+melewati ambang. Batas anti-spam di bawah tetap berlaku untuk semua jalur.
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `initiative.enabled` | `true` | Boleh memulai obrolan di chat operator |
+| `initiative.tension_threshold` | `0.75` | Skor minimal sebelum model ditanya (0 sampai 1) |
+| `initiative.idle_minutes` | `5` | Setelah diam selama ini, obrolan terakhir langsung dikonsolidasi ke memori; `0` mematikan |
+| `initiative.wake_seconds` | `20` | Jeda untuk mengumpulkan rentetan kejadian jadi satu pengecekan |
+| `initiative.check_minutes` | `60` | Pengecekan cadangan berbasis jam |
+| `initiative.active_grace_minutes` | `30` | Tidak menyapa selama user masih aktif; pengecekan ditunda sampai lewat |
+| `initiative.max_per_day` | `2` | Pesan per hari |
+| `initiative.min_gap_hours` | `3` | Jeda antarpesan, berlipat ganda bila tidak dijawab |
+| `initiative.quiet_hours` | `02:00-07:00` | Jam tanpa pesan |
+
+Pantauan (standing watch) dipasang dengan `clite-rust cron watch --add "tender gudang"` atau
+lewat tool `agent_task` (`watch_add`). Fakta, episode, open loop dan tugas baru dicocokkan
+dengan setiap pantauan; yang cocok jadi topik inisiatif. `clite-rust cron initiative`
+menampilkan skor ketegangan saat ini.
+
 ## Evolve (perbaikan diri yang diukur)
 
 | Kunci | Bawaan | Isi |
