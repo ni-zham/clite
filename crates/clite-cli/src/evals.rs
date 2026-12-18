@@ -1,8 +1,8 @@
 //! `clite-rust eval ...` and `clite-rust evolve ...` (ports of `cli/subcommands/eval.py` and
-//! `evolve.py`), and the runner that drives a fresh unattended agent through an eval case.
-//!
-//! `evolve code` and `evolve export` (the agent patching its own source in a worktree,
-//! `evals/evolve_code.py`) are not ported.
+//! `evolve.py`), the runner that drives a fresh unattended agent through an eval case, and
+//! the steps of `evolve code` (the agent patching its own source in a worktree, see
+//! [`clite_memory::evolve_code`]): the patching agent, `cargo test`, and the eval suite run
+//! by a binary built from the patched worktree.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use clite_memory::evals::{
     format_memory_report, format_retrieval_report, run_memory_benchmark, run_retrieval_benchmark,
 };
 use clite_memory::evolve::{self, Proposer, Rng, Search};
+use clite_memory::evolve_code::{self, CodeSteps};
 use clite_memory::suite::{self, AttemptRunner, Case, CaseResult, StepsOutcome};
 use serde_json::Value;
 
@@ -40,6 +41,10 @@ pub enum EvalAction {
         /// Run every case this many times.
         #[arg(long, default_value_t = 1)]
         repeat: u32,
+        /// Print the run as one `CLITE_EVAL_JSON=` line and save nothing (how `evolve code`
+        /// measures a patched build).
+        #[arg(long, hide = true)]
+        emit_json: bool,
     },
     /// List saved runs.
     History {
@@ -87,6 +92,19 @@ pub enum EvolveAction {
     Promote { variant_id: String },
     /// Undo a promotion.
     Rollback { variant_id: String },
+    /// Let the agent patch its own code in a worktree of the clite-rust checkout (opt-in:
+    /// evolve.code_enabled).
+    Code {
+        #[arg(default_value = "core")]
+        suite: String,
+        /// The archived run to improve on (default: the suite's baseline).
+        #[arg(long)]
+        baseline: Option<String>,
+        #[arg(long, default_value_t = 2)]
+        repeat: u32,
+    },
+    /// Commit a gate-passing code patch to a local branch for review.
+    Export { variant_id: String },
 }
 
 // ── the attempt runner ───────────────────────────────────────────────────────────────────
@@ -367,7 +385,20 @@ pub async fn eval(paths: &Paths, global: &GlobalArgs, action: Option<EvalAction>
             }
             0
         }
-        EvalAction::Run { suite: name, case, domain, repeat } => {
+        EvalAction::Run { suite: name, case, domain, repeat, emit_json: true } => {
+            let runner = AgentAttempt::new(paths, global);
+            match run_for_json(paths, &runner, &name, &case, &domain, repeat).await {
+                Ok(line) => {
+                    println!("{line}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
+        EvalAction::Run { suite: name, case, domain, repeat, .. } => {
             let runner = AgentAttempt::new(paths, global);
             match run(paths, &runner, &name, &case, &domain, repeat, &mut |line| println!("{line}")).await {
                 Ok(code) => code,
@@ -477,6 +508,255 @@ pub async fn run(
     Ok(0)
 }
 
+/// `eval run --emit-json`: the selected cases, nothing printed on the way and nothing saved;
+/// the summary and results as one `CLITE_EVAL_JSON=` line (the Python build's `_EVAL_SCRIPT`).
+pub async fn run_for_json(
+    paths: &Paths,
+    runner: &dyn AttemptRunner,
+    name: &str,
+    only_cases: &[String],
+    only_domains: &[String],
+    repeat: u32,
+) -> Result<String, clite_memory::evals::EvalError> {
+    let mut cases = suite::load_suite(paths, name)?;
+    cases.retain(|c| only_cases.is_empty() || only_cases.contains(&c.id));
+    cases.retain(|c| only_domains.is_empty() || only_domains.contains(&c.domain));
+    if cases.is_empty() {
+        return Err(clite_memory::evals::EvalError("No case matches.".into()));
+    }
+    let run = suite::run_suite(&cases, name, repeat, &paths.home, runner, None, &mut |_| {}).await;
+    let data = run.to_value();
+    Ok(format!(
+        "{EVAL_JSON_PREFIX}{}",
+        serde_json::json!({"summary": data["summary"], "results": data["results"]})
+    ))
+}
+
+const EVAL_JSON_PREFIX: &str = "CLITE_EVAL_JSON=";
+
+// ── evolve code ──────────────────────────────────────────────────────────────────────────
+
+/// The real steps of `evolve code`: an agent on the headless `cron` platform with files and a
+/// terminal, `cargo test --workspace`, and `eval run` by a binary built from the worktree.
+pub struct AgentCodeSteps {
+    pub paths: Paths,
+    pub config: Config,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+}
+
+/// The last lines of a command's output: stdout, or stderr when stdout is empty.
+fn tail(output: &std::process::Output, lines: usize) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let text = if stdout.trim().is_empty() { stderr.trim() } else { stdout.trim() };
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+/// What `cargo test` said that matters: the failures and the totals (its own last lines are
+/// the empty doc-test runs). The last line is always `N passed, M failed` when tests ran.
+fn test_summary(output: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (mut passed, mut failed, mut runs) = (0u64, 0u64, 0);
+    let mut notable = Vec::new();
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("test result: ") {
+            runs += 1;
+            let words: Vec<&str> = rest.split([' ', ';', '.']).filter(|w| !w.is_empty()).collect();
+            for pair in words.windows(2) {
+                match pair[1] {
+                    "passed" => passed += pair[0].parse::<u64>().unwrap_or(0),
+                    "failed" => failed += pair[0].parse::<u64>().unwrap_or(0),
+                    _ => {}
+                }
+            }
+        } else if line.ends_with("FAILED") || line.contains("panicked") {
+            notable.push(line.trim().to_string());
+        }
+    }
+    if runs == 0 {
+        return tail(output, 5);
+    }
+    let mut lines: Vec<String> = notable.split_off(notable.len().saturating_sub(4));
+    lines.push(format!("{passed} passed, {failed} failed"));
+    lines.join("\n")
+}
+
+impl AgentCodeSteps {
+    fn cargo(&self, worktree: &Path, args: &[&str]) -> std::process::Command {
+        let mut command = std::process::Command::new("cargo");
+        command
+            .args(args)
+            .current_dir(worktree)
+            .env("CARGO_TARGET_DIR", evolve_code::target_dir(&self.paths));
+        command
+    }
+}
+
+#[async_trait]
+impl CodeSteps for AgentCodeSteps {
+    async fn patch(&self, worktree: &Path, prompt: &str) -> anyhow::Result<String> {
+        let steps = self.config.get_u64("evolve.code_max_steps").filter(|n| *n > 0).unwrap_or(40);
+        let options = RuntimeOptions {
+            paths: self.paths.clone(),
+            config: self.config.clone(),
+            platform: "cron".into(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            toolsets: Some(vec!["file".into(), "terminal".into()]),
+            cwd: Some(worktree.to_path_buf()),
+            yolo: false,
+            // Never looser than normal, whatever approvals.mode says: with every approval
+            // refused, dangerous commands (a push among them) and edits outside the worktree
+            // are refused.
+            mode: Some(clite_core::approval::PermissionMode::Normal),
+            resume: None,
+            max_turns: Some(u32::try_from(steps).unwrap_or(u32::MAX)),
+        };
+        let runtime = Runtime::new(options, Arc::new(clite_core::approval::DenyAll)).await?;
+        runtime.agent().set_title("evolve: code patch");
+        let (turn, _) = watched_turn(&runtime, prompt, Duration::from_secs(600)).await;
+        let turn = turn?;
+        match turn.error {
+            Some(error) if turn.final_text.trim().is_empty() => Err(anyhow::anyhow!(error)),
+            _ => Ok(turn.final_text.trim().to_string()),
+        }
+    }
+
+    async fn unit_tests(&self, worktree: &Path) -> (bool, String) {
+        let Ok(scratch) = tempfile::tempdir() else { return (false, "no temporary directory".into()) };
+        // The tests get a throwaway home, never the user's.
+        let mut command = self.cargo(worktree, &["test", "--workspace"]);
+        command.env(clite_core::paths::HOME_ENV, scratch.path());
+        let done =
+            tokio::task::spawn_blocking(move || evolve_code::run_limited(command, evolve_code::TEST_TIMEOUT))
+                .await;
+        match done {
+            Ok(Ok(Some(output))) => (output.status.success(), test_summary(&output)),
+            Ok(Ok(None)) => (false, "the unit tests timed out".into()),
+            Ok(Err(e)) => (false, format!("cargo could not run: {e}")),
+            Err(e) => (false, format!("the unit tests stopped: {e}")),
+        }
+    }
+
+    async fn patched_eval(
+        &self,
+        worktree: &Path,
+        suite: &str,
+        repeat: u32,
+    ) -> Result<Value, clite_memory::evals::EvalError> {
+        use clite_memory::evals::EvalError;
+        let build = self.cargo(worktree, &["build", "-p", "clite-cli", "--bin", "clite-rust"]);
+        let binary = evolve_code::target_dir(&self.paths)
+            .join("debug")
+            .join(format!("clite-rust{}", std::env::consts::EXE_SUFFIX));
+        let mut eval = std::process::Command::new(&binary);
+        eval.args(["eval", "run", suite, "--repeat", &repeat.to_string(), "--emit-json"]);
+        if let Some(provider) = &self.provider {
+            eval.args(["--provider", provider]);
+        }
+        if let Some(model) = &self.model {
+            eval.args(["--model", model]);
+        }
+        // The same home as this process: config, credentials and the eval suites.
+        eval.current_dir(worktree).env(clite_core::paths::HOME_ENV, &self.paths.home);
+        let done = tokio::task::spawn_blocking(move || {
+            match evolve_code::run_limited(build, evolve_code::TEST_TIMEOUT) {
+                Ok(Some(output)) if output.status.success() => {}
+                Ok(Some(output)) => return Err(format!("the patched build failed: {}", tail(&output, 5))),
+                Ok(None) => return Err("the patched build timed out".into()),
+                Err(e) => return Err(format!("cargo could not run: {e}")),
+            }
+            match evolve_code::run_limited(eval, evolve_code::TEST_TIMEOUT * 2) {
+                Ok(Some(output)) => Ok(output),
+                Ok(None) => Err("the patched eval timed out".into()),
+                Err(e) => Err(format!("{}: {e}", binary.display())),
+            }
+        })
+        .await
+        .map_err(|e| EvalError(format!("the patched eval stopped: {e}")))?
+        .map_err(EvalError)?;
+        let stdout = String::from_utf8_lossy(&done.stdout);
+        for line in stdout.lines().rev() {
+            if let Some(data) = line.strip_prefix(EVAL_JSON_PREFIX) {
+                return serde_json::from_str(data).map_err(|e| EvalError(format!("the patched eval: {e}")));
+            }
+        }
+        let detail: String = {
+            let text = tail(&done, 5);
+            text.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect()
+        };
+        Err(EvalError(format!("the patched eval did not finish: {detail}")))
+    }
+}
+
+/// The suite's baseline: the newest root run of `suite` with a score.
+fn suite_baseline(paths: &Paths, suite: &str) -> Option<String> {
+    evolve::load_archive(paths)
+        .into_iter()
+        .rfind(|e| {
+            e["parent"].is_null()
+                && e["suite"] == suite
+                && e["summary"].as_object().is_some_and(|s| !s.is_empty())
+        })
+        .and_then(|e| e["id"].as_str().map(str::to_string))
+}
+
+/// The checkout `evolve code` and `evolve export` work on, said out loud; `None` (printed)
+/// when there is none. Only looked up once code-level evolve is on.
+fn announced_checkout(config: &Config) -> Result<Option<std::path::PathBuf>, String> {
+    if !config.get_bool("evolve.code_enabled", false) {
+        return Ok(None);
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let root = evolve_code::repo_root(config, &cwd).map_err(|e| e.0)?;
+    println!("Checkout: {}", root.display());
+    Ok(Some(root))
+}
+
+/// `evolve code`: one patch, reported like the Python build.
+#[allow(clippy::too_many_arguments)]
+pub async fn evolve_code_command(
+    paths: &Paths,
+    config: &Config,
+    steps: &dyn CodeSteps,
+    root: Option<&Path>,
+    suite: &str,
+    baseline: Option<String>,
+    repeat: u32,
+    out: &mut dyn FnMut(String),
+) -> i32 {
+    let Some(baseline) = baseline.or_else(|| suite_baseline(paths, suite)) else {
+        out(format!("No baseline for {suite}. Run first: clite-rust evolve run {suite} --generations 0"));
+        return 1;
+    };
+    let entry = match evolve_code::evolve_code(paths, config, root, &baseline, suite, repeat, steps).await {
+        Ok(entry) => entry,
+        Err(e) => {
+            out(e.0);
+            return 1;
+        }
+    };
+    out(evolve::entry_line(&entry));
+    let touched: Vec<&str> =
+        entry["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !touched.is_empty() {
+        out(format!("Touched: {}", touched.join(", ")));
+    }
+    if let Some(tests) = entry["tests"].as_str().filter(|t| !t.is_empty()) {
+        out(format!("Tests: {}", tests.lines().last().unwrap_or_default()));
+    }
+    let evaluated = entry["status"] == "evaluated";
+    if evaluated {
+        let id = entry["id"].as_str().unwrap_or("?");
+        out(format!(
+            "Review: clite-rust evolve show {id}   ·   hand over for review: clite-rust evolve export {id}"
+        ));
+    }
+    i32::from(!evaluated)
+}
+
 // ── evolve ───────────────────────────────────────────────────────────────────────────────
 
 /// `clite-rust evolve ...`.
@@ -548,6 +828,49 @@ pub async fn evolve(
             }
             Err(e) => fail(e),
         },
+        EvolveAction::Code { suite: name, baseline, repeat } => {
+            let root = match announced_checkout(config) {
+                Ok(root) => root,
+                Err(e) => {
+                    println!("{e}");
+                    return 1;
+                }
+            };
+            let steps = AgentCodeSteps {
+                paths: paths.clone(),
+                config: config.clone(),
+                provider: global.provider.clone(),
+                model: global.model.clone(),
+            };
+            evolve_code_command(
+                paths,
+                config,
+                &steps,
+                root.as_deref(),
+                &name,
+                baseline,
+                repeat,
+                &mut |line| println!("{line}"),
+            )
+            .await
+        }
+        EvolveAction::Export { variant_id } => {
+            let root = match announced_checkout(config) {
+                Ok(root) => root,
+                Err(e) => {
+                    println!("{e}");
+                    return 1;
+                }
+            };
+            match evolve_code::export(paths, config, root.as_deref(), &variant_id) {
+                Ok(branch) => {
+                    println!("Committed to the local branch {branch}. Review with: git diff HEAD...{branch}");
+                    println!("Nothing was merged or pushed.");
+                    0
+                }
+                Err(e) => fail(e),
+            }
+        }
     }
 }
 
@@ -612,7 +935,21 @@ mod tests {
             parse(&["evolve", "promote", "abcd"]).command,
             Some(Command::Evolve { action: Some(EvolveAction::Promote { .. }) })
         ));
-        assert!(Cli::try_parse_from(["clite-rust", "evolve", "code"]).is_err());
+        assert!(matches!(
+            parse(&["evolve", "code"]).command,
+            Some(Command::Evolve { action: Some(EvolveAction::Code { suite, baseline: None, repeat: 2 }) })
+                if suite == "core"
+        ));
+        assert!(matches!(
+            parse(&["evolve", "code", "t", "--baseline", "base", "--repeat", "3"]).command,
+            Some(Command::Evolve { action: Some(EvolveAction::Code { baseline: Some(b), repeat: 3, .. }) })
+                if b == "base"
+        ));
+        assert!(matches!(
+            parse(&["evolve", "export", "abcd"]).command,
+            Some(Command::Evolve { action: Some(EvolveAction::Export { variant_id }) }) if variant_id == "abcd"
+        ));
+        assert!(Cli::try_parse_from(["clite-rust", "evolve", "export"]).is_err());
     }
 
     fn mock_runner(paths: &Paths) -> AgentAttempt {
@@ -683,6 +1020,150 @@ mod tests {
         );
         assert_eq!(none, vec!["No case matches."]);
         assert!(run(&paths, &runner, "missing", &[], &[], 1, &mut |_| {}).await.is_err());
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git").arg("-C").arg(repo).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// A git repository shaped like a clite-rust checkout: a real one-crate workspace.
+    fn checkout(root: &Path, test_body: &str) {
+        for (relative, text) in [
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/clite-cli\"]\nresolver = \"2\"\n".to_string()),
+            (
+                "crates/clite-cli/Cargo.toml",
+                "[package]\nname = \"clite-cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_string(),
+            ),
+            ("crates/clite-cli/src/lib.rs", format!("#[test]\nfn it_works() {{\n    {test_body}\n}}\n")),
+            ("crates/clite-agent/src/prompt.rs", "pub const HINT: &str = \"old\";\n".to_string()),
+            (".gitignore", "target/\nCargo.lock\n".to_string()),
+        ] {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        git(root, &["init", "-q"]);
+        for (key, value) in
+            [("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")]
+        {
+            git(root, &["config", key, value]);
+        }
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "base"]);
+    }
+
+    fn code_home(dir: &Path) -> (Paths, Config) {
+        let paths = Paths::at(dir.join("home"));
+        paths.ensure().unwrap();
+        let yaml = "model:\n  provider: mock\n  default: mock-1\nevolve:\n  code_enabled: true\n";
+        std::fs::write(paths.config_file(), yaml).unwrap();
+        (paths.clone(), Config::load(&paths.config_file()).unwrap())
+    }
+
+    fn mock_steps(paths: &Paths, config: &Config) -> AgentCodeSteps {
+        AgentCodeSteps {
+            paths: paths.clone(),
+            config: config.clone(),
+            provider: Some("mock".into()),
+            model: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn evolve_code_drives_the_mock_agent_in_a_worktree_and_keeps_nothing_it_did_not_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, config) = code_home(dir.path());
+        let repo = dir.path().join("repo");
+        checkout(&repo, "assert!(true);");
+        let steps = mock_steps(&paths, &config);
+        let mut lines = Vec::new();
+        let code =
+            evolve_code_command(&paths, &config, &steps, Some(&repo), "t", None, 2, &mut |l| lines.push(l))
+                .await;
+        assert_eq!(
+            (code, lines.clone()),
+            (1, vec!["No baseline for t. Run first: clite-rust evolve run t --generations 0".to_string()])
+        );
+        evolve::save_entry(
+            &paths,
+            &json!({"id": "base0000", "parent": null, "suite": "t", "status": "evaluated", "repeat": 2,
+                    "summary": {"pass_rate": 0.5, "by_domain": {"files": 0.5}}, "run": {"results": []}}),
+        )
+        .unwrap();
+        lines.clear();
+        let code =
+            evolve_code_command(&paths, &config, &steps, Some(&repo), "t", None, 2, &mut |l| lines.push(l))
+                .await;
+        let text = lines.join("\n");
+        // The mock model only echoes: a real agent turn ran in the worktree and changed nothing.
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("invalid") && text.contains("the agent changed nothing"), "{text}");
+        let archive = evolve::load_archive(&paths);
+        let entry = archive.iter().find(|e| e["kind"] == "code").unwrap();
+        assert!(
+            entry["rationale"]
+                .as_str()
+                .unwrap()
+                .starts_with("You said: You are improving your own source code")
+        );
+        assert_eq!(entry["parent"], "base0000");
+        assert_eq!(entry["base_commit"].as_str().unwrap(), git(&repo, &["rev-parse", "HEAD"]).trim());
+        // The session ran in this home, the checkout and the worktrees are as they were.
+        assert!(paths.state_db().exists());
+        assert!(git(&repo, &["status", "--porcelain"]).is_empty());
+        assert_eq!(std::fs::read_dir(paths.home.join("evolve/worktrees")).unwrap().count(), 0);
+        // Off means off, before anything else happens.
+        let off = Config::from_yaml("model:\n  provider: mock\n").unwrap();
+        lines.clear();
+        let code =
+            evolve_code_command(&paths, &off, &steps, Some(&repo), "t", None, 2, &mut |l| lines.push(l))
+                .await;
+        assert_eq!(
+            (code, lines),
+            (1, vec!["code-level evolve is off; enable it with evolve.code_enabled: true".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn unit_tests_run_cargo_in_the_worktree_with_a_throwaway_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, config) = code_home(dir.path());
+        let steps = mock_steps(&paths, &config);
+        let good = dir.path().join("good");
+        checkout(&good, "assert!(std::env::var(\"CLITE_RUST_HOME\").unwrap().len() > 0);");
+        let (ok, tail) = steps.unit_tests(&good).await;
+        assert_eq!((ok, tail.as_str()), (true, "1 passed, 0 failed"));
+        assert!(evolve_code::target_dir(&paths).join("debug").exists());
+        assert!(!good.join("target").exists());
+        let bad = dir.path().join("bad");
+        checkout(&bad, "assert_eq!(1, 2);");
+        let (ok, tail) = steps.unit_tests(&bad).await;
+        assert!(
+            !ok && tail.contains("it_works ... FAILED") && tail.ends_with("0 passed, 1 failed"),
+            "{tail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn emit_json_prints_one_line_and_saves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("home"));
+        paths.ensure().unwrap();
+        std::fs::create_dir_all(paths.home.join("evals")).unwrap();
+        let suite = "- id: echo\n  domain: chat\n  steps:\n    - prompt: hello\n  checks:\n    - answer: {must_contain: hello}\n";
+        std::fs::write(paths.home.join("evals/one.yaml"), suite).unwrap();
+        let line = run_for_json(&paths, &mock_runner(&paths), "one", &[], &[], 1).await.unwrap();
+        let data: Value = serde_json::from_str(line.strip_prefix(EVAL_JSON_PREFIX).unwrap()).unwrap();
+        assert_eq!(data["summary"]["pass_rate"], 1.0);
+        assert_eq!(data["results"][0]["case_id"], "echo");
+        assert!(suite::list_runs(&paths).is_empty());
+        assert!(run_for_json(&paths, &mock_runner(&paths), "one", &["nope".into()], &[], 1).await.is_err());
+        assert!(matches!(
+            parse(&["eval", "run", "one", "--emit-json"]).command,
+            Some(Command::Eval { action: Some(EvalAction::Run { emit_json: true, .. }) })
+        ));
     }
 
     #[test]

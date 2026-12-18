@@ -426,6 +426,15 @@ pub fn doctor(paths: &Paths, config: Result<&Config, &anyhow::Error>, global: &G
     );
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
     c.check("Shell for the terminal tool", std::path::Path::new(&shell).exists(), &shell, false);
+    if config.get_bool("evolve.code_enabled", false) {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        match clite_memory::evolve_code::repo_root(config, &cwd) {
+            Ok(root) => {
+                c.check("Code-level evolve: a clite-rust checkout", true, &root.display().to_string(), true)
+            }
+            Err(e) => c.check("Code-level evolve: a clite-rust checkout", false, &e.0, true),
+        }
+    }
     let soul = paths.soul_file();
     c.check(
         "Persona (SOUL.md)",
