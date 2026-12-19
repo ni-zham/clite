@@ -95,9 +95,7 @@ fn changes_are_classified() {
     let plain = [
         "/ip/address/add address=10.0.0.1/24 interface=ether1",
         "/interface/set .id=*1 mtu=1500",
-        "/interface/disable ether2",
         "/interface/enable ether2",
-        "/ip/route/remove .id=*4",
         "/ip/dns/set servers=1.1.1.1",
         "/interface/move 1 destination=0",
         "/ip/dhcp-server/lease/make-static .id=*2",
@@ -105,6 +103,14 @@ fn changes_are_classified() {
     ];
     for text in plain {
         assert_eq!(keys(text), (false, false, vec![KEY_CHANGE.to_string()]), "{text}");
+    }
+    // Taking something away is a change that is asked about even when only destructive ones are.
+    for text in ["/ip/route/remove .id=*4", "/interface/disable ether2", "/ip/dns/unset servers"] {
+        assert_eq!(
+            keys(text),
+            (false, false, vec![KEY_CHANGE.to_string(), crate::mikrotik::command::KEY_REMOVE.to_string()]),
+            "{text}"
+        );
     }
     let strict = [
         ("/user/add name=bob group=full", KEY_CREDENTIALS),

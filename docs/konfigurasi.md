@@ -53,6 +53,8 @@ Nama provider bawaan dan status kredensialnya: `clite-rust providers`.
 | `toolsets` | `["clite-cli"]` | Toolset yang aktif. Tambahkan `mikrotik` atau `artex` untuk tool tersebut |
 | `disabled_toolsets` | `[]` | Toolset yang selalu dimatikan, menang atas `toolsets` |
 | `approvals.mode` | `manual` | Mode izin saat start: `normal` (sama dengan `manual`), `accept-edits`, `plan`, `auto` |
+| `approvals.ask` | `destructive` | `destructive`: hanya aksi yang bisa merusak yang minta izin; `all`: setiap perubahan minta izin seperti dulu |
+| `approvals.also_ask` | `[]` | Jenis aksi tidak destruktif yang tetap mau ditanyakan: `file_edit_outside`, `mikrotik_change`, `artex`, `artex_create_task`, `artex_retest`, `mcp_sampling_<server>` |
 | `approvals.edits` | tidak diisi | `all`: setiap edit file ditanyakan, kecuali di mode `accept-edits` |
 | `approvals.timeout` | `300` | Detik menunggu jawaban persetujuan |
 | `approvals.deny` | `[]` | Glob perintah yang selalu diblokir, juga dalam mode bypass |
@@ -63,6 +65,25 @@ Nama provider bawaan dan status kredensialnya: `clite-rust providers`.
 | `hosts` | `{}` | Mesin yang boleh dijangkau tool terminal lewat SSH, per nama |
 | `tools.computer.enabled` | `false` | Tool `computer` (butuh build dengan fitur `computer`) |
 | `web.timeout` | `30` | Detik untuk `web_fetch` |
+
+Dengan `approvals.ask: destructive` (bawaan), yang tetap minta izin:
+
+- perintah yang menghapus, menimpa atau mengosongkan data: `rm -r`/`rm -f`, `find -delete`,
+  `shred`, `mkfs`, `dd`, redirect `>` ke file kosong, `rsync --delete`, file di `/etc`;
+- git yang membuang kerja: force push, hapus branch remote, `reset --hard`, `clean -f`,
+  `checkout .`, `stash drop`, tulis ulang history;
+- database dan infrastruktur: `DROP`, `DELETE` tanpa `WHERE`, `TRUNCATE`, `FLUSHALL`,
+  `docker ... prune/rm -f`, `kubectl delete`, `terraform destroy`, hapus resource cloud;
+- akun, firewall, partisi dan volume, crontab, skrip yang menghapus file;
+- perintah yang tidak bisa dibaca sebelum jalan (disamarkan atau namanya baru diketahui saat jalan);
+- pengaturan dan kredensial C-lite sendiri (selalu ditanyakan, juga di mode auto);
+- path terlindung (`.git`, file startup shell);
+- router: remove/unset/reset/disable, serta aksi ketat (user, firewall, reboot, skrip, akses);
+- klik dan ketikan di layar atau browser, karena akibatnya tidak bisa dibaca dulu (jawab
+  "always" sekali kalau tidak mau ditanya lagi).
+
+Yang jalan tanpa ditanya: edit file di luar workspace, perubahan router biasa (misalnya tambah
+alamat), tugas ARTEX, dan permintaan sampling dari server MCP.
 
 `approvals.mode: off` tidak mematikan persetujuan; ia jatuh ke `normal`. Bypass hanya lewat flag
 `--dangerously-skip-approvals` saat start.

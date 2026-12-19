@@ -119,6 +119,7 @@ async fn auto_mode_reviews_commands_that_touch_protected_paths() {
 #[tokio::test]
 async fn file_edits_follow_the_mode() {
     let world = World::new();
+    world.write_config("approvals:\n  ask: all\n");
     let project = world.user_home.join("project");
     std::fs::create_dir_all(&project).unwrap();
     let fake = Fake::answering(ApprovalChoice::Deny);
@@ -140,7 +141,7 @@ async fn file_edits_follow_the_mode() {
     assert_eq!(fake.asked().len(), 2);
 
     // approvals.edits: all asks about every edit, unless accept-edits is on.
-    world.write_config("approvals:\n  edits: all\n");
+    world.write_config("approvals:\n  edits: all\n  ask: all\n");
     let normal = with_cwd(PermissionMode::Normal);
     assert!(!check_file_write(&inside, &normal).await.approved);
     assert_eq!(fake.asked().len(), 3);
@@ -172,4 +173,74 @@ async fn bypass_skips_every_prompt_but_hard_refusals() {
     assert!(world.check("rm -rf build", false, &ctx).await.approved);
     assert!(!world.check(r#"rm -rf "/""#, false, &ctx).await.approved);
     assert!(fake.asked().is_empty());
+}
+
+// ── approvals.ask: only what destroys something asks by default ──────────────────────────
+
+fn danger(key: &str) -> crate::gate::DangerMatch {
+    crate::gate::DangerMatch { key: key.into(), description: key.into() }
+}
+
+#[tokio::test]
+async fn by_default_only_destructive_actions_ask() {
+    use crate::gate::check_tool_action;
+    let world = World::new();
+    let project = world.user_home.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let fake = Fake::answering(ApprovalChoice::Deny);
+    let mut normal = ctx(&world, PermissionMode::Normal, &fake);
+    normal.cwd = project.clone();
+
+    // Changes that destroy nothing run without a prompt.
+    let outside = check_file_write(&world.user_home.join("elsewhere/notes.txt"), &normal).await;
+    assert!(outside.approved && outside.choice == "optional", "{outside:?}");
+    for key in ["mikrotik_change", "artex_create_task", "mcp_sampling_notes"] {
+        let d = check_tool_action("x", "tool", vec![danger(key)], false, &normal).await;
+        assert!(d.approved && d.choice == "optional", "{key}: {d:?}");
+    }
+    assert!(fake.asked().is_empty());
+
+    // What can destroy something still asks: a router removal, a strict action, a protected
+    // path, a recursive delete, C-lite's own settings.
+    let removal = check_tool_action(
+        "x",
+        "mikrotik",
+        vec![danger("mikrotik_change"), danger("mikrotik_remove")],
+        false,
+        &normal,
+    )
+    .await;
+    assert!(!removal.approved);
+    assert!(
+        !check_tool_action("x", "mikrotik", vec![danger("mikrotik_change")], true, &normal).await.approved
+    );
+    assert!(!check_file_write(&project.join(".git/config"), &normal).await.approved);
+    assert!(!world.check("rm -rf build", false, &normal).await.approved);
+    let settings = format!("cat {}", world.home.join("config.yaml").display());
+    assert!(!world.check(&settings, false, &normal).await.approved);
+    assert_eq!(fake.asked().len(), 5);
+
+    // Plan mode still refuses every change; unattended runs keep their rules.
+    let plan = ctx(&world, PermissionMode::Plan, &fake);
+    assert!(!check_tool_action("x", "tool", vec![danger("mikrotik_change")], false, &plan).await.approved);
+    let mut cron = ctx(&world, PermissionMode::Normal, &fake);
+    cron.platform = "cron".into();
+    assert!(!check_tool_action("x", "tool", vec![danger("artex_create_task")], false, &cron).await.approved);
+}
+
+#[tokio::test]
+async fn optional_actions_can_be_asked_about_again() {
+    use crate::gate::check_tool_action;
+    let world = World::new();
+    world.write_config("approvals:\n  also_ask: [mikrotik_change]\n");
+    let fake = Fake::answering(ApprovalChoice::Deny);
+    let normal = ctx(&world, PermissionMode::Normal, &fake);
+    assert!(!check_tool_action("x", "t", vec![danger("mikrotik_change")], false, &normal).await.approved);
+    assert!(check_tool_action("x", "t", vec![danger("artex_retest")], false, &normal).await.approved);
+    assert_eq!(fake.asked().len(), 1);
+
+    world.write_config("approvals:\n  ask: all\n");
+    let normal = ctx(&world, PermissionMode::Normal, &fake);
+    assert!(!check_tool_action("x", "t", vec![danger("artex_retest")], false, &normal).await.approved);
+    assert_eq!(fake.asked().len(), 2);
 }

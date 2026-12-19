@@ -21,7 +21,7 @@ use clite_core::{ApprovalChoice, ApprovalRequest, PermissionMode, ToolContext};
 
 use super::{
     Answer, DangerMatch, GateDecision, PLAN_REFUSAL, ask, ask_offering, effective_mode, remembered_keys,
-    review_then_ask, wait_for_answer,
+    review_then_ask, runs_unasked, wait_for_answer,
 };
 
 /// Decide whether a classified tool action may run. `action` is what the approval card shows.
@@ -45,6 +45,9 @@ pub async fn check_tool_action(
     let keys: BTreeSet<String> = matches.iter().map(|m| m.key.clone()).collect();
     if strict {
         return ask_each_time(action, tool_name, matches, keys, ctx).await;
+    }
+    if runs_unasked(&keys, ctx) {
+        return GateDecision::new(true, "not destructive: approvals.ask is destructive", "optional", matches);
     }
     if !ctx.unattended() {
         let remembered = remembered_keys(ctx);
@@ -82,6 +85,9 @@ pub async fn check_input_action(
         return GateDecision::new(false, PLAN_REFUSAL, "plan", matches);
     }
     let keys: BTreeSet<String> = matches.iter().map(|m| m.key.clone()).collect();
+    if runs_unasked(&keys, ctx) {
+        return GateDecision::new(true, "not destructive: approvals.ask is destructive", "optional", matches);
+    }
     if !ctx.unattended() {
         let remembered = remembered_keys(ctx);
         if keys.iter().all(|k| remembered.contains(k)) {
