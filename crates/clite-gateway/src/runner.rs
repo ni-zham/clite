@@ -23,7 +23,8 @@ use clite_agent::messages::STEER_PREFIX;
 use clite_agent::{Runtime, SlashAction};
 use clite_core::messaging::{MessageGateway, SessionOrigin};
 use clite_core::{
-    AgentEvent, ApprovalChoice, ApprovalRequest, Approver, Config, EventSink, Paths, StatusKind,
+    AgentEvent, ApprovalChoice, ApprovalRequest, Approver, ClarifyChoice, Config, EventSink, Paths,
+    StatusKind,
 };
 use clite_rpc::hub::{RuntimeFactory, SessionSpec};
 use serde_json::Value;
@@ -31,8 +32,8 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::controls::{
-    APPROVAL_PREFIX, MODEL_PICKER_PREFIX, REASONING_PICKER_PREFIX, approval_keyboard, copy_keyboard,
-    is_operator_callback,
+    APPROVAL_PREFIX, CLARIFY_PREFIX, MODEL_PICKER_PREFIX, REASONING_PICKER_PREFIX, approval_keyboard,
+    clarify_keyboard, clarify_pick, clarify_text, copy_keyboard, is_operator_callback,
 };
 use crate::event::{CallbackEvent, ChatType, Inbound, Keyboard, MessageEvent, SessionSource};
 use crate::live::{
@@ -91,7 +92,7 @@ impl BusyMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingKind {
     Approval(Vec<ApprovalChoice>),
-    Clarify(Vec<String>),
+    Clarify(Vec<ClarifyChoice>),
 }
 
 /// A question a turn waits on; the next message from the chat (or a button press) answers it.
@@ -101,13 +102,24 @@ struct Pending {
     tx: Option<oneshot::Sender<String>>,
 }
 
-/// An approval prompt with buttons, bound to the one pending question that sent it.
+/// An approval prompt or a clarify question with buttons, bound to the one pending question
+/// that sent it.
 #[derive(Debug, Clone)]
 struct Prompt {
     session_key: String,
     source: SessionSource,
     pending_id: u64,
     message_id: String,
+    /// What the message says, to rewrite it with its buttons kept.
+    text: String,
+}
+
+/// Where a clarify answer came from, for the line the question is closed with.
+fn clarify_closing(question: &str, answer: Option<&str>) -> String {
+    match answer {
+        Some(a) => format!("{}\n\nAnswer: {}", question.trim(), a.trim()),
+        None => format!("{}\n\nNo answer.", question.trim()),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -164,7 +176,7 @@ impl Approver for GatewayApprover {
             None => ApprovalChoice::Deny,
         }
     }
-    async fn clarify(&self, question: String, choices: Vec<String>) -> Option<String> {
+    async fn clarify(&self, question: String, choices: Vec<ClarifyChoice>) -> Option<String> {
         self.runner.upgrade()?.ask_clarify(&self.key, question, choices).await
     }
 }
@@ -1383,6 +1395,7 @@ impl Runner {
                             source: source.clone(),
                             pending_id: id,
                             message_id,
+                            text: String::new(),
                         },
                     );
                     prompt_key = Some(pkey);
@@ -1412,14 +1425,58 @@ impl Runner {
         choice
     }
 
-    /// Ask a question with numbered choices and wait; `None` when no answer comes.
-    async fn ask_clarify(&self, key: &str, question: String, choices: Vec<String>) -> Option<String> {
+    /// Ask a question and wait; `None` when no answer comes. Where the platform has buttons the
+    /// choices are buttons, with one more for typing an answer of one's own; elsewhere they are
+    /// numbered. A typed message answers either way.
+    async fn ask_clarify(&self, key: &str, question: String, choices: Vec<ClarifyChoice>) -> Option<String> {
         let session = self.current_session(key).await?;
         let (id, rx) = self.set_pending(&session, PendingKind::Clarify(choices.clone()));
-        let options: String = choices.iter().enumerate().map(|(n, c)| format!("\n{}. {c}", n + 1)).collect();
-        self.reply(&session.source, &format!("{question}{options}"), None, None).await;
+        let source = session.source.clone();
+        let mut prompt_key = None;
+        let buttons = (!choices.is_empty()).then(|| self.adapter(&source.platform)).flatten();
+        if let Some(adapter) = buttons.filter(|a| a.can_send_buttons()) {
+            let pkey = crate::token(8);
+            let options = SendOptions {
+                reply_to: None,
+                thread_id: source.thread_id.clone(),
+                buttons: Some(clarify_keyboard(&pkey, &choices, adapter.max_button_label_bytes())),
+            };
+            let text = clarify_text(&question, &choices, true);
+            let sent = adapter.send(&source.chat_id, &text, options).await;
+            if let (true, Some(message_id)) = (sent.success, sent.message_id.clone()) {
+                let still = session.pending.lock().unwrap().as_ref().is_some_and(|p| p.id == id);
+                if still {
+                    self.prompts.lock().unwrap().insert(
+                        pkey.clone(),
+                        Prompt {
+                            session_key: key.to_string(),
+                            source: source.clone(),
+                            pending_id: id,
+                            message_id,
+                            text,
+                        },
+                    );
+                    prompt_key = Some(pkey);
+                } else {
+                    adapter
+                        .edit_with_buttons(
+                            &source.chat_id,
+                            &message_id,
+                            &clarify_closing(&question, None),
+                            Vec::new(),
+                        )
+                        .await;
+                }
+            }
+        }
+        if prompt_key.is_none() {
+            self.reply(&source, &clarify_text(&question, &choices, false), None, None).await;
+        }
         let answer = self.wait_answer(&session, rx).await;
         self.clear_pending(&session, id);
+        if let Some(pkey) = prompt_key {
+            self.close_prompt(&pkey, &clarify_closing(&question, answer.as_deref())).await;
+        }
         answer
     }
 
@@ -1439,13 +1496,10 @@ impl Runner {
                     None => Some(format!("Please answer {}.", approval_answers(offered))),
                 },
                 PendingKind::Clarify(choices) => {
-                    let answer = text
-                        .trim()
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|n| *n >= 1 && *n <= choices.len())
-                        .map(|n| choices[n - 1].clone())
-                        .unwrap_or_else(|| text.to_string());
+                    let answer = match ClarifyChoice::pick(choices, text) {
+                        Some(c) => c.label.clone(),
+                        None => text.to_string(),
+                    };
                     if let Some(tx) = pending.tx.take() {
                         let _ = tx.send(answer);
                     }
@@ -1479,6 +1533,10 @@ impl Runner {
         }
         if event.data.starts_with(&format!("{REASONING_PICKER_PREFIX}:")) {
             self.reasoning_picker_callback(&event).await;
+            return;
+        }
+        if event.data.starts_with(&format!("{CLARIFY_PREFIX}:")) {
+            self.clarify_callback(&event).await;
             return;
         }
         let Some(adapter) = self.adapter(&event.source.platform) else { return };
@@ -1526,6 +1584,98 @@ impl Runner {
         }
         self.close_prompt(key, &format!("Approval: {}.", choice.as_str())).await;
         adapter.answer_callback(&event.callback_id, "Approval recorded.").await;
+    }
+
+    /// The prompt `key` names, when `event` is a press on it by the person it asked, with the
+    /// question it is bound to still waiting; and that session.
+    async fn pressed_prompt(
+        &self,
+        key: &str,
+        event: &CallbackEvent,
+    ) -> Option<(Prompt, Arc<GatewaySession>)> {
+        let prompt = self.prompts.lock().unwrap().get(key).cloned()?;
+        let same = prompt.message_id == event.message_id
+            && prompt.source.platform == event.source.platform
+            && prompt.source.chat_id == event.source.chat_id
+            && prompt.source.thread_id == event.source.thread_id
+            && prompt.source.user_id == event.source.user_id;
+        if !same {
+            return None;
+        }
+        let session = self.current_session(&prompt.session_key).await?;
+        let waiting = session
+            .pending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| p.id == prompt.pending_id && p.tx.is_some());
+        waiting.then_some((prompt, session))
+    }
+
+    /// A press on a clarify question: a choice answers it; "type my own answer" leaves it
+    /// waiting for the person's next message.
+    async fn clarify_callback(&self, event: &CallbackEvent) {
+        let Some(adapter) = self.adapter(&event.source.platform) else { return };
+        let parts: Vec<&str> = event.data.splitn(3, ':').collect();
+        let (Some(key), Some(word)) = (parts.get(1), parts.get(2)) else {
+            adapter.answer_callback(&event.callback_id, "Invalid answer.").await;
+            return;
+        };
+        if !self.is_authorized(&event.source) {
+            adapter.answer_callback(&event.callback_id, "You are not authorized.").await;
+            return;
+        }
+        let Some((prompt, session)) = self.pressed_prompt(key, event).await else {
+            adapter.answer_callback(&event.callback_id, "This question has expired.").await;
+            return;
+        };
+        let pick = {
+            let guard = session.pending.lock().unwrap();
+            match guard.as_ref().map(|p| &p.kind) {
+                Some(PendingKind::Clarify(choices)) => clarify_pick(word, choices),
+                _ => None,
+            }
+        };
+        match pick {
+            Some(Some(label)) => {
+                let sent = {
+                    let mut guard = session.pending.lock().unwrap();
+                    match guard.as_mut() {
+                        Some(p) if p.id == prompt.pending_id => {
+                            p.tx.take().is_some_and(|tx| tx.send(label).is_ok())
+                        }
+                        _ => false,
+                    }
+                };
+                let toast = if sent { "Answer sent." } else { "This question has expired." };
+                adapter.answer_callback(&event.callback_id, toast).await;
+            }
+            Some(None) => {
+                let note = "Type your answer as a message.";
+                adapter.answer_callback(&event.callback_id, note).await;
+                if prompt.text.ends_with(note) {
+                    return; // already said
+                }
+                let text = format!("{}\n\n{note}", prompt.text);
+                if let Some(p) = self.prompts.lock().unwrap().get_mut(*key) {
+                    p.text = text.clone();
+                }
+                let choices = match session.pending.lock().unwrap().as_ref().map(|p| &p.kind) {
+                    Some(PendingKind::Clarify(choices)) => choices.clone(),
+                    _ => Vec::new(),
+                };
+                // Keep the buttons: the person may still change their mind.
+                let keyboard = clarify_keyboard(key, &choices, adapter.max_button_label_bytes());
+                let edited = adapter.can_edit()
+                    && adapter
+                        .edit_with_buttons(&prompt.source.chat_id, &prompt.message_id, &text, keyboard)
+                        .await;
+                if !edited {
+                    self.reply(&prompt.source, note, None, None).await;
+                }
+            }
+            None => adapter.answer_callback(&event.callback_id, "Invalid answer.").await,
+        }
     }
 
     /// An operator's button on an autonomous-loop approval, escalated question, proposal or

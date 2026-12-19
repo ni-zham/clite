@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use clite_agent::{SlashAction, SlashResult, TodoItem, TurnOutcome};
-use clite_core::{AgentEvent, ApprovalChoice, ApprovalRequest, Message, StatusKind, Usage};
+use clite_core::{AgentEvent, ApprovalChoice, ApprovalRequest, ClarifyChoice, Message, StatusKind, Usage};
 use clite_state::SessionInfo;
 
 use crate::input::{Key, KeyCode, Mouse, MouseKind};
@@ -129,7 +129,7 @@ pub enum AppInput {
     Clarify {
         id: u64,
         question: String,
-        choices: Vec<String>,
+        choices: Vec<ClarifyChoice>,
     },
     Models {
         current: String,
@@ -224,6 +224,8 @@ pub struct App {
     pub flash: Option<(String, Level, Instant)>,
     pub scroll: Scroll,
     pub metrics: Metrics,
+    /// The clarify box's rows on screen, from the last frame, for clicks.
+    pub clarify_rows: Vec<(u16, usize)>,
     pub size: (u16, u16),
     /// Slash commands sent to the runtime and not answered yet.
     pub slash_pending: usize,
@@ -265,6 +267,7 @@ impl App {
             flash: None,
             scroll: Scroll::Follow,
             metrics: Metrics::default(),
+            clarify_rows: Vec::new(),
             size: (80, 24),
             slash_pending: 0,
             mouse,
@@ -413,6 +416,7 @@ impl App {
 
     fn pop_dialog(&mut self) {
         self.dialogs.pop_front();
+        self.clarify_rows.clear();
         // The next card's guard starts when it is shown, not when it was asked.
         let now = self.now;
         if let Some(next) = self.dialogs.front_mut() {
@@ -593,6 +597,9 @@ impl App {
             MouseKind::ScrollUp => self.scroll_up(WHEEL_LINES),
             MouseKind::ScrollDown => self.scroll_down(WHEEL_LINES),
             MouseKind::Press => {
+                if self.click_clarify(m, fx) {
+                    return;
+                }
                 self.selection = Some(crate::selection::Selection::at(m.x, m.y));
                 self.dirty = true;
             }
@@ -613,6 +620,25 @@ impl App {
             }
             MouseKind::Other => {}
         }
+    }
+
+    /// A press on a row of the clarify box: `true` when it landed on one.
+    fn click_clarify(&mut self, m: Mouse, fx: &mut Vec<Effect>) -> bool {
+        let Some(&(_, row)) = self.clarify_rows.iter().find(|(y, _)| *y == m.y) else { return false };
+        let now = self.now;
+        let Some(Dialog::Clarify(card)) = self.dialogs.front_mut() else { return false };
+        let id = card.id;
+        if let Some(answer) = card.click(row, now) {
+            fx.push(Effect::AnswerClarify { id, answer });
+            self.pop_dialog();
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Where the last frame drew the clarify box's rows: (screen row, box row).
+    pub fn note_clarify_rows(&mut self, rows: Vec<(u16, usize)>) {
+        self.clarify_rows = rows;
     }
 
     /// The driver copied a selection of `chars` characters.
@@ -897,7 +923,7 @@ impl App {
     fn paste(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if let Some(Dialog::Clarify(card)) = self.dialogs.front_mut() {
-            card.input.insert(&text);
+            card.paste(&text);
             return;
         }
         if !self.dialogs.is_empty() {

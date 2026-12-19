@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use clite_core::{ApprovalChoice, ApprovalRequest};
+use clite_core::{ApprovalChoice, ApprovalRequest, ClarifyChoice};
 
 use super::composer::Composer;
 use crate::input::{Key, KeyCode};
@@ -100,31 +100,50 @@ impl ApprovalCard {
     }
 }
 
-/// A clarify answer: a number picks that choice (1-based), anything else is taken as typed.
-pub fn parse_clarify_answer(input: &str, choices: &[String]) -> String {
-    let t = input.trim();
-    if let Ok(n) = t.parse::<usize>()
-        && n >= 1
-        && n <= choices.len()
-    {
-        return choices[n - 1].clone();
-    }
-    t.to_string()
-}
-
+/// The clarify box: the suggested answers, then a last row where the user types their own.
+/// The arrows move between rows; Enter takes the row; a digit picks that row at once; typing
+/// anything else moves to the last row and starts the user's own answer.
 #[derive(Debug, Clone)]
 pub struct ClarifyCard {
     pub id: u64,
     pub question: String,
-    pub choices: Vec<String>,
+    pub choices: Vec<ClarifyChoice>,
+    /// A row: `0..choices.len()` a choice, `choices.len()` the user's own answer.
     pub selected: usize,
     pub input: Composer,
     pub opened: Instant,
 }
 
 impl ClarifyCard {
-    pub fn new(id: u64, question: String, choices: Vec<String>, now: Instant) -> Self {
+    pub fn new(id: u64, question: String, choices: Vec<ClarifyChoice>, now: Instant) -> Self {
         ClarifyCard { id, question, choices, selected: 0, input: Composer::new(), opened: now }
+    }
+
+    /// The row of the user's own answer (the last).
+    pub fn other_row(&self) -> usize {
+        self.choices.len()
+    }
+
+    pub fn on_other(&self) -> bool {
+        self.selected >= self.other_row()
+    }
+
+    /// Text pasted into the box goes to the user's own answer.
+    pub fn paste(&mut self, text: &str) {
+        self.selected = self.other_row();
+        self.input.insert(text);
+    }
+
+    /// A click on `row`: a choice answers (once the guard is over), the last row takes typing.
+    pub fn click(&mut self, row: usize, now: Instant) -> Option<Option<String>> {
+        if row > self.other_row() {
+            return None;
+        }
+        self.selected = row;
+        if row == self.other_row() || now.duration_since(self.opened) < GUARD {
+            return None;
+        }
+        self.choices.get(row).map(|c| Some(c.label.clone()))
     }
 
     /// A key: `Some(Some(answer))` answers, `Some(None)` skips the question, None keeps it open.
@@ -132,27 +151,47 @@ impl ClarifyCard {
         if key.code == KeyCode::Esc || key.is_ctrl('c') {
             return Some(None);
         }
+        let last = self.other_row();
         match key.code {
-            KeyCode::Up if !self.choices.is_empty() => {
-                self.selected = self.selected.saturating_sub(1);
+            KeyCode::Up | KeyCode::BackTab => {
+                self.selected = self.selected.min(last).saturating_sub(1);
                 return None;
             }
-            KeyCode::Down if !self.choices.is_empty() => {
-                self.selected = (self.selected + 1).min(self.choices.len() - 1);
+            KeyCode::Down | KeyCode::Tab => {
+                self.selected = (self.selected + 1).min(last);
                 return None;
             }
             KeyCode::Enter => {
                 if now.duration_since(self.opened) < GUARD {
                     return None;
                 }
-                let typed = self.input.text().trim().to_string();
-                if typed.is_empty() {
-                    return self.choices.get(self.selected).map(|c| Some(c.clone()));
+                if !self.on_other() {
+                    return self.choices.get(self.selected).map(|c| Some(c.label.clone()));
                 }
-                return Some(Some(parse_clarify_answer(&typed, &self.choices)));
+                let typed = self.input.text().trim().to_string();
+                return (!typed.is_empty()).then_some(Some(typed));
             }
             _ => {}
         }
+        if self.on_other() {
+            self.input.edit_key(key);
+            return None;
+        }
+        // On a choice: a digit picks that row, any other character starts the user's own answer.
+        let KeyCode::Char(c) = key.code else { return None };
+        if key.mods.ctrl || key.mods.alt {
+            return None;
+        }
+        if let Some(n) = c.to_digit(10).map(|d| d as usize)
+            && (1..=last + 1).contains(&n)
+        {
+            self.selected = n - 1;
+            if self.on_other() || now.duration_since(self.opened) < GUARD {
+                return None;
+            }
+            return Some(Some(self.choices[n - 1].label.clone()));
+        }
+        self.selected = last;
         self.input.edit_key(key);
         None
     }
@@ -225,23 +264,74 @@ mod tests {
         assert_eq!(card.key(Key::plain(KeyCode::Enter), later), Some(Deny));
     }
 
+    fn choices(labels: &[&str]) -> Vec<ClarifyChoice> {
+        labels.iter().map(|l| ClarifyChoice::new(*l)).collect()
+    }
+
     #[test]
-    fn clarify_choices_and_text() {
+    fn clarify_arrows_digits_and_the_own_answer_row() {
         let t0 = Instant::now();
         let later = t0 + GUARD * 2;
-        let choices = vec!["red".to_string(), "blue".to_string()];
-        let mut card = ClarifyCard::new(1, "colour?".into(), choices.clone(), t0);
+        let mut card = ClarifyCard::new(1, "colour?".into(), choices(&["red", "blue"]), t0);
         card.key(Key::plain(KeyCode::Down), later);
         assert_eq!(card.key(Key::plain(KeyCode::Enter), later), Some(Some("blue".into())));
-        let mut card = ClarifyCard::new(1, "colour?".into(), choices.clone(), t0);
-        card.key(Key::ch('1'), later);
-        assert_eq!(card.key(Key::plain(KeyCode::Enter), later), Some(Some("red".into())));
-        let mut card = ClarifyCard::new(1, "name?".into(), vec![], t0);
+        // A digit picks at once.
+        let mut card = ClarifyCard::new(1, "colour?".into(), choices(&["red", "blue"]), t0);
+        assert_eq!(card.key(Key::ch('1'), later), Some(Some("red".into())));
+        // The last digit goes to the own-answer row and waits for words.
+        let mut card = ClarifyCard::new(1, "colour?".into(), choices(&["red", "blue"]), t0);
+        assert_eq!(card.key(Key::ch('3'), later), None);
+        assert!(card.on_other());
         assert_eq!(card.key(Key::plain(KeyCode::Enter), later), None, "nothing typed yet");
-        for c in "Bo".chars() {
+        for c in "green 2".chars() {
             card.key(Key::ch(c), later);
         }
-        assert_eq!(card.key(Key::plain(KeyCode::Enter), later), Some(Some("Bo".into())));
+        assert_eq!(card.key(Key::plain(KeyCode::Enter), later), Some(Some("green 2".into())));
+        // The arrows stop at both ends.
+        let mut card = ClarifyCard::new(1, "colour?".into(), choices(&["red"]), t0);
+        card.key(Key::plain(KeyCode::Up), later);
+        assert_eq!(card.selected, 0);
+        card.key(Key::plain(KeyCode::Down), later);
+        card.key(Key::plain(KeyCode::Down), later);
+        assert!(card.on_other());
         assert_eq!(card.key(Key::plain(KeyCode::Esc), later), Some(None));
+    }
+
+    #[test]
+    fn clarify_typing_on_a_choice_starts_the_own_answer() {
+        let t0 = Instant::now();
+        let later = t0 + GUARD * 2;
+        let mut card = ClarifyCard::new(1, "colour?".into(), choices(&["red", "blue"]), t0);
+        for c in "teal".chars() {
+            card.key(Key::ch(c), later);
+        }
+        assert!(card.on_other());
+        assert_eq!(card.input.text(), "teal");
+        // Going back up keeps the words; Enter there takes the choice.
+        card.key(Key::plain(KeyCode::Up), later);
+        assert_eq!(card.key(Key::plain(KeyCode::Enter), later), Some(Some("blue".into())));
+        // No choices: only the own-answer row.
+        let mut card = ClarifyCard::new(1, "name?".into(), vec![], t0);
+        assert!(card.on_other());
+        assert_eq!(card.key(Key::ch('7'), later), None);
+        assert_eq!(card.key(Key::plain(KeyCode::Enter), later), Some(Some("7".into())));
+    }
+
+    #[test]
+    fn clarify_holds_answers_during_the_guard_and_takes_clicks() {
+        let t0 = Instant::now();
+        let mut card = ClarifyCard::new(1, "colour?".into(), choices(&["red", "blue"]), t0);
+        assert_eq!(card.key(Key::ch('2'), t0), None, "a digit typed for the draft does not answer");
+        assert_eq!(card.selected, 1);
+        assert_eq!(card.key(Key::plain(KeyCode::Enter), t0), None);
+        assert_eq!(card.click(0, t0), None);
+        assert_eq!(card.selected, 0);
+        let later = t0 + GUARD * 2;
+        assert_eq!(card.click(1, later), Some(Some("blue".into())));
+        assert_eq!(card.click(2, later), None, "the own-answer row takes typing");
+        assert!(card.on_other());
+        assert_eq!(card.click(9, later), None);
+        card.paste("magenta");
+        assert_eq!(card.key(Key::plain(KeyCode::Enter), later), Some(Some("magenta".into())));
     }
 }

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clite_agent::Runtime;
-use clite_core::{ApprovalChoice, ApprovalRequest, Approver, EventSink, async_trait};
+use clite_core::{ApprovalChoice, ApprovalRequest, Approver, ClarifyChoice, EventSink, async_trait};
 use crossterm::{cursor, execute, queue, style, terminal};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -75,7 +75,7 @@ impl Approver for TuiApprover {
         }
     }
 
-    async fn clarify(&self, question: String, choices: Vec<String>) -> Option<String> {
+    async fn clarify(&self, question: String, choices: Vec<ClarifyChoice>) -> Option<String> {
         match self.ask(|id| AppInput::Clarify { id, question, choices }).await {
             Ok(Answer::Text(t)) => t,
             _ => None,
@@ -435,6 +435,7 @@ impl Driver {
             w.write_all(SYNC_END.as_bytes())?;
             w.flush()?;
             app.note_metrics(report.metrics);
+            app.note_clarify_rows(std::mem::take(&mut report.clarify_rows));
             app.dirty = false;
             Ok(())
         };

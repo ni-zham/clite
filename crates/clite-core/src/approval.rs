@@ -52,12 +52,52 @@ pub struct ApprovalRequest {
     pub tool_name: String,
 }
 
+/// One suggested answer to a clarifying question: what the user picks, and an optional line
+/// that says what picking it means. The label is the answer the agent reads back.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClarifyChoice {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+impl ClarifyChoice {
+    pub fn new(label: impl Into<String>) -> Self {
+        ClarifyChoice { label: label.into(), description: String::new() }
+    }
+
+    pub fn with_description(label: impl Into<String>, description: impl Into<String>) -> Self {
+        ClarifyChoice { label: label.into(), description: description.into() }
+    }
+
+    /// Just the labels, for surfaces that show no descriptions.
+    pub fn labels(choices: &[ClarifyChoice]) -> Vec<String> {
+        choices.iter().map(|c| c.label.clone()).collect()
+    }
+
+    /// The choice a reply names: its number (1-based) or its label, ignoring case.
+    pub fn pick<'a>(choices: &'a [ClarifyChoice], reply: &str) -> Option<&'a ClarifyChoice> {
+        let t = reply.trim();
+        if let Some(c) = t.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| choices.get(i)) {
+            return Some(c);
+        }
+        choices.iter().find(|c| c.label.trim().eq_ignore_ascii_case(t))
+    }
+}
+
+impl From<&str> for ClarifyChoice {
+    fn from(label: &str) -> Self {
+        ClarifyChoice::new(label)
+    }
+}
+
 /// Asks the user. Implemented by each surface (TUI card, CLI prompt, auto-deny for batch).
 #[async_trait]
 pub trait Approver: Send + Sync {
     async fn approve(&self, request: ApprovalRequest) -> ApprovalChoice;
     /// Ask the user a free-form clarifying question (the `clarify` tool).
-    async fn clarify(&self, question: String, choices: Vec<String>) -> Option<String> {
+    /// The answer is the picked choice's label or the user's own words.
+    async fn clarify(&self, question: String, choices: Vec<ClarifyChoice>) -> Option<String> {
         let _ = (question, choices);
         None
     }
@@ -290,5 +330,22 @@ mod mode_tests {
         assert_eq!(PermissionMode::from_setting("yolo"), PermissionMode::Normal);
         assert_eq!(PermissionMode::parse("bypass"), None);
         assert_eq!(ModeCell::new(PermissionMode::Bypass, false).get(), PermissionMode::Normal);
+    }
+}
+
+#[cfg(test)]
+mod clarify_choice_tests {
+    use super::ClarifyChoice;
+
+    #[test]
+    fn a_reply_picks_by_number_or_label() {
+        let choices =
+            vec![ClarifyChoice::new("main"), ClarifyChoice::with_description("dev", "the work branch")];
+        assert_eq!(ClarifyChoice::pick(&choices, "2").map(|c| c.label.as_str()), Some("dev"));
+        assert_eq!(ClarifyChoice::pick(&choices, " MAIN ").map(|c| c.label.as_str()), Some("main"));
+        assert_eq!(ClarifyChoice::pick(&choices, "3"), None);
+        assert_eq!(ClarifyChoice::pick(&choices, "0"), None);
+        assert_eq!(ClarifyChoice::pick(&choices, "staging"), None);
+        assert_eq!(ClarifyChoice::labels(&choices), vec!["main".to_string(), "dev".to_string()]);
     }
 }

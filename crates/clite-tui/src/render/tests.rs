@@ -42,6 +42,7 @@ fn screen(app: &mut App, w: u16, h: u16) -> Vec<String> {
         let mut report = DrawReport::default();
         term.draw(|f| report = renderer.draw(f, app, &theme)).unwrap();
         app.note_metrics(report.metrics);
+        app.note_clarify_rows(report.clarify_rows);
     }
     let buf = term.backend().buffer().clone();
     (0..h)
@@ -595,4 +596,50 @@ fn slash_output_is_not_framed_as_anyone() {
     assert_eq!(speaker(&system), None);
     assert_eq!(speaker(&ItemKind::User("hi".into())), Some(Speaker::User));
     assert_eq!(speaker(&ItemKind::Error("boom".into())), Some(Speaker::Agent));
+}
+
+#[test]
+fn the_clarify_box_lists_choices_and_a_row_for_ones_own_answer() {
+    use crate::app::Effect;
+    use crate::input::{Mouse, MouseKind};
+    use clite_core::ClarifyChoice;
+    let mut app = app();
+    let t0 = app.now;
+    let choices =
+        vec![ClarifyChoice::with_description("main", "the stable branch"), ClarifyChoice::new("dev")];
+    app.handle(AppInput::Clarify { id: 9, question: "Which branch?".into(), choices }, t0);
+    let rows = screen(&mut app, 70, 24);
+    let find = |needle: &str| {
+        rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{needle}: {rows:#?}"))
+    };
+    let main = find("❯ 1. main");
+    assert_eq!(find("the stable branch"), main + 1, "the description sits under its choice");
+    let dev = find("2. dev");
+    let own = find("3. Type your own answer");
+    assert!(find("1-3 pick") > own);
+    // A click on a row picks it once the guard is over.
+    let later = t0 + Duration::from_secs(1);
+    let fx = app.handle(AppInput::Mouse(Mouse { kind: MouseKind::Press, x: 10, y: dev as u16 }), later);
+    assert_eq!(fx, vec![Effect::AnswerClarify { id: 9, answer: Some("dev".into()) }]);
+    assert!(app.dialogs.is_empty());
+}
+
+#[test]
+fn the_own_answer_row_takes_typing_in_place() {
+    use clite_core::ClarifyChoice;
+    let mut app = app();
+    let t0 = app.now;
+    app.handle(
+        AppInput::Clarify {
+            id: 9,
+            question: "Which branch?".into(),
+            choices: vec![ClarifyChoice::new("main")],
+        },
+        t0,
+    );
+    typ(&mut app, "staging");
+    let rows = screen(&mut app, 70, 24);
+    assert!(rows.iter().any(|r| r.contains("❯ 2. staging")), "{rows:#?}");
+    assert!(rows.iter().any(|r| r.contains("  1. main")), "{rows:#?}");
+    assert!(rows.iter().any(|r| r.contains("enter send")), "{rows:#?}");
 }

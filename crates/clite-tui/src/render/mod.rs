@@ -47,6 +47,8 @@ pub struct DrawReport {
     pub metrics: Metrics,
     pub links: Vec<PlacedLink>,
     pub cursor: Option<(u16, u16)>,
+    /// The clarify box's rows on screen: (screen row, box row).
+    pub clarify_rows: Vec<(u16, usize)>,
 }
 
 #[derive(Debug, Default)]
@@ -107,8 +109,17 @@ impl Renderer {
             };
         let top = area.y;
         place(&status, buf, &mut report.links, top);
-        place(&[footer], buf, &mut report.links, top);
+        let panel_bottom = place(&[footer], buf, &mut report.links, top);
         let composer_top = place(&bottom.rows, buf, &mut report.links, top);
+        // Rows cut off the top of a panel too tall for the screen are not on it.
+        let placed = (panel_bottom - composer_top) as usize;
+        let skipped = bottom.rows.len().saturating_sub(placed);
+        report.clarify_rows = bottom
+            .hits
+            .iter()
+            .filter(|(r, _)| *r >= skipped)
+            .map(|(r, row)| (composer_top + (r - skipped) as u16, *row))
+            .collect();
         if let Some((row, col)) = bottom.cursor {
             let cy = composer_top as usize + row;
             if cy < area.bottom() as usize && col < w {

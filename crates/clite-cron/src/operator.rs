@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use clite_core::approval::{ApprovalChoice, ApprovalRequest, Approver};
+use clite_core::approval::{ApprovalChoice, ApprovalRequest, Approver, ClarifyChoice};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -390,14 +390,14 @@ impl Approver for OperatorChannel {
         if self.ask(&what, &why).await { ApprovalChoice::Once } else { ApprovalChoice::Deny }
     }
 
-    async fn clarify(&self, question: String, choices: Vec<String>) -> Option<String> {
+    async fn clarify(&self, question: String, choices: Vec<ClarifyChoice>) -> Option<String> {
         {
             let mut slot = self.question.lock().unwrap();
             if slot.is_none() {
                 let options = if choices.is_empty() {
                     String::new()
                 } else {
-                    format!(" (options: {})", choices.join(", "))
+                    format!(" (options: {})", ClarifyChoice::labels(&choices).join(", "))
                 };
                 *slot = Some(format!("{question}{options}"));
             }

@@ -256,13 +256,17 @@ pub struct Bottom {
     pub rows: Vec<WLine>,
     /// The caret, relative to the panel's first row.
     pub cursor: Option<(usize, usize)>,
+    /// The clarify box's clickable rows: (panel row, box row).
+    pub hits: Vec<(usize, usize)>,
 }
 
 pub fn bottom_panel(app: &App, w: usize, height: usize, theme: &Theme) -> Bottom {
     if let Some(dialog) = app.dialogs.front() {
         let pending = app.dialogs.len();
         return match dialog {
-            Dialog::Approval(card) => Bottom { rows: approval_rows(card, pending, w, theme), cursor: None },
+            Dialog::Approval(card) => {
+                Bottom { rows: approval_rows(card, pending, w, theme), cursor: None, hits: Vec::new() }
+            }
             Dialog::Clarify(card) => clarify_panel(card, w, theme),
         };
     }
@@ -307,7 +311,7 @@ fn composer_panel(app: &App, w: usize, height: usize, theme: &Theme) -> Bottom {
         }
     }
     rows.push(rule);
-    Bottom { rows, cursor }
+    Bottom { rows, cursor, hits: Vec::new() }
 }
 
 /// Lines inside a rounded box `w` columns wide; `inner` rows must fit `w - 4`.
@@ -430,53 +434,88 @@ fn approval_rows(card: &ApprovalCard, pending: usize, w: usize, theme: &Theme) -
 fn clarify_panel(card: &ClarifyCard, w: usize, theme: &Theme) -> Bottom {
     let inner = w.saturating_sub(4).max(2);
     let mut rows = wrap(&[Seg::new(sanitize(&card.question), theme.strong)], inner, &[], &[], WrapMode::Word);
-    if !card.choices.is_empty() {
-        rows.push(WLine::blank());
-        for (i, c) in card.choices.iter().enumerate() {
-            let sel = i == card.selected && card.input.is_empty();
-            let (p, s) = if sel {
-                (format!("{} ", glyphs::POINTER), theme.selected)
-            } else {
-                ("  ".into(), theme.text)
-            };
-            let first = [Seg::new(p, theme.accent), Seg::new(format!("{}. ", i + 1), theme.muted)];
+    rows.push(WLine::blank());
+    let mut hits = Vec::new();
+    let numbered = !card.choices.is_empty();
+    // "❯ 1. " before each row; the lines under it line up with the label.
+    let lead_w = if numbered { 5 } else { 2 };
+    let indent = Seg::plain(" ".repeat(lead_w));
+    let lead = |row: usize, sel: bool| -> Vec<Seg> {
+        let pointer = if sel { format!("{} ", glyphs::POINTER) } else { "  ".into() };
+        let mut segs = vec![Seg::new(pointer, theme.accent)];
+        if numbered {
+            segs.push(Seg::new(format!("{}. ", row + 1), if sel { theme.accent } else { theme.muted }));
+        }
+        segs
+    };
+    for (i, c) in card.choices.iter().enumerate() {
+        let sel = i == card.selected;
+        let first = rows.len();
+        rows.extend(wrap(
+            &[Seg::new(sanitize(&c.label), if sel { theme.selected } else { theme.text })],
+            inner,
+            &lead(i, sel),
+            std::slice::from_ref(&indent),
+            WrapMode::Word,
+        ));
+        if !c.description.is_empty() {
             rows.extend(wrap(
-                &[Seg::new(sanitize(c), s)],
+                &[Seg::new(sanitize(&c.description), theme.muted)],
                 inner,
-                &first,
-                &[Seg::plain("     ")],
+                std::slice::from_ref(&indent),
+                std::slice::from_ref(&indent),
                 WrapMode::Word,
             ));
         }
+        hits.extend((first..rows.len()).map(|r| (r, i)));
     }
-    rows.push(WLine::blank());
-    let room = inner.saturating_sub(2).max(1);
-    let (lines, (crow, ccol)) = card.input.layout(room);
-    let input_row = rows.len();
-    for (i, line) in lines.iter().enumerate() {
-        let lead =
-            if i == 0 { Seg::new(format!("{} ", glyphs::PROMPT), theme.accent) } else { Seg::plain("  ") };
-        let text = if card.input.is_empty() {
-            Seg::new(
-                if card.choices.is_empty() { "type your answer" } else { "or type an answer" },
-                theme.faint,
-            )
-        } else {
-            Seg::new(line.clone(), theme.text)
-        };
-        rows.push(WLine::from_segs(&[lead, text]));
-    }
-    let hint = if card.choices.is_empty() {
-        "enter send · esc skip"
+    // The last row: the user's own answer, typed in place.
+    let other = card.other_row();
+    let sel = card.on_other();
+    let first = rows.len();
+    let mut cursor = None;
+    if sel || card.choices.is_empty() {
+        let room = inner.saturating_sub(lead_w).max(1);
+        let (lines, (crow, ccol)) = card.input.layout(room);
+        for (i, line) in lines.iter().enumerate() {
+            let mut segs = if i == 0 { lead(other, true) } else { vec![indent.clone()] };
+            if card.input.is_empty() {
+                segs.push(Seg::new("Type your answer", theme.faint));
+            } else {
+                segs.push(Seg::new(line.clone(), theme.text));
+            }
+            rows.push(WLine::from_segs(&segs));
+        }
+        let col = if card.input.is_empty() { 0 } else { ccol };
+        // +1 for the top border, +2 for the left border and its space.
+        cursor = Some((1 + first + crow, 2 + lead_w + col));
     } else {
-        "↑↓ choose · enter send · esc skip"
+        let mut segs = lead(other, false);
+        if card.input.is_empty() {
+            segs.push(Seg::new("Type your own answer", theme.muted));
+        } else {
+            segs.push(Seg::new(
+                truncate(&card.input.text().replace('\n', " "), inner.saturating_sub(lead_w)),
+                theme.text,
+            ));
+        }
+        rows.push(clip(segs, inner));
+    }
+    hits.extend((first..rows.len()).map(|r| (r, other)));
+    rows.push(WLine::blank());
+    let hint = if !numbered {
+        "enter send · esc skip".to_string()
+    } else if sel {
+        "↑↓ choose · enter send · esc skip".to_string()
+    } else {
+        format!("↑↓ choose · enter or 1-{} pick · type to answer · esc skip", other + 1)
     };
     rows.push(clip(vec![Seg::new(hint, theme.faint)], inner));
     let title =
         vec![Seg::new("? ", theme.accent), Seg::new("Question", theme.accent.add_modifier(Modifier::BOLD))];
-    // +1 for the top border, +2 for the left border and its space.
-    let cursor = Some((1 + input_row + crow, 2 + 2 + if card.input.is_empty() { 0 } else { ccol }));
-    Bottom { rows: boxed(rows, w, title, theme.accent_dim), cursor }
+    // The box's top border comes first.
+    let hits = hits.into_iter().map(|(r, row)| (r + 1, row)).collect();
+    Bottom { rows: boxed(rows, w, title, theme.accent_dim), cursor, hits }
 }
 
 fn picker_panel(picker: &Picker, w: usize, height: usize, theme: &Theme) -> Bottom {
@@ -526,7 +565,7 @@ fn picker_panel(picker: &Picker, w: usize, height: usize, theme: &Theme) -> Bott
     rows.push(clip(vec![Seg::new("↑↓ move · enter pick · esc close", theme.faint)], inner));
     let title = vec![Seg::new(picker.title.clone(), theme.accent.add_modifier(Modifier::BOLD))];
     let cursor = Some((1 + filter_row, 2 + 7 + width(&picker.filter)));
-    Bottom { rows: boxed(rows, w, title, theme.accent_dim), cursor }
+    Bottom { rows: boxed(rows, w, title, theme.accent_dim), cursor, hits: Vec::new() }
 }
 
 /// The help overlay: keys, then commands.
