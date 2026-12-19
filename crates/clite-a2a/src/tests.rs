@@ -1,0 +1,648 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use clite_core::{Config, Paths, PermissionMode};
+
+use crate::client::{Client, ClientError};
+use crate::config::{AgentsConfig, Network};
+use crate::net::{self, Cidr};
+use crate::server::{InboundJob, InboundRunner, Progress, RunOutcome, RunState, Server};
+use crate::store::{OutboundRecord, OutboundStore, TokenStore};
+use crate::trace::{ROUTE_EXTENSION, TRACE_EXTENSION, Trace};
+use crate::types::{CardSummary, Message, Part, Role, SendResult, Task, TaskState};
+
+// ── types ────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn parts_are_read_in_both_shapes() {
+    let v1 = Part::from_value(&json!({"text": "hi"}));
+    assert_eq!(v1.text.as_deref(), Some("hi"));
+    let legacy = Part::from_value(
+        &json!({"kind": "file", "file": {"bytes": "aGk=", "name": "a.txt", "mimeType": "text/plain"}}),
+    );
+    assert_eq!(legacy.raw.as_deref(), Some("aGk="));
+    assert_eq!(legacy.filename.as_deref(), Some("a.txt"));
+    assert_eq!(legacy.media_type.as_deref(), Some("text/plain"));
+    let data = Part::from_value(&json!({"kind": "data", "data": {"a": 1}}));
+    assert_eq!(data.data, Some(json!({"a": 1})));
+}
+
+#[test]
+fn task_states_read_every_spelling() {
+    assert_eq!(TaskState::parse("TASK_STATE_INPUT_REQUIRED"), TaskState::InputRequired);
+    assert_eq!(TaskState::parse("input-required"), TaskState::InputRequired);
+    assert_eq!(TaskState::parse("completed"), TaskState::Completed);
+    assert_eq!(TaskState::parse("cancelled"), TaskState::Canceled);
+    assert_eq!(serde_json::to_value(TaskState::Working).unwrap(), json!("TASK_STATE_WORKING"));
+    assert!(TaskState::Rejected.is_terminal());
+    assert!(!TaskState::InputRequired.is_terminal());
+}
+
+#[test]
+fn roles_go_out_in_v1_and_come_in_either_way() {
+    assert_eq!(serde_json::to_value(Role::Agent).unwrap(), json!("ROLE_AGENT"));
+    let m: Message = serde_json::from_value(
+        json!({"messageId": "1", "role": "user", "parts": [{"kind": "text", "text": "x"}]}),
+    )
+    .unwrap();
+    assert_eq!(m.role, Role::User);
+    assert_eq!(m.text(), "x");
+}
+
+#[test]
+fn send_results_in_v1_and_legacy_shapes() {
+    let task = json!({"id": "t", "contextId": "c", "status": {"state": "TASK_STATE_COMPLETED"}});
+    assert!(matches!(SendResult::from_value(&json!({"task": task})), Ok(SendResult::Task(_))));
+    let mut legacy = task.clone();
+    legacy["kind"] = json!("task");
+    assert!(matches!(SendResult::from_value(&legacy), Ok(SendResult::Task(_))));
+    let message = json!({"messageId": "m", "role": "ROLE_AGENT", "parts": [{"text": "hello"}]});
+    match SendResult::from_value(&json!({"message": message})) {
+        Ok(SendResult::Message(m)) => assert_eq!(m.text(), "hello"),
+        other => panic!("{other:?}"),
+    }
+    assert!(SendResult::from_value(&json!({"nope": 1})).is_err());
+}
+
+#[test]
+fn card_summary_reads_v1_and_legacy_cards() {
+    let v1 = json!({"name": "Hermes", "supportedInterfaces": [{"url": "http://10.0.0.2:9900"}],
+                    "capabilities": {"streaming": true}, "skills": [{"id": "r", "name": "research"}]});
+    let s = CardSummary::from_value(&v1);
+    assert_eq!(s.url, "http://10.0.0.2:9900");
+    assert!(s.streaming);
+    assert_eq!(s.skills, vec!["research"]);
+    let legacy = CardSummary::from_value(&json!({"name": "x", "url": "http://a"}));
+    assert_eq!(legacy.url, "http://a");
+}
+
+// ── config ───────────────────────────────────────────────────────────────────────────────
+
+fn cfg(value: Value) -> Result<AgentsConfig, String> {
+    AgentsConfig::from_value(&value)
+}
+
+#[test]
+fn absent_section_is_off() {
+    let c = AgentsConfig::from_config(&Config::default()).unwrap();
+    assert!(!c.enabled);
+    assert!(!c.active());
+    assert!(c.policies.contains_key("penuh") && c.policies.contains_key("tamu"));
+}
+
+#[test]
+fn listeners_need_a_tunnel_address_and_sources() {
+    let wg_without_sources = cfg(json!({"listen": [{"network": "wireguard", "address": "10.66.0.4"}]}));
+    assert!(wg_without_sources.unwrap_err().contains("allow_sources is required"));
+    let everywhere =
+        cfg(json!({"listen": [{"network": "other", "address": "0.0.0.0", "allow_sources": ["10.0.0.0/8"]}]}));
+    assert!(everywhere.unwrap_err().contains("listens everywhere"));
+    let public =
+        cfg(json!({"listen": [{"network": "other", "address": "8.8.8.8", "allow_sources": ["10.0.0.0/8"]}]}));
+    assert!(public.unwrap_err().contains("public"));
+    let allowed = cfg(
+        json!({"allow_public": true, "listen": [{"network": "other", "address": "8.8.8.8", "allow_sources": ["10.0.0.0/8"]}]}),
+    );
+    assert!(allowed.is_ok());
+    let ts = cfg(json!({"listen": [{"network": "tailscale"}]})).unwrap();
+    assert_eq!(ts.listen[0].address, "auto");
+    assert_eq!(ts.listen[0].port, 9910);
+    assert_eq!(ts.listen[0].allow_sources.len(), 2);
+    let auto_wg = cfg(
+        json!({"listen": [{"network": "wireguard", "address": "auto", "allow_sources": ["10.0.0.0/24"]}]}),
+    );
+    assert!(auto_wg.unwrap_err().contains("auto works only"));
+    let local = cfg(json!({"listen": [{"network": "local"}]})).unwrap();
+    assert_eq!(local.listen[0].address, "127.0.0.1");
+}
+
+#[test]
+fn peers_are_checked() {
+    let token_in_config = cfg(json!({"peers": {"h": {"addresses": ["http://10.0.0.2:9900"], "token": "x"}}}));
+    assert!(token_in_config.unwrap_err().contains("token is not read"));
+    let bad_url = cfg(json!({"peers": {"h": {"addresses": ["10.0.0.2:9900"]}}}));
+    assert!(bad_url.unwrap_err().contains("http://"));
+    let no_address = cfg(json!({"peers": {"h": {}}}));
+    assert!(no_address.unwrap_err().contains("give addresses"));
+    let unknown_hub = cfg(json!({"peers": {"h": {"via": "nexa"}}}));
+    assert!(unknown_hub.unwrap_err().contains("not a known peer"));
+    let unknown_policy = cfg(json!({"peers": {"h": {"addresses": ["http://a"], "policy": "x"}}}));
+    assert!(unknown_policy.unwrap_err().contains("policy 'x'"));
+    let ok = cfg(json!({"enabled": true, "peers": {
+        "nexa": {"addresses": ["http://10.0.0.10:9920/"]},
+        "hermes": {"via": "nexa", "expect_source": "10.0.0.2"},
+    }}))
+    .unwrap();
+    assert!(ok.active());
+    assert_eq!(ok.peers["nexa"].addresses, vec!["http://10.0.0.10:9920"]);
+    assert_eq!(ok.peers["hermes"].token_env, "A2A_TOKEN_HERMES");
+    assert_eq!(ok.peers["hermes"].policy, "penuh");
+    let chain =
+        cfg(json!({"peers": {"a": {"addresses": ["http://a"]}, "b": {"via": "a"}, "c": {"via": "b"}}}));
+    assert!(chain.unwrap_err().contains("itself reached through"));
+}
+
+#[test]
+fn policies_never_allow_bypass() {
+    let bypass = cfg(json!({"policies": {"x": {"max_mode": "bypass"}}}));
+    assert!(bypass.unwrap_err().contains("never allowed"));
+    let all = cfg(json!({"policies": {"x": {"toolsets": "all", "max_mode": "plan", "may_forward": true}}}))
+        .unwrap();
+    assert_eq!(all.policies["x"].toolsets, None);
+    assert_eq!(all.policies["x"].max_mode, PermissionMode::Plan);
+    let some = cfg(json!({"policies": {"x": {"toolsets": ["web", "file"]}}})).unwrap();
+    assert_eq!(some.policies["x"].toolsets, Some(vec!["web".to_string(), "file".to_string()]));
+    assert!(!some.policies["x"].may_forward);
+}
+
+// ── net ──────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn address_ranges() {
+    let wg = Cidr::parse("10.66.0.0/24").unwrap();
+    assert!(wg.contains(&"10.66.0.9".parse().unwrap()));
+    assert!(!wg.contains(&"10.66.1.9".parse().unwrap()));
+    assert!(wg.contains(&"::ffff:10.66.0.9".parse().unwrap()), "IPv4-mapped IPv6 counts as IPv4");
+    let ts6 = Cidr::parse("fd7a:115c:a1e0::/48").unwrap();
+    assert!(ts6.contains(&"fd7a:115c:a1e0:ab12::1".parse().unwrap()));
+    assert!(!ts6.contains(&"10.0.0.1".parse().unwrap()));
+    let one = Cidr::parse("10.0.0.2").unwrap();
+    assert_eq!(one.prefix, 32);
+    assert!(Cidr::parse("10.0.0.0/33").is_err());
+    assert!(Cidr::parse("nope").is_err());
+    let any = Cidr::parse("0.0.0.0/0").unwrap();
+    assert!(any.contains(&"1.2.3.4".parse().unwrap()));
+}
+
+#[test]
+fn public_addresses() {
+    for private in
+        ["10.1.2.3", "192.168.1.1", "100.100.1.1", "127.0.0.1", "fd7a:115c:a1e0::1", "fe80::1", "::1"]
+    {
+        assert!(!net::is_public(&private.parse().unwrap()), "{private}");
+    }
+    for public in ["8.8.8.8", "100.128.0.1", "2001:4860::8888"] {
+        assert!(net::is_public(&public.parse().unwrap()), "{public}");
+    }
+}
+
+#[test]
+fn tailscale_outputs() {
+    let whois = r#"{"Node": {"Name": "hermes-riset.tail1234.ts.net.", "ComputedName": "hermes-riset",
+                    "Tags": ["tag:agent"]}, "UserProfile": {}}"#;
+    let who = net::parse_whois(whois).unwrap();
+    assert_eq!(who.node, "hermes-riset");
+    assert_eq!(who.tags, vec!["tag:agent"]);
+    assert!(net::parse_whois("{}").is_err());
+    let status = r#"{"Self": {}, "Peer": {
+        "k1": {"DNSName": "hermes-riset.tail1234.ts.net.", "HostName": "h", "TailscaleIPs": ["100.64.0.5"], "Tags": ["tag:agent"], "Online": true},
+        "k2": {"DNSName": "laptop.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.9"], "Online": true}
+    }}"#;
+    let found = net::parse_status(status, "tag:agent").unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].node, "hermes-riset");
+    assert_eq!(found[0].dns_name, "hermes-riset.tail1234.ts.net");
+    assert_eq!(found[0].addresses, vec!["100.64.0.5"]);
+    assert!(found[0].online);
+}
+
+// ── trace ────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn hops_loops_and_deadlines() {
+    let origin = Trace::origin("clite", 3);
+    assert!(origin.admit("hermes").is_ok());
+    let at_hermes = origin.next("clite");
+    assert_eq!(at_hermes.hop, 1);
+    let at_nexa = at_hermes.next("hermes");
+    assert_eq!(at_nexa.path, vec!["clite", "hermes"]);
+    assert!(at_nexa.admit("clite").unwrap_err().contains("loop"));
+    let spent = at_nexa.next("nexa");
+    assert!(spent.admit("other").unwrap_err().contains("out of hops"));
+    let mut late = Trace::origin("clite", 4);
+    late.deadline = Some("2000-01-01T00:00:00Z".into());
+    assert!(late.admit("hermes").unwrap_err().contains("deadline"));
+}
+
+#[test]
+fn incoming_trace_is_capped_by_the_local_limit() {
+    let metadata = json!({TRACE_EXTENSION: {"trace_id": "x", "hop": 1, "max_hops": 10, "path": ["a"]}});
+    let t = Trace::from_metadata(Some(&metadata), "a", 4);
+    assert_eq!(t.max_hops, 4);
+    let fresh = Trace::from_metadata(None, "hermes", 4);
+    assert_eq!(fresh.hop, 1);
+    assert_eq!(fresh.path, vec!["hermes"]);
+}
+
+// ── store ────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn tokens_are_kept_as_hashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TokenStore::at(dir.path());
+    let token = store.create("hermes").unwrap();
+    assert!(token.starts_with("clite_a2a_"));
+    let raw = std::fs::read_to_string(dir.path().join("tokens.json")).unwrap();
+    assert!(!raw.contains(&token));
+    assert_eq!(store.verify(&token).as_deref(), Some("hermes"));
+    assert_eq!(store.verify("clite_a2a_wrong"), None);
+    let second = store.create("hermes").unwrap();
+    assert_eq!(store.verify(&token), None, "a new token replaces the old one");
+    assert_eq!(store.verify(&second).as_deref(), Some("hermes"));
+    assert!(store.revoke("hermes").unwrap());
+    assert!(!store.revoke("hermes").unwrap());
+    assert_eq!(store.verify(&second), None);
+}
+
+#[test]
+fn outbound_records_update_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = OutboundStore::at(dir.path());
+    let record = OutboundRecord {
+        task_id: "t1".into(),
+        context_id: "c1".into(),
+        peer: "hermes".into(),
+        summary: "riset".into(),
+        state: "working".into(),
+        created_at: 0.0,
+        updated_at: 0.0,
+        session_id: String::new(),
+    };
+    store.upsert(record.clone()).unwrap();
+    store.upsert(OutboundRecord { state: "completed".into(), ..record }).unwrap();
+    let list = store.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].state, "completed");
+    assert!(list[0].created_at > 0.0);
+}
+
+// ── client and server together ───────────────────────────────────────────────────────────
+
+/// Answers with what it was asked; asks a question when the message says "ask"; waits for
+/// cancellation when it says "hang".
+struct FakeRunner {
+    runs: AtomicUsize,
+}
+
+#[async_trait]
+impl InboundRunner for FakeRunner {
+    async fn run(&self, job: InboundJob, progress: Progress, cancel: CancellationToken) -> RunOutcome {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        progress.report("thinking");
+        let message = job
+            .prompt
+            .lines()
+            .skip_while(|l| !l.contains("AGENT MESSAGE (untrusted)"))
+            .nth(1)
+            .unwrap_or("")
+            .to_string();
+        if message.contains("hang") {
+            cancel.cancelled().await;
+            return RunOutcome { state: RunState::Failed, text: "stopped".into(), session_id: None };
+        }
+        if job.resume_session.as_deref() == Some("s1") {
+            return RunOutcome {
+                state: RunState::Completed,
+                text: format!("done for {message}"),
+                session_id: Some("s1".into()),
+            };
+        }
+        if message.contains("ask") {
+            return RunOutcome {
+                state: RunState::InputRequired,
+                text: "which city?".into(),
+                session_id: Some("s1".into()),
+            };
+        }
+        RunOutcome {
+            state: RunState::Completed,
+            text: format!("echo: {message}"),
+            session_id: Some("s0".into()),
+        }
+    }
+}
+
+struct Harness {
+    dir: tempfile::TempDir,
+    server: Server,
+    url: String,
+    token: String,
+    runner: Arc<FakeRunner>,
+}
+
+async fn harness(extra: Value) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::at(dir.path());
+    let mut section = json!({
+        "enabled": true,
+        "self": {"id": "clite"},
+        "listen": [{"network": "local"}],
+        "limits": {"blocking_wait": 5, "max_concurrent": 2},
+        "peers": {"hermes": {"addresses": ["http://127.0.0.1:1"]}},
+    });
+    if let (Value::Object(base), Value::Object(more)) = (&mut section, extra) {
+        for (k, v) in more {
+            base.insert(k, v);
+        }
+    }
+    let config = AgentsConfig::from_value(&section).unwrap();
+    let token = TokenStore::for_home(&paths).create("hermes").unwrap();
+    let runner = Arc::new(FakeRunner { runs: AtomicUsize::new(0) });
+    let server = Server::new(config.clone(), paths, runner.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    let app = server.router(&config.listen[0], url.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+    });
+    Harness { dir, server, url, token, runner }
+}
+
+fn client(h: &Harness) -> Client {
+    Client::direct("hermes", vec![h.url.clone()], Some(h.token.clone()), Duration::from_secs(10))
+}
+
+fn text_message(text: &str) -> Message {
+    Message::new(Role::User, vec![Part::text(text)])
+}
+
+fn task_of(result: SendResult) -> Task {
+    match result {
+        SendResult::Task(t) => t,
+        SendResult::Message(m) => panic!("expected a task, got message {m:?}"),
+    }
+}
+
+fn origin() -> Trace {
+    Trace::origin("hermes", 4)
+}
+
+#[tokio::test]
+async fn a_task_runs_to_completion() {
+    let h = harness(json!({})).await;
+    let c = client(&h);
+    let (card, from) = c.fetch_card().await.unwrap();
+    assert_eq!(from, h.url);
+    assert_eq!(CardSummary::from_value(&card).name, "C-lite");
+    let task = task_of(c.send_message(text_message("hello there"), &origin(), false).await.unwrap());
+    assert_eq!(task.status.state, TaskState::Completed);
+    assert_eq!(task.result_text(), "echo: hello there");
+    let again = c.get_task(&task.id).await.unwrap();
+    assert_eq!(again.status.state, TaskState::Completed);
+}
+
+#[tokio::test]
+async fn a_wrong_token_is_refused() {
+    let h = harness(json!({})).await;
+    let c =
+        Client::direct("hermes", vec![h.url.clone()], Some("clite_a2a_wrong".into()), Duration::from_secs(5));
+    let err = c.send_message(text_message("x"), &origin(), false).await.unwrap_err();
+    assert!(matches!(err, ClientError::Auth(_)), "{err:?}");
+    let none = Client::direct("hermes", vec![h.url.clone()], None, Duration::from_secs(5));
+    assert!(matches!(none.get_task("x").await.unwrap_err(), ClientError::Auth(_)));
+    assert_eq!(h.runner.runs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn sources_outside_the_listener_range_are_refused() {
+    let h = harness(json!({"listen": [{"network": "local", "allow_sources": ["127.0.0.2/32"]}]})).await;
+    let err = client(&h).get_task("x").await.unwrap_err();
+    assert!(matches!(err, ClientError::Auth(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_token_from_the_wrong_address_is_refused() {
+    let h = harness(
+        json!({"peers": {"hermes": {"addresses": ["http://127.0.0.1:1"], "expect_source": "10.66.0.2"}}}),
+    )
+    .await;
+    let err = client(&h).get_task("x").await.unwrap_err();
+    assert!(matches!(err, ClientError::Auth(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn loops_and_spent_hops_are_rejected() {
+    let h = harness(json!({})).await;
+    let c = client(&h);
+    let mut looped = Trace::origin("clite", 4);
+    looped.path.push("hermes".into());
+    let task = task_of(c.send_message(text_message("x"), &looped, false).await.unwrap());
+    assert_eq!(task.status.state, TaskState::Rejected);
+    assert!(task.result_text().contains("loop"));
+    let mut spent = Trace::origin("a", 2);
+    spent.hop = 2;
+    let task = task_of(c.send_message(text_message("x"), &spent, false).await.unwrap());
+    assert_eq!(task.status.state, TaskState::Rejected);
+    assert!(task.result_text().contains("out of hops"));
+    assert_eq!(h.runner.runs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn clite_is_not_a_hub() {
+    let h = harness(json!({})).await;
+    let mut message = text_message("x");
+    message.metadata_mut().insert(ROUTE_EXTENSION.into(), json!({"target": "ncus"}));
+    let task = task_of(client(&h).send_message(message, &origin(), false).await.unwrap());
+    assert_eq!(task.status.state, TaskState::Rejected);
+    assert!(task.result_text().contains("not a hub"));
+}
+
+#[tokio::test]
+async fn a_question_pauses_the_task_until_answered() {
+    let h = harness(json!({})).await;
+    let c = client(&h);
+    let task = task_of(c.send_message(text_message("ask me"), &origin(), false).await.unwrap());
+    assert_eq!(task.status.state, TaskState::InputRequired);
+    assert_eq!(task.result_text(), "which city?");
+    let mut answer = text_message("Jakarta");
+    answer.task_id = Some(task.id.clone());
+    let done = task_of(c.send_message(answer, &origin(), false).await.unwrap());
+    assert_eq!(done.id, task.id);
+    assert_eq!(done.status.state, TaskState::Completed);
+    assert_eq!(done.result_text(), "done for Jakarta");
+}
+
+#[tokio::test]
+async fn a_finished_task_takes_no_more_messages() {
+    let h = harness(json!({})).await;
+    let c = client(&h);
+    let task = task_of(c.send_message(text_message("hi"), &origin(), false).await.unwrap());
+    let mut more = text_message("more");
+    more.task_id = Some(task.id.clone());
+    let err = c.send_message(more, &origin(), false).await.unwrap_err();
+    assert!(matches!(err, ClientError::Rpc { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn cancel_stops_a_running_task() {
+    let h = harness(json!({})).await;
+    let c = client(&h);
+    let task = task_of(c.send_message(text_message("hang"), &origin(), true).await.unwrap());
+    assert_eq!(task.status.state, TaskState::Working);
+    let canceled = c.cancel_task(&task.id).await.unwrap();
+    assert_eq!(canceled.status.state, TaskState::Canceled);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.server.task(&task.id).unwrap().status.state, TaskState::Canceled);
+    let err = c.cancel_task(&task.id).await.unwrap_err();
+    assert!(matches!(err, ClientError::Rpc { code: -32002, .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_resent_message_does_not_run_twice() {
+    let h = harness(json!({})).await;
+    let c = client(&h);
+    let message = text_message("once");
+    let first = task_of(c.send_message(message.clone(), &origin(), false).await.unwrap());
+    let second = task_of(c.send_message(message, &origin(), false).await.unwrap());
+    assert_eq!(first.id, second.id);
+    assert_eq!(h.runner.runs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn too_many_tasks_at_once_are_rejected() {
+    let h = harness(json!({"limits": {"max_concurrent": 1, "blocking_wait": 5}})).await;
+    let c = client(&h);
+    let first = task_of(c.send_message(text_message("hang"), &origin(), true).await.unwrap());
+    let second = task_of(c.send_message(text_message("hi"), &origin(), false).await.unwrap());
+    assert_eq!(second.status.state, TaskState::Rejected);
+    assert!(second.result_text().contains("busy"));
+    c.cancel_task(&first.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_next_address_is_tried_when_one_is_down() {
+    let h = harness(json!({})).await;
+    // Port 1 on loopback refuses connections: the first address is "down".
+    let c = Client::direct(
+        "hermes",
+        vec!["http://127.0.0.1:1".into(), h.url.clone()],
+        Some(h.token.clone()),
+        Duration::from_secs(5),
+    );
+    let task = task_of(c.send_message(text_message("fallback"), &origin(), false).await.unwrap());
+    assert_eq!(task.status.state, TaskState::Completed);
+    let dead = Client::direct(
+        "hermes",
+        vec!["http://127.0.0.1:1".into()],
+        Some(h.token.clone()),
+        Duration::from_secs(2),
+    );
+    assert!(matches!(dead.get_task("x").await.unwrap_err(), ClientError::Unreachable(_)));
+}
+
+#[tokio::test]
+async fn legacy_method_names_get_legacy_replies() {
+    let h = harness(json!({})).await;
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": {
+        "message": {"kind": "message", "messageId": "m1", "role": "user", "parts": [{"kind": "text", "text": "old peer"}]}
+    }});
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let reply: Value =
+        http.post(&h.url).bearer_auth(&h.token).json(&body).send().await.unwrap().json().await.unwrap();
+    assert_eq!(reply["result"]["kind"], "task");
+    assert_eq!(reply["result"]["status"]["state"], "TASK_STATE_COMPLETED");
+    let unknown: Value = http
+        .post(&h.url)
+        .bearer_auth(&h.token)
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "Nope", "params": {}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unknown["error"]["code"], -32601);
+}
+
+#[tokio::test]
+async fn streaming_ends_with_the_result() {
+    let h = harness(json!({})).await;
+    let body = json!({"jsonrpc": "2.0", "id": 7, "method": "SendStreamingMessage", "params": {
+        "message": {"messageId": "s1", "role": "ROLE_USER", "parts": [{"text": "stream me"}]}
+    }});
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let response = http.post(&h.url).bearer_auth(&h.token).json(&body).send().await.unwrap();
+    assert!(response.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+    let text = tokio::time::timeout(Duration::from_secs(10), response.text()).await.unwrap().unwrap();
+    let events: Vec<Value> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: ").or_else(|| l.strip_prefix("data:")))
+        .map(|d| serde_json::from_str(d.trim()).unwrap())
+        .collect();
+    assert!(events.first().unwrap()["result"].get("task").is_some());
+    assert!(
+        events
+            .iter()
+            .any(|e| e["result"]["artifactUpdate"]["artifact"]["parts"][0]["text"] == "echo: stream me"),
+        "{events:?}"
+    );
+    let last = events.last().unwrap();
+    assert_eq!(last["result"]["statusUpdate"]["status"]["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(last["result"]["statusUpdate"]["final"], true);
+}
+
+#[tokio::test]
+async fn attachments_are_kept_and_limited() {
+    let h = harness(json!({"limits": {"max_attachment_mb": 0.0001, "blocking_wait": 5}})).await;
+    let c = client(&h);
+    let small = Message::new(
+        Role::User,
+        vec![Part::text("see file"), Part::file("aGVsbG8=".into(), "../../etc/x.txt", "text/plain")],
+    );
+    let task = task_of(c.send_message(small, &origin(), false).await.unwrap());
+    assert_eq!(task.status.state, TaskState::Completed);
+    let inbox = crate::store::dir(&Paths::at(h.dir.path())).join("inbox").join(&task.id);
+    assert_eq!(std::fs::read_to_string(inbox.join("x.txt")).unwrap(), "hello");
+    let big =
+        Message::new(Role::User, vec![Part::file("A".repeat(400), "big.bin", "application/octet-stream")]);
+    let task = task_of(c.send_message(big, &origin(), false).await.unwrap());
+    assert_eq!(task.status.state, TaskState::Rejected);
+    assert!(task.result_text().contains("larger than"));
+}
+
+#[tokio::test]
+async fn a_peer_via_a_hub_is_sent_to_the_hub_with_a_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::at(dir.path());
+    let config = AgentsConfig::from_value(&json!({"enabled": true, "peers": {
+        "nexa": {"addresses": ["http://10.0.0.10:9920"], "token_env": "NEXA_TOKEN"},
+        "ncus": {"via": "nexa"},
+    }}))
+    .unwrap();
+    std::fs::write(paths.env_file(), "NEXA_TOKEN=secret-nexa\n").unwrap();
+    let c = Client::for_peer(&config, &paths, "ncus").unwrap();
+    assert_eq!(c.contact, "nexa");
+    assert_eq!(c.addresses, vec!["http://10.0.0.10:9920"]);
+    assert_eq!(c.route_target.as_deref(), Some("ncus"));
+    assert!(c.has_token());
+    assert!(matches!(Client::for_peer(&config, &paths, "nobody"), Err(ClientError::Config(_))));
+}
+
+#[test]
+fn the_task_prompt_fences_the_message() {
+    let trace = Trace {
+        trace_id: "t".into(),
+        hop: 2,
+        max_hops: 4,
+        path: vec!["nexa".into(), "hermes".into()],
+        deadline: None,
+    };
+    let prompt = crate::server::task_prompt("hermes", &trace, "do X", &["- /tmp/a".into()], &["{}".into()]);
+    assert!(prompt.contains("not from your user"));
+    assert!(prompt.contains("<<<AGENT MESSAGE (untrusted)>>>\ndo X\n<<<END AGENT MESSAGE>>>"));
+    assert!(prompt.contains("nexa -> hermes"));
+    assert!(prompt.contains("- /tmp/a"));
+}
+
+#[test]
+fn listener_networks_parse() {
+    assert_eq!(Network::parse("WG").unwrap(), Network::WireGuard);
+    assert!(Network::parse("zerotier").is_err());
+}

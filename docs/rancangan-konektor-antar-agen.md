@@ -1,8 +1,18 @@
 # Rancangan: konektor antar-agen
 
-Status: **rancangan**, belum ada kode. Dokumen ini menjawab satu pertanyaan: bagaimana C-lite
+Status: **sedang dibangun** sebagai fitur pelengkap, mati secara bawaan (`agents.enabled: false`).
+Lihat [Status pembangunan](#status-pembangunan). Dokumen ini menjawab satu pertanyaan: bagaimana C-lite
 bicara dengan agen lain (Hermes, agen buatan sendiri, hub Nexa nanti) di atas WireGuard maupun
 Tailscale, sehingga jalur langsung dan jalur lewat Nexa sama-sama jalan tanpa ubahan di C-lite.
+
+## Status pembangunan
+
+| Fase | Isi | Status |
+| --- | --- | --- |
+| 1 | Crate `clite-a2a`: tipe A2A, config `agents`, jejak hop, token per agen, klien dengan alamat cadangan, server JSON-RPC + SSE | Selesai |
+| 2 | Tool `agent_list`, `agent_send`, `agent_task`, `agent_cancel` | Belum |
+| 3 | Runner tugas masuk (sesi agent, izin lewat operator), `clite-rust agents ...`, server di gateway | Belum |
+| 4 | Jaringan: WhoIs dan penemuan Tailscale di CLI, pemeriksaan config, `agents doctor` | Belum |
 
 ## Ringkasan keputusan
 
