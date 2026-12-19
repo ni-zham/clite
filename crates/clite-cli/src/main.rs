@@ -94,6 +94,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
     if let Err(e) = paths.ensure() {
         eprintln!("clite-rust: could not create {}: {e}", paths.home.display());
     }
+    let busy_switched = clite_core::config::migrate_busy_input_mode(&paths.home, &paths.config_file());
     let config = Config::load(&paths.config_file());
     setup_logging(&paths, config.as_ref().ok());
     tracing::info!(
@@ -101,6 +102,11 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         clite_core::VERSION,
         std::env::args().skip(1).collect::<Vec<_>>()
     );
+    if busy_switched {
+        tracing::info!(
+            "display.busy_input_mode was interrupt; switched to queue once (set it again to keep it)"
+        );
+    }
 
     match cli.command {
         Some(Command::Doctor) => return Ok(commands::doctor(&paths, config.as_ref(), &global)),

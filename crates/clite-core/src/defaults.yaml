@@ -63,7 +63,7 @@ display:
   streaming: true
   show_reasoning: false
   tool_progress: all
-  busy_input_mode: queue   # interrupt | queue
+  busy_input_mode: queue   # queue (default) | interrupt | steer | reject
 memory:
   memory_enabled: true
   user_profile_enabled: true

@@ -66,7 +66,8 @@ pub fn parse_approval(text: &str) -> Option<ApprovalChoice> {
     approval_word(word.trim_end_matches(['.', ',', ';', ':', '!', '?']))
 }
 
-/// What a line that arrives during a turn does (`display.busy_input_mode`).
+/// What a line that arrives during a turn does (`display.busy_input_mode`, `queue` unless
+/// another mode is chosen).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BusyMode {
     Interrupt,
@@ -81,7 +82,8 @@ impl BusyMode {
             "queue" => BusyMode::Queue,
             "steer" => BusyMode::Steer,
             "reject" => BusyMode::Reject,
-            _ => BusyMode::Interrupt,
+            "interrupt" => BusyMode::Interrupt,
+            _ => BusyMode::Queue,
         }
     }
 }
