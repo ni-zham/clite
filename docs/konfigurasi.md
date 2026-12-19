@@ -89,6 +89,9 @@ Nama provider bawaan dan status kredensialnya: `clite-rust providers`.
 | `display.show_reasoning` | `false` | Tampilkan reasoning model bila ada |
 | `display.tool_progress` | `all` | Seberapa banyak progres tool ditampilkan |
 | `display.busy_input_mode` | `queue` | Pesan saat agent sibuk: `queue` atau `interrupt` |
+| `display.busy_ack` | `true` | Dengan `queue`: pesan yang masuk antrean langsung dibalas singkat (10 variasi, dipilih acak sesuai apakah pesan itu tambahan atau topik baru) |
+| `display.operator_titles` | `[Bos]` | Sebutan untuk user di balasan itu, dipilih acak, misalnya `[Bos, Tuan, Baginda, Yang Mulia]` |
+| `display.busy_ack_language` | `auto` | Bahasa balasan: `auto` (ikut pesan), `id` atau `en` |
 | `title.enabled` | `true` | Judul sesi dibuat otomatis |
 | `logging.level` | `info` | Level log di `logs/clite-rust.log` |
 

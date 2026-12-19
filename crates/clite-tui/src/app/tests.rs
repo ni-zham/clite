@@ -754,3 +754,25 @@ fn a_click_copies_nothing() {
     assert!(fx.is_empty());
     assert_eq!(h.app.selection, None);
 }
+
+#[test]
+fn a_message_queued_during_a_turn_is_answered_at_once() {
+    use crate::app::transcript::ItemKind;
+    let mut h = Harness::new();
+    h.submit("cek stok resin PLA di gudang");
+    h.submit("bikin laporan penjualan");
+    let notices: Vec<String> = h
+        .app
+        .transcript
+        .items()
+        .iter()
+        .filter_map(|i| match &i.kind {
+            ItemKind::Notice { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("Bos"), "{notices:?}");
+    assert!(notices[0].contains("“cek stok resin PLA di gudang”"), "{notices:?}");
+    assert!(notices[0].contains("“bikin laporan penjualan”"), "{notices:?}");
+}
