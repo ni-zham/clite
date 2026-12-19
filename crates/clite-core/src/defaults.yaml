@@ -82,7 +82,7 @@ delegation:
 approvals:
   mode: manual         # manual | off ; hardline patterns are refused in every mode
   ask: destructive     # destructive: only what can destroy something asks | all: every change asks
-  also_ask: []         # keys asked about anyway: file_edit_outside, mikrotik_change, artex, artex_create_task, artex_retest, mcp_sampling_<server>
+  also_ask: []         # keys asked about anyway: file_edit_outside, computer_input, browser_interactive, mikrotik_change, artex, artex_create_task, artex_retest, mcp_sampling_<server>
   timeout: 300
   deny: []             # globs that block a command even under --yolo
 command_allowlist: []  # pattern keys approved with "always"

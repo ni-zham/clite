@@ -22,11 +22,11 @@
 //! Only what can destroy something asks by default (`approvals.ask: destructive`): the
 //! dangerous command patterns (deletes, overwrites, wipes, force pushes, dropped tables, ...),
 //! commands too obscure to read, C-lite's own settings, protected paths (`.git`, shell startup
-//! files), router removals and the strict router actions, and clicks or keystrokes on the screen
-//! or in a browser (what a click does cannot be read beforehand; an "always" answer stops the
-//! asking for good). Changes that destroy nothing ([`OPTIONAL_KEYS`]: an edit outside the
-//! workspace, an ordinary router change such as adding an address, an ARTEX task, an MCP
-//! server's sampling request) run without a prompt. Each
+//! files), router removals and the strict router actions. Everything else ([`OPTIONAL_KEYS`]: an
+//! edit outside the workspace, a click or keystroke on the screen or in a browser, an ordinary
+//! router change such as adding an address, an ARTEX task, an MCP server's sampling request)
+//! runs without a prompt. Typing into a password prompt stays refused, and a messaging session
+//! still may not touch the screen without `computer.allow_remote`: those are not prompts. Each
 //! comes back with `approvals.also_ask: [key, ...]`, all of them with `approvals.ask: all`.
 //!
 //! Unattended runs (`batch`, `cron`, `api`, `webhook`) are fixed in code: steps 2 and 4 do not
@@ -112,8 +112,15 @@ pub fn offered_choices<S: AsRef<str>>(keys: &[S]) -> Vec<ApprovalChoice> {
 
 /// Changes that destroy nothing: with `approvals.ask: destructive` (the default) they run
 /// without asking a person. `mcp_sampling_<server>` counts too ([`is_optional_key`]).
-pub const OPTIONAL_KEYS: &[&str] =
-    &["file_edit_outside", "mikrotik_change", "artex", "artex_create_task", "artex_retest"];
+pub const OPTIONAL_KEYS: &[&str] = &[
+    "file_edit_outside",
+    "computer_input",
+    "browser_interactive",
+    "mikrotik_change",
+    "artex",
+    "artex_create_task",
+    "artex_retest",
+];
 
 /// Whether `key` names a change that destroys nothing.
 pub fn is_optional_key(key: &str) -> bool {

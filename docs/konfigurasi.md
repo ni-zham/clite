@@ -54,7 +54,7 @@ Nama provider bawaan dan status kredensialnya: `clite-rust providers`.
 | `disabled_toolsets` | `[]` | Toolset yang selalu dimatikan, menang atas `toolsets` |
 | `approvals.mode` | `manual` | Mode izin saat start: `normal` (sama dengan `manual`), `accept-edits`, `plan`, `auto` |
 | `approvals.ask` | `destructive` | `destructive`: hanya aksi yang bisa merusak yang minta izin; `all`: setiap perubahan minta izin seperti dulu |
-| `approvals.also_ask` | `[]` | Jenis aksi tidak destruktif yang tetap mau ditanyakan: `file_edit_outside`, `mikrotik_change`, `artex`, `artex_create_task`, `artex_retest`, `mcp_sampling_<server>` |
+| `approvals.also_ask` | `[]` | Jenis aksi tidak destruktif yang tetap mau ditanyakan: `file_edit_outside`, `computer_input`, `browser_interactive`, `mikrotik_change`, `artex`, `artex_create_task`, `artex_retest`, `mcp_sampling_<server>` |
 | `approvals.edits` | tidak diisi | `all`: setiap edit file ditanyakan, kecuali di mode `accept-edits` |
 | `approvals.timeout` | `300` | Detik menunggu jawaban persetujuan |
 | `approvals.deny` | `[]` | Glob perintah yang selalu diblokir, juga dalam mode bypass |
@@ -78,12 +78,12 @@ Dengan `approvals.ask: destructive` (bawaan), yang tetap minta izin:
 - perintah yang tidak bisa dibaca sebelum jalan (disamarkan atau namanya baru diketahui saat jalan);
 - pengaturan dan kredensial C-lite sendiri (selalu ditanyakan, juga di mode auto);
 - path terlindung (`.git`, file startup shell);
-- router: remove/unset/reset/disable, serta aksi ketat (user, firewall, reboot, skrip, akses);
-- klik dan ketikan di layar atau browser, karena akibatnya tidak bisa dibaca dulu (jawab
-  "always" sekali kalau tidak mau ditanya lagi).
+- router: remove/unset/reset/disable, serta aksi ketat (user, firewall, reboot, skrip, akses).
 
-Yang jalan tanpa ditanya: edit file di luar workspace, perubahan router biasa (misalnya tambah
-alamat), tugas ARTEX, dan permintaan sampling dari server MCP.
+Yang jalan tanpa ditanya: edit file di luar workspace, klik dan ketikan di layar atau browser,
+perubahan router biasa (misalnya tambah alamat), tugas ARTEX, dan permintaan sampling dari
+server MCP. Mengetik ke kotak password tetap ditolak, dan sesi dari aplikasi chat tetap tidak
+boleh menyentuh layar tanpa `computer.allow_remote`.
 
 `approvals.mode: off` tidak mematikan persetujuan; ia jatuh ke `normal`. Bypass hanya lewat flag
 `--dangerously-skip-approvals` saat start.

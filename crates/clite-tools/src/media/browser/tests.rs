@@ -403,8 +403,9 @@ impl Setup {
     }
 
     fn configured(self, extra: &str) -> Setup {
+        // Every action asks here (the prompt is what these tests are about).
         let yaml = format!(
-            "web:\n  allow_private_urls: true\nbrowser:\n  cdp_url: {}\n  timeout_seconds: 5\n  blocked_domains: [ads.test]\n{extra}",
+            "approvals:\n  ask: all\nweb:\n  allow_private_urls: true\nbrowser:\n  cdp_url: {}\n  timeout_seconds: 5\n  blocked_domains: [ads.test]\n{extra}",
             self.chrome.endpoint
         );
         std::fs::write(self.home.path().join("config.yaml"), yaml).unwrap();
