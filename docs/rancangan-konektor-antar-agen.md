@@ -297,8 +297,22 @@ Urutan cek untuk tugas dari agen lain:
    menjawabnya. Kalau tidak ada jawaban sampai batas waktu, aksinya ditolak, dan agen di dalam
    tugas lanjut dengan penolakan itu.
 
-Bawaan untuk sesi platform `a2a`, sama dengan anak delegasi: tidak menulis memori jangka
-panjang, tidak membuat cron, tidak memakai `clarify` ke pengguna. Ini bisa dibuka per kebijakan.
+**Keputusan Bos (2026-12-19): agen lain boleh meminta semua tool, dan aksi destruktif tetap
+minta izin Bos.** Jadi kebijakan bawaan untuk agen yang dikenal adalah `penuh`:
+
+- semua toolset terbuka, termasuk memori, cron, dan `agent_send` (meneruskan ke agen lain, tetap
+  dibatasi hop);
+- mode izin tertinggi `normal` dengan `approvals.ask: destructive`, jadi hanya aksi yang bisa
+  merusak sesuatu yang ditanyakan, dan selalu ke Bos lewat operator;
+- `clarify` dari tugas masuk tidak ditanyakan ke Bos, melainkan dikembalikan ke agen pengirim
+  sebagai `INPUT_REQUIRED`.
+
+Catatan implementasi: sesi platform `a2a` memakai approver operator, sehingga gerbang
+memperlakukannya seperti sesi yang diawasi. Tanpa itu, gerbang menganggap sesi tanpa pengawas dan
+akan menanyakan semua aksi berisiko, bukan hanya yang destruktif.
+
+Kebijakan yang lebih sempit tetap bisa dipasang per agen, misalnya untuk agen baru yang belum
+dipercaya.
 
 Arah sebaliknya: saat C-lite menitipkan tugas ke Hermes, aturan izin Hermes yang berlaku di sisi
 Hermes. Bila Hermes membalas `INPUT_REQUIRED`, model C-lite boleh menjawab pertanyaan klarifikasi.
@@ -345,11 +359,15 @@ agents:
       token_env: A2A_TOKEN_HERMES_RISET    # token yang diberikan Hermes untuk C-lite
       expect_source: 10.66.0.2
       tailscale_node: hermes-riset
-      policy: tamu
+      policy: penuh
   policies:
-    tamu:
+    penuh:                        # keputusan Bos: semua tool, destruktif tetap izin
+      toolsets: all
+      max_mode: normal            # dengan approvals.ask: destructive
+      may_forward: true           # tetap dibatasi max_hops
+    tamu:                         # contoh kebijakan sempit untuk agen yang belum dipercaya
       toolsets: [web, file_read, skills]
-      max_mode: normal
+      max_mode: plan
       may_forward: false
 ```
 
@@ -387,15 +405,15 @@ cadangan alamat ada di fase 3.
 
 ## Pertanyaan terbuka
 
+Sudah dijawab: kebijakan tugas masuk (semua tool, destruktif tetap izin), lihat bagian Izin dan
+persetujuan.
+
 1. **Peta host:** host mana saja yang di WireGuard, mana yang di Tailscale, dan mana yang di
    keduanya? Berapa subnet tunnel WireGuard di CHR?
 2. **Port:** usulan C-lite di `9910`, Hermes tetap `9900` (bawaannya), Nexa nanti `9920`. Setuju?
-3. **Kebijakan bawaan untuk tugas masuk:** apa saja yang boleh diminta Hermes dari C-lite?
-   Usulan: web, baca file, skill. Tidak boleh menulis atau menjalankan perintah tanpa persetujuan
-   Bos.
-4. **Pertanyaan balik dari agen lain:** model C-lite boleh menjawab klarifikasi sendiri, atau semua
+3. **Pertanyaan balik dari agen lain:** model C-lite boleh menjawab klarifikasi sendiri, atau semua
    diteruskan ke Bos?
-5. **Nexa:** setuju Nexa dibangun sebagai agen A2A biasa yang meneruskan tugas, dan juga jadi
+4. **Nexa:** setuju Nexa dibangun sebagai agen A2A biasa yang meneruskan tugas, dan juga jadi
    salah satu saluran persetujuan?
 
 ## Sumber
