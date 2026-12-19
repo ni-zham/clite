@@ -83,8 +83,10 @@ impl Home {
         let paths = Paths::at(dir.path().join("home"));
         paths.ensure().unwrap();
         std::fs::write(paths.env_file(), format!("{PASSWORD_ENV}={password}\n")).unwrap();
-        let config =
-            Config::from_yaml(&format!("mikrotik:\n  timeout: 5\n  routers:\n{routers_yaml}")).unwrap();
+        let config = Config::from_yaml(&format!(
+            "approvals:\n  ask: all\nmikrotik:\n  timeout: 5\n  routers:\n{routers_yaml}"
+        ))
+        .unwrap();
         Home { dir, paths, config }
     }
 

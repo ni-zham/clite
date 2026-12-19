@@ -53,6 +53,8 @@ Nama provider bawaan dan status kredensialnya: `clite-rust providers`.
 | `toolsets` | `["clite-cli"]` | Toolset yang aktif. Tambahkan `mikrotik` atau `artex` untuk tool tersebut |
 | `disabled_toolsets` | `[]` | Toolset yang selalu dimatikan, menang atas `toolsets` |
 | `approvals.mode` | `manual` | Mode izin saat start: `normal` (sama dengan `manual`), `accept-edits`, `plan`, `auto` |
+| `approvals.ask` | `destructive` | `destructive`: hanya aksi yang bisa merusak yang minta izin; `all`: setiap perubahan minta izin seperti dulu |
+| `approvals.also_ask` | `[]` | Jenis aksi tidak destruktif yang tetap mau ditanyakan: `file_edit_outside`, `computer_input`, `browser_interactive`, `mikrotik_change`, `artex`, `artex_create_task`, `artex_retest`, `mcp_sampling_<server>` |
 | `approvals.edits` | tidak diisi | `all`: setiap edit file ditanyakan, kecuali di mode `accept-edits` |
 | `approvals.timeout` | `300` | Detik menunggu jawaban persetujuan |
 | `approvals.deny` | `[]` | Glob perintah yang selalu diblokir, juga dalam mode bypass |
@@ -63,6 +65,25 @@ Nama provider bawaan dan status kredensialnya: `clite-rust providers`.
 | `hosts` | `{}` | Mesin yang boleh dijangkau tool terminal lewat SSH, per nama |
 | `tools.computer.enabled` | `false` | Tool `computer` (butuh build dengan fitur `computer`) |
 | `web.timeout` | `30` | Detik untuk `web_fetch` |
+
+Dengan `approvals.ask: destructive` (bawaan), yang tetap minta izin:
+
+- perintah yang menghapus, menimpa atau mengosongkan data: `rm -r`/`rm -f`, `find -delete`,
+  `shred`, `mkfs`, `dd`, redirect `>` ke file kosong, `rsync --delete`, file di `/etc`;
+- git yang membuang kerja: force push, hapus branch remote, `reset --hard`, `clean -f`,
+  `checkout .`, `stash drop`, tulis ulang history;
+- database dan infrastruktur: `DROP`, `DELETE` tanpa `WHERE`, `TRUNCATE`, `FLUSHALL`,
+  `docker ... prune/rm -f`, `kubectl delete`, `terraform destroy`, hapus resource cloud;
+- akun, firewall, partisi dan volume, crontab, skrip yang menghapus file;
+- perintah yang tidak bisa dibaca sebelum jalan (disamarkan atau namanya baru diketahui saat jalan);
+- pengaturan dan kredensial C-lite sendiri (selalu ditanyakan, juga di mode auto);
+- path terlindung (`.git`, file startup shell);
+- router: remove/unset/reset/disable, serta aksi ketat (user, firewall, reboot, skrip, akses).
+
+Yang jalan tanpa ditanya: edit file di luar workspace, klik dan ketikan di layar atau browser,
+perubahan router biasa (misalnya tambah alamat), tugas ARTEX, dan permintaan sampling dari
+server MCP. Mengetik ke kotak password tetap ditolak, dan sesi dari aplikasi chat tetap tidak
+boleh menyentuh layar tanpa `computer.allow_remote`.
 
 `approvals.mode: off` tidak mematikan persetujuan; ia jatuh ke `normal`. Bypass hanya lewat flag
 `--dangerously-skip-approvals` saat start.
@@ -88,7 +109,10 @@ Nama provider bawaan dan status kredensialnya: `clite-rust providers`.
 | --- | --- | --- |
 | `display.show_reasoning` | `false` | Tampilkan reasoning model bila ada |
 | `display.tool_progress` | `all` | Seberapa banyak progres tool ditampilkan |
-| `display.busy_input_mode` | `queue` | Pesan saat agent sibuk: `queue` atau `interrupt` |
+| `display.busy_input_mode` | `queue` | Pesan saat agent sibuk: `queue` (menunggu giliran dan langsung dibalas), `interrupt` (menghentikan pekerjaan yang sedang jalan), `steer` atau `reject`. Config lama yang masih `interrupt` diubah sekali ke `queue`; isi `interrupt` lagi kalau memang mau |
+| `display.busy_ack` | `true` | Dengan `queue`: pesan yang masuk antrean langsung dibalas singkat (10 variasi, dipilih acak sesuai apakah pesan itu tambahan atau topik baru) |
+| `display.operator_titles` | `[Bos]` | Sebutan untuk user di balasan itu, dipilih acak, misalnya `[Bos, Tuan, Baginda, Yang Mulia]` |
+| `display.busy_ack_language` | `auto` | Bahasa balasan: `auto` (ikut pesan), `id` atau `en` |
 | `title.enabled` | `true` | Judul sesi dibuat otomatis |
 | `logging.level` | `info` | Level log di `logs/clite-rust.log` |
 
@@ -138,6 +162,30 @@ Token bot di `.env` (misalnya `TELEGRAM_BOT_TOKEN`). Platform yang tersedia: `te
 | `cron.max_concurrent_jobs` | `4` | Tugas yang jalan bersamaan |
 | `cron.verify_output` | `true` | Periksa hasil tugas sebelum dikirim |
 | `autonomy.enabled` | `false` | Loop tugas otonom dan peninjauan goal |
+
+## Inisiatif (C-lite menyapa duluan)
+
+C-lite bangun saat ada kejadian, bukan karena jam: tugas yang butuh jawaban, file baru di
+inbox, memori yang berubah, atau sesi yang ditulis proses lain (jurnalnya berubah). Setiap
+topik punya bobot; jumlahnya jadi skor ketegangan, dan model baru ditanya kalau skor itu
+melewati ambang. Batas anti-spam di bawah tetap berlaku untuk semua jalur.
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `initiative.enabled` | `true` | Boleh memulai obrolan di chat operator |
+| `initiative.tension_threshold` | `0.75` | Skor minimal sebelum model ditanya (0 sampai 1) |
+| `initiative.idle_minutes` | `5` | Setelah diam selama ini, obrolan terakhir langsung dikonsolidasi ke memori; `0` mematikan |
+| `initiative.wake_seconds` | `20` | Jeda untuk mengumpulkan rentetan kejadian jadi satu pengecekan |
+| `initiative.check_minutes` | `60` | Pengecekan cadangan berbasis jam |
+| `initiative.active_grace_minutes` | `30` | Tidak menyapa selama user masih aktif; pengecekan ditunda sampai lewat |
+| `initiative.max_per_day` | `2` | Pesan per hari |
+| `initiative.min_gap_hours` | `3` | Jeda antarpesan, berlipat ganda bila tidak dijawab |
+| `initiative.quiet_hours` | `02:00-07:00` | Jam tanpa pesan |
+
+Pantauan (standing watch) dipasang dengan `clite-rust cron watch --add "tender gudang"` atau
+lewat tool `agent_task` (`watch_add`). Fakta, episode, open loop dan tugas baru dicocokkan
+dengan setiap pantauan; yang cocok jadi topik inisiatif. `clite-rust cron initiative`
+menampilkan skor ketegangan saat ini.
 
 ## Evolve (perbaikan diri yang diukur)
 

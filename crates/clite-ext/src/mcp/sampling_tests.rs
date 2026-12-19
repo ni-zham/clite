@@ -102,6 +102,7 @@ impl SamplingHost for FakeHost {
         ctx.approver = self.approver.clone();
         ctx.mode = self.mode;
         ctx.platform = self.platform.into();
+        ctx.config = std::sync::Arc::new(clite_core::Config::load(&self.paths.config_file()).unwrap());
         Some(ctx)
     }
 }
@@ -110,6 +111,8 @@ fn home() -> (tempfile::TempDir, Paths) {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::at(dir.path());
     paths.ensure().unwrap();
+    // Every change asks here (the sampling card is what these tests are about).
+    std::fs::write(paths.config_file(), "approvals:\n  ask: all\n").unwrap();
     (dir, paths)
 }
 

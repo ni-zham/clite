@@ -165,9 +165,96 @@ impl Config {
     }
 }
 
+/// The stamp that marks [`migrate_busy_input_mode`] as done for a home.
+pub const BUSY_MODE_STAMP: &str = ".migrations/busy_input_mode_queue";
+
+/// Once per home: a config file that still says `display.busy_input_mode: interrupt` (the old
+/// default of the Python build, carried over in copied configs) is switched to `queue`, so a
+/// message sent while the agent works waits its turn and is answered, instead of cutting the
+/// running one short. Only that line changes (comments and the rest stay as written), and a
+/// stamp in the home makes sure it happens once: set `interrupt` again later and it stays.
+/// Returns whether the file was changed.
+pub fn migrate_busy_input_mode(home: &Path, config_file: &Path) -> bool {
+    let stamp = home.join(BUSY_MODE_STAMP);
+    if stamp.exists() {
+        return false;
+    }
+    let mark = || {
+        if let Some(dir) = stamp.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&stamp, "display.busy_input_mode: interrupt was switched to queue once\n");
+    };
+    let Ok(text) = std::fs::read_to_string(config_file) else {
+        mark();
+        return false;
+    };
+    // Only a busy_input_mode that is indented (under `display:`) and says interrupt.
+    let mut changed = false;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            let indent = &line[..line.len() - trimmed.len()];
+            let Some(rest) = trimmed.strip_prefix("busy_input_mode:") else { return line.to_string() };
+            let value = rest.split('#').next().unwrap_or("").trim().trim_matches(['"', '\'']);
+            if indent.is_empty() || !value.eq_ignore_ascii_case("interrupt") {
+                return line.to_string();
+            }
+            changed = true;
+            format!(
+                "{indent}busy_input_mode: queue   # was interrupt; set it again to interrupt the running turn"
+            )
+        })
+        .collect();
+    if changed {
+        let mut out = lines.join("\n");
+        if text.ends_with('\n') {
+            out.push('\n');
+        }
+        // Only when the result still reads as YAML with the new value: never break a config.
+        let ok = serde_yaml::from_str::<Value>(&out).ok().is_some_and(|v| {
+            v.get("display").and_then(|d| d.get("busy_input_mode")).and_then(Value::as_str) == Some("queue")
+        });
+        if !ok || crate::io::atomic_write(config_file, out.as_bytes()).is_err() {
+            return false;
+        }
+    }
+    mark();
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_interrupt_setting_is_switched_to_queue_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        std::fs::write(&file, "# mine\ndisplay:\n  streaming: true\n  busy_input_mode: \"interrupt\"  # old\nmodel:\n  default: x\n").unwrap();
+        assert!(migrate_busy_input_mode(dir.path(), &file));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("# mine\n"), "{text}");
+        assert!(text.contains("  busy_input_mode: queue"), "{text}");
+        assert_eq!(Config::load(&file).unwrap().get_str("display.busy_input_mode"), "queue");
+        assert_eq!(Config::load(&file).unwrap().get_str("model.default"), "x");
+        // Chosen again later: it stays.
+        std::fs::write(&file, "display:\n  busy_input_mode: interrupt\n").unwrap();
+        assert!(!migrate_busy_input_mode(dir.path(), &file));
+        assert_eq!(Config::load(&file).unwrap().get_str("display.busy_input_mode"), "interrupt");
+    }
+
+    #[test]
+    fn a_config_without_it_is_left_alone_and_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        std::fs::write(&file, "display:\n  busy_input_mode: steer\n").unwrap();
+        assert!(!migrate_busy_input_mode(dir.path(), &file));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "display:\n  busy_input_mode: steer\n");
+        assert!(dir.path().join(BUSY_MODE_STAMP).exists());
+        assert_eq!(Config::from_yaml("").unwrap().get_str("display.busy_input_mode"), "queue");
+    }
     #[test]
     fn defaults_and_merge() {
         let c = Config::from_yaml("compression:\n  threshold: 0.7\nmodel:\n  default: gpt-x\n").unwrap();

@@ -57,7 +57,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::at(dir.path().join("home"));
         paths.ensure().unwrap();
-        let config = Config::default();
+        // Every change asks here (the sampling card is what this test is about).
+        let config = Config::from_yaml("approvals:\n  ask: all\n").unwrap();
         let options = RuntimeOptions {
             paths: paths.clone(),
             config: config.clone(),

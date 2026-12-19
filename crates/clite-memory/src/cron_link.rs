@@ -44,6 +44,21 @@ impl CronMemory for MemoryVault {
             .collect()
     }
 
+    fn changed_facts(&self, since: f64, limit: usize, now: f64) -> Vec<(MemoryItem, MemoryItem)> {
+        MemoryVault::items(self, &["fact"], "superseded", 200)
+            .into_iter()
+            .filter(|old| old.valid_to.unwrap_or(old.updated_at) >= since)
+            .filter_map(|old| {
+                let new = self.get(old.superseded_by?)?;
+                // Rewritten in the same conversation is a refinement; another conversation
+                // saying otherwise, or a change to what the user said, is worth asking about.
+                (new.status == "active" && (old.said_by_user() || old.source != new.source))
+                    .then(|| (item(old, now), item(new, now)))
+            })
+            .take(limit)
+            .collect()
+    }
+
     fn add(&self, new: NewMemory) -> Option<i64> {
         let tags: Vec<&str> = new.tags.iter().map(String::as_str).collect();
         let stored = MemoryVault::add(
@@ -99,6 +114,32 @@ pub fn cron_memory_opener(redact: Option<Redactor>) -> MemoryOpener {
 mod tests {
     use super::*;
     use clite_core::{Config, Paths};
+
+    #[test]
+    fn facts_changed_by_another_conversation_are_reported_with_their_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = MemoryVault::open(&dir.path().join("v.db"), 256).unwrap();
+        let (said, _) = vault
+            .add(
+                crate::vault::NewItem::new("fact", "The warehouse is in Cikarang")
+                    .source("session:a")
+                    .origin("user_said")
+                    .at(100.0),
+            )
+            .unwrap();
+        let (mine, _) = vault
+            .add(crate::vault::NewItem::new("fact", "Prefers short replies").source("session:b").at(100.0))
+            .unwrap();
+        vault
+            .supersede(said, "The warehouse moved to Karawang", "session:c", "user_said", None, Some(500.0))
+            .unwrap();
+        vault.supersede(mine, "Prefers short replies in chat", "session:b", "", None, Some(500.0)).unwrap();
+        let changed = CronMemory::changed_facts(&vault, 400.0, 5, 600.0);
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        assert_eq!(changed[0].0.text, "The warehouse is in Cikarang");
+        assert_eq!(changed[0].1.text, "The warehouse moved to Karawang");
+        assert!(CronMemory::changed_facts(&vault, 900.0, 5, 1000.0).is_empty());
+    }
 
     #[test]
     fn the_loop_reads_and_writes_lessons_in_the_vault() {

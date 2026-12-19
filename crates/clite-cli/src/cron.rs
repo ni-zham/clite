@@ -322,6 +322,14 @@ pub fn spawn_scheduler(paths: Paths, global: &GlobalArgs, gateway: bool, stop: C
     let deliver: Option<Arc<dyn Deliverer>> =
         gateway.then(|| Arc::new(GatewayDeliverer) as Arc<dyn Deliverer>);
     Scheduler::new(paths.clone(), runner.clone(), deliver.clone()).spawn(stop.clone());
+    // What other processes write (a TUI session's journal, a file in the inbox) becomes a
+    // signal here, so the loops below wake for it instead of waiting for their clock.
+    clite_cron::wake::watch_files(
+        paths.journal_dir(),
+        clite_cron::cron_dir(&paths).join("autonomy").join("inbox"),
+        std::time::Duration::from_secs(5),
+        stop.child_token(),
+    );
     if gateway {
         // C-lite may open a conversation in the operator's chat (`initiative.*`), through the
         // gateway so the message joins that chat's session and its answers are recorded.
@@ -531,6 +539,48 @@ pub async fn command(
             }
             0
         }
+        CronCommand::Watch { add, threshold, remove } => {
+            let home = clite_cron::Autonomy::for_home(&paths, &config);
+            let store = clite_cron::watches::WatchStore::for_home(&home);
+            if let Some(query) = add {
+                return Ok(match store.add(&query, threshold, now) {
+                    Ok(watch) => {
+                        println!(
+                            "Watching for: {} (id {})",
+                            watch["query"].as_str().unwrap_or(""),
+                            watch["id"].as_str().unwrap_or("")
+                        );
+                        0
+                    }
+                    Err(e) => print_error(e),
+                });
+            }
+            if let Some(id) = remove {
+                return Ok(if store.remove(&id) {
+                    println!("{id}: removed");
+                    0
+                } else {
+                    print_error(format!("no watch {id}"))
+                });
+            }
+            let watches = store.list();
+            if watches.is_empty() {
+                println!("No watches. Add one with --add \"what to look for\".");
+            }
+            for w in &watches {
+                let hits = w["hits"].as_array().map_or(0, Vec::len);
+                println!(
+                    "  {}  {:<40}  threshold {:.2}  {hits} hit(s)",
+                    w["id"].as_str().unwrap_or(""),
+                    w["query"].as_str().unwrap_or(""),
+                    w["threshold"].as_f64().unwrap_or(0.0)
+                );
+            }
+            for hit in store.recent_hits(now).iter().take(10) {
+                println!("  {}  [{}] {}", local_when(Some(hit.at)), hit.query, hit.passage);
+            }
+            0
+        }
         CronCommand::Initiative { silence, unsilence } => {
             let state = clite_cron::initiative::InitiativeState::for_home(&paths);
             if unsilence {
@@ -559,6 +609,14 @@ pub async fn command(
                 Some(reason) => println!("Not starting a conversation now: {reason}"),
                 None => println!("May start a conversation when something is worth it."),
             }
+            let home = clite_cron::Autonomy::for_home(&paths, &config);
+            let topics = clite_cron::initiative::gather_topics(&home, &settings, now, &data);
+            println!(
+                "Tension {:.2} (asks from {:.2}) from {} topic(s).",
+                clite_cron::initiative::tension(&topics),
+                settings.tension_threshold,
+                topics.len()
+            );
             for entry in data["asked"].as_array().into_iter().flatten().rev().take(10) {
                 let at = entry["at"].as_f64();
                 let answered =

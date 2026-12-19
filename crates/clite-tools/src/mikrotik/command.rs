@@ -364,6 +364,9 @@ pub const KEY_SYSTEM: &str = "mikrotik_system";
 pub const KEY_SCRIPTS: &str = "mikrotik_scripts";
 pub const KEY_ACCESS: &str = "mikrotik_access";
 pub const KEY_SENSITIVE: &str = "mikrotik_sensitive";
+/// A change that takes something away (remove, unset, reset, disable): asked about even when
+/// only destructive actions are (`approvals.ask: destructive`).
+pub const KEY_REMOVE: &str = "mikrotik_remove";
 
 fn starts(menu: &[String], prefix: &[&str]) -> bool {
     menu.len() >= prefix.len() && menu.iter().zip(prefix).all(|(a, b)| a == b)
@@ -455,5 +458,8 @@ pub fn classify(cmd: &RouterCommand, reveal_secrets: bool) -> Classification {
         format!("{verb:?} is not a known read-only command, so it counts as a change")
     };
     matches.insert(0, danger(KEY_CHANGE, description));
+    if matches!(verb, "remove" | "unset" | "reset" | "disable") {
+        matches.insert(1, danger(KEY_REMOVE, format!("it {verb}s something on the router")));
+    }
     Classification { read_only: false, strict: strict || reveal_secrets, matches }
 }

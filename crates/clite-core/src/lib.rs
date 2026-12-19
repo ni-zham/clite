@@ -1,6 +1,7 @@
 //! clite-core: shared types, traits, configuration and paths for clite-rust.
 
 pub mod approval;
+pub mod busy_ack;
 pub mod config;
 pub mod credentials;
 pub mod error;
@@ -11,6 +12,7 @@ pub mod messaging;
 pub mod paths;
 pub mod process;
 pub mod provider;
+pub mod signals;
 pub mod tool;
 pub mod types;
 

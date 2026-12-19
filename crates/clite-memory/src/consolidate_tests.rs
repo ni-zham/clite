@@ -71,6 +71,7 @@ fn settings() -> ConsolidationSettings {
         min_messages: 4,
         forget_after_days: 120.0,
         backfill_days: 14.0,
+        idle_seconds: crate::consolidate::IDLE_SECONDS,
     }
 }
 
@@ -242,4 +243,21 @@ async fn maybe_consolidate_interval_survives_a_new_process() {
     reset_consolidation_state();
     assert!(maybe_consolidate(&db, &vault, &settings(), &model, None, Some(2e9 + 60.0)).await.is_none());
     assert!(maybe_consolidate(&db, &vault, &settings(), &model, None, Some(2e9 + 7200.0)).await.is_some());
+}
+
+#[tokio::test]
+async fn reflection_reads_a_session_quiet_for_the_idle_time_regardless_of_the_interval() {
+    let (_dir, db, vault) = setup();
+    session(&db, "s1", TURNS);
+    let fake = Fake::new(vec![Ok(r#"{"facts": [], "episode": "Talked about the domain.",
+        "open_loops": ["Renew the domain on Friday"]}"#)]);
+    let model = Consolidator { provider: &fake, model: "aux".into(), cancel: CancellationToken::new() };
+    let soon = now() + 6.0 * 60.0;
+    // Six minutes of quiet is not settled for the usual pass...
+    assert_eq!(consolidate(&db, &vault, &settings(), &model, None, Some(soon)).await.sessions, 0);
+    // ... but is for a reflection after five, and the interval does not hold it back.
+    let quick = ConsolidationSettings { idle_seconds: 300.0, ..settings() };
+    let _ = db.set_meta(LAST_PASS_KEY, &soon.to_string());
+    let report = reflect(&db, &vault, &quick, &model, None, Some(soon)).await.unwrap();
+    assert_eq!((report.sessions, report.open_loop), (1, 1), "{report:?}");
 }

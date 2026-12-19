@@ -214,3 +214,36 @@ async fn stopping_disconnects_and_drops_the_sessions() {
     assert!(h.runner.session_keys().await.is_empty());
     assert!(h.runner.platforms().is_empty());
 }
+
+#[tokio::test]
+async fn a_queued_message_is_answered_at_once_and_runs_after_the_current_one() {
+    let h = harness_with(
+        "display:\n  busy_input_mode: queue\n  operator_titles: [Baginda]\n  busy_ack_language: id\n",
+        LocalAdapter::new(&["alice"]),
+    )
+    .await;
+    h.local.inject("alice", "!sleep 2");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.local.inject("alice", "bikin laporan penjualan");
+    let texts =
+        h.local.wait_for("You said: bikin laporan penjualan", WAIT).await.expect("the queued one runs");
+    let ack = texts.iter().position(|t| t.contains("Baginda") && t.contains("“bikin laporan penjualan”"));
+    let ack = ack.unwrap_or_else(|| panic!("no acknowledgement in {texts:?}"));
+    let answer = texts.iter().position(|t| t == "You said: bikin laporan penjualan").unwrap();
+    assert!(ack < answer, "{texts:?}");
+    assert!(texts[ack].contains("“!sleep 2”"), "{texts:?}");
+}
+
+#[tokio::test]
+async fn the_acknowledgement_can_be_turned_off() {
+    let h = harness_with(
+        "display:\n  busy_input_mode: queue\n  busy_ack: false\n",
+        LocalAdapter::new(&["alice"]),
+    )
+    .await;
+    h.local.inject("alice", "!sleep 1");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.local.inject("alice", "bikin laporan penjualan");
+    let texts = h.local.wait_for("You said: bikin laporan penjualan", WAIT).await.expect("runs");
+    assert!(!texts.iter().any(|t| t.contains("Bos")), "{texts:?}");
+}

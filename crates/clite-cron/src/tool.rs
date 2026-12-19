@@ -165,6 +165,9 @@ fn cronjob(store: &JobStore, args: &Value, ctx: &ToolContext) -> Result<String, 
 pub struct AgentTaskTool;
 
 const ACTIONS: &[&str] = &[
+    "watch_add",
+    "watch_list",
+    "watch_remove",
     "add",
     "list",
     "show",
@@ -249,7 +252,10 @@ impl Tool for AgentTaskTool {
          keep true or bring about, reviewed on their own every few hours): 'goal_add' (title, prompt: what the \
          goal means and how to tell it is met, every: review interval like 6h, 1d, 1w), 'goal_list', and \
          'goal_pause'/'goal_resume'/'goal_done'/'goal_remove' (goal_id). Add or change a goal only when the \
-         user asked for it."
+         user asked for it. Standing watches (C-lite brings it up by itself when new information matches, \
+         e.g. 'tell me when there is news about the warehouse tender'): 'watch_add' (query: the words to \
+         look for, optional threshold 0.1-0.95), 'watch_list', 'watch_remove' (watch_id). Add or remove a \
+         watch only when the user asked for it."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -257,6 +263,9 @@ impl Tool for AgentTaskTool {
             "properties": {
                 "action": {"type": "string", "enum": ACTIONS},
                 "goal_id": {"type": "string"},
+                "watch_id": {"type": "string"},
+                "query": {"type": "string", "description": "For watch_add: what to keep an eye on, in a few words."},
+                "threshold": {"type": "number", "description": "For watch_add: how close a match must be (0.1-0.95, default 0.45)."},
                 "after": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -287,6 +296,9 @@ impl Tool for AgentTaskTool {
         let action = arg_str(&args, "action");
         if action.starts_with("goal_") {
             return goal_action(&action, &args, ctx);
+        }
+        if action.starts_with("watch_") {
+            return watch_action(&action, &args, ctx);
         }
         match task_action(&action, &args, ctx) {
             Ok(text) => text,
@@ -431,6 +443,36 @@ fn decide(
     );
     let by = if running_task(ctx).is_some() { "agent run".to_string() } else { for_the_user(ctx) };
     home.decide_task(action, task_id, &by, note, crate::now())
+}
+
+/// Watches are the user's own: an unattended run may list them, never add or remove one.
+fn watch_action(action: &str, args: &Value, ctx: &ToolContext) -> String {
+    let store = crate::watches::WatchStore::new(crate::cron_dir(&ctx.paths).join("autonomy"));
+    if action == "watch_list" {
+        return tool_result(json!({"watches": store.list()}));
+    }
+    if unattended(ctx) {
+        return tool_error("Watches are set by the user, not from an unattended run.");
+    }
+    match action {
+        "watch_add" => {
+            let threshold = args.get("threshold").and_then(Value::as_f64);
+            match store.add(&arg_str(args, "query"), threshold, crate::now()) {
+                Ok(watch) => tool_result(json!({"watch": watch,
+                    "note": "New information is compared with it from now on; a match is raised with the user."})),
+                Err(e) => tool_error(e),
+            }
+        }
+        "watch_remove" => {
+            let id = arg_str(args, "watch_id");
+            if store.remove(&id) {
+                tool_result(json!({"removed": id}))
+            } else {
+                tool_error(format!("no watch {id:?}; use action='watch_list' to see ids"))
+            }
+        }
+        other => tool_error(format!("Unknown action {other:?}.")),
+    }
 }
 
 /// Goals are the user's standing orders: an unattended run may list them, never change them.

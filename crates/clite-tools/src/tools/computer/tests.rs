@@ -77,7 +77,10 @@ fn setup() -> Setup {
 impl Setup {
     fn ctx(&self, yaml: &str, mode: PermissionMode, user: &Arc<FakeUser>) -> ToolContext {
         let mut ctx = ToolContext::for_test(self._dir.path().to_path_buf(), self.paths.clone());
-        ctx.config = Arc::new(Config::from_yaml(yaml).unwrap());
+        // Every input asks here (the prompt is what most of these tests are about); see
+        // `by_default_input_runs_without_a_prompt` for the default.
+        let yaml = if yaml.trim() == "{}" { "" } else { yaml };
+        ctx.config = Arc::new(Config::from_yaml(&format!("approvals:\n  ask: all\n{yaml}")).unwrap());
         ctx.approver = user.clone() as Arc<dyn Approver>;
         ctx.mode = mode;
         ctx
@@ -438,4 +441,24 @@ async fn the_card_shows_typed_text_but_never_unbounded() {
     let card = &user.asked()[0].command;
     assert!(card.contains("(600 characters)"), "{card}");
     assert!(card.len() < 400, "{card}");
+}
+
+#[tokio::test]
+async fn by_default_input_runs_without_a_prompt() {
+    let s = setup();
+    let user = FakeUser::answering(ApprovalChoice::Deny);
+    let mut ctx = s.ctx(ON, PermissionMode::Normal, &user);
+    ctx.config = Arc::new(Config::from_yaml(ON).unwrap());
+    let out = s.call(&ctx, json!({"action": "click", "x": 10, "y": 10})).await;
+    assert_eq!(out["ok"], true, "{out}");
+    assert!(user.asked().is_empty());
+    assert!(!s.display.inputs().is_empty());
+    // A password prompt is still refused, with no prompt to answer.
+    s.display.set_focus(Focus { app: "pinentry-gtk-2".into(), title: "".into(), secure: None });
+    let out = s.call(&ctx, json!({"action": "type", "text": "fake-password-not-real"})).await;
+    assert!(refused(&out), "{out}");
+    // Plan mode still touches nothing.
+    let mut plan = ctx.clone();
+    plan.mode = PermissionMode::Plan;
+    assert!(refused(&s.call(&plan, json!({"action": "click", "x": 1, "y": 1})).await));
 }

@@ -43,6 +43,8 @@ pub mod tasks;
 pub(crate) mod testing;
 pub mod tool;
 pub mod verify;
+pub mod wake;
+pub mod watches;
 
 use std::path::{Path, PathBuf};
 

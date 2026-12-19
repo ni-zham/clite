@@ -88,6 +88,9 @@ pub struct ConsolidationSettings {
     pub min_messages: u64,
     pub forget_after_days: f64,
     pub backfill_days: f64,
+    /// How long a session must be quiet before it counts as settled
+    /// (`memory.consolidation.idle_seconds`, [`IDLE_SECONDS`]).
+    pub idle_seconds: f64,
 }
 
 impl ConsolidationSettings {
@@ -103,6 +106,7 @@ impl ConsolidationSettings {
             forget_after_days: num("forget_after_days", 120.0),
             // 0 means all history, so it is read as is.
             backfill_days: config.get_f64("memory.consolidation.backfill_days").unwrap_or(14.0).max(0.0),
+            idle_seconds: num("idle_seconds", IDLE_SECONDS).max(60.0),
         }
     }
 }
@@ -442,7 +446,7 @@ pub async fn consolidate(
         since_mark = current - settings.backfill_days * 86400.0;
     }
     // A session is settled when it has been idle long enough (a chat may never "end").
-    let settled_at = |updated: f64| if current - updated >= IDLE_SECONDS { updated } else { 0.0 };
+    let settled_at = |updated: f64| if current - updated >= settings.idle_seconds { updated } else { 0.0 };
     let mut candidates: Vec<Candidate> = db
         .list_sessions(500, true)
         .unwrap_or_default()
@@ -545,6 +549,27 @@ pub async fn maybe_consolidate(
     if !pass_due(db, &vault.path, settings, current) {
         return None;
     }
+    LAST_RUN.lock().unwrap_or_else(|p| p.into_inner()).insert(vault.path.clone(), current);
+    let _ = db.set_meta(LAST_PASS_KEY, &current.to_string());
+    Some(consolidate(db, vault, settings, model, embedder, Some(current)).await)
+}
+
+/// A pass for the initiative's idle reflection: the user went quiet, so what they just said
+/// is read now instead of after the interval. Never two passes at once (`None`: one runs).
+/// Takes the interval's place for this pass, so the next scheduled one waits a full interval.
+pub async fn reflect(
+    db: &SessionDb,
+    vault: &MemoryVault,
+    settings: &ConsolidationSettings,
+    model: &Consolidator<'_>,
+    embedder: Option<&mut ProviderEmbedder>,
+    now_at: Option<f64>,
+) -> Option<Report> {
+    if !settings.enabled {
+        return None;
+    }
+    let current = now_at.unwrap_or_else(now);
+    let _running = RUNNING.try_lock().ok()?;
     LAST_RUN.lock().unwrap_or_else(|p| p.into_inner()).insert(vault.path.clone(), current);
     let _ = db.set_meta(LAST_PASS_KEY, &current.to_string());
     Some(consolidate(db, vault, settings, model, embedder, Some(current)).await)

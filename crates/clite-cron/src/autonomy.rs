@@ -818,6 +818,8 @@ impl AutonomyLoop {
     /// Tick until `stop` is cancelled. Running tasks are interrupted and handed back to the
     /// queue, unpunished.
     pub async fn run(self, stop: CancellationToken) {
+        // A file dropped in the inbox is picked up at once, not at the next tick.
+        let mut signals = clite_core::signals::subscribe();
         loop {
             if stop.is_cancelled() {
                 return;
@@ -833,9 +835,25 @@ impl AutonomyLoop {
                     o["status"].as_str().unwrap_or("?")
                 );
             }
-            tokio::select! {
-                _ = stop.cancelled() => return,
-                _ = tokio::time::sleep(interval) => {}
+            let sleep = tokio::time::sleep(interval);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = &mut sleep => break,
+                    received = signals.recv() => match received {
+                        Ok(signal) if signal.kind == clite_core::signals::SignalKind::Inbox => {
+                            // Let the writer finish the file before it is read.
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            break;
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            (&mut sleep).await;
+                            break;
+                        }
+                    },
+                }
             }
         }
     }

@@ -66,7 +66,8 @@ pub fn parse_approval(text: &str) -> Option<ApprovalChoice> {
     approval_word(word.trim_end_matches(['.', ',', ';', ':', '!', '?']))
 }
 
-/// What a line that arrives during a turn does (`display.busy_input_mode`).
+/// What a line that arrives during a turn does (`display.busy_input_mode`, `queue` unless
+/// another mode is chosen).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BusyMode {
     Interrupt,
@@ -81,7 +82,8 @@ impl BusyMode {
             "queue" => BusyMode::Queue,
             "steer" => BusyMode::Steer,
             "reject" => BusyMode::Reject,
-            _ => BusyMode::Interrupt,
+            "interrupt" => BusyMode::Interrupt,
+            _ => BusyMode::Queue,
         }
     }
 }
@@ -124,6 +126,8 @@ pub struct GatewaySession {
     runtime: RwLock<Arc<Runtime>>,
     pending: Mutex<Option<Pending>>,
     queue: Mutex<VecDeque<Turn>>,
+    /// The text of the turn running now, for the answer to a message queued behind it.
+    current: Mutex<String>,
     running: AtomicBool,
     wake: Notify,
     messages: mpsc::UnboundedSender<MessageEvent>,
@@ -770,6 +774,7 @@ impl Runner {
             runtime: RwLock::new(runtime.clone()),
             pending: Mutex::new(None),
             queue: Mutex::new(VecDeque::new()),
+            current: Mutex::new(String::new()),
             running: AtomicBool::new(false),
             wake: Notify::new(),
             messages: tx,
@@ -1083,11 +1088,31 @@ impl Runner {
                     .await;
                     return;
                 }
-                BusyMode::Queue | BusyMode::Interrupt => {
+                BusyMode::Queue => {
+                    // Say at once that it landed and will be done after the current work.
+                    let ack = {
+                        let waiting = session.queue.lock().unwrap().len();
+                        let current = session.current.lock().unwrap().clone();
+                        let settings = clite_core::busy_ack::AckSettings::from_config(&self.config());
+                        clite_core::busy_ack::compose(
+                            &settings,
+                            &current,
+                            &turn.text,
+                            waiting,
+                            clite_core::busy_ack::seed(),
+                        )
+                    };
+                    let reply_to = turn.reply_to.clone();
                     session.queue.lock().unwrap().push_back(turn);
-                    if mode == BusyMode::Interrupt {
-                        session.runtime().interrupt();
+                    session.wake.notify_one();
+                    if let Some(ack) = ack {
+                        self.reply(&session.source, &ack, reply_to, None).await;
                     }
+                    return;
+                }
+                BusyMode::Interrupt => {
+                    session.queue.lock().unwrap().push_back(turn);
+                    session.runtime().interrupt();
                 }
             }
         } else {
@@ -1123,6 +1148,7 @@ impl Runner {
             };
             match next {
                 Some(turn) => {
+                    *session.current.lock().unwrap() = turn.text.clone();
                     self.run_turn(&session, turn).await;
                     session.running.store(false, Ordering::SeqCst);
                     *session.last_used.lock().unwrap() = Instant::now();

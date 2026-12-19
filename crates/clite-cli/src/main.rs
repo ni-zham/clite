@@ -30,6 +30,22 @@ fn main() {
     )));
     // ... and the skills curator, for the discoverer that offers to repair failing skills.
     clite_ext::skills::curator::install_for_loop();
+    // ... and memory consolidation, for the initiative's reflection when the user goes quiet.
+    clite_cron::wake::install_reflector(std::sync::Arc::new(|paths, config, idle_seconds| {
+        Box::pin(async move {
+            let redact: clite_memory::vault::Redactor = std::sync::Arc::new(clite_tools::gate::redact);
+            let cancel = clite_core::CancellationToken::new();
+            match clite_memory::commands::reflect_home(&paths, &config, Some(redact), idle_seconds, &cancel)
+                .await
+            {
+                Ok(report) => report.map(|r| r.summary()),
+                Err(e) => {
+                    tracing::warn!("idle reflection failed: {e}");
+                    None
+                }
+            }
+        })
+    }));
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -78,6 +94,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
     if let Err(e) = paths.ensure() {
         eprintln!("clite-rust: could not create {}: {e}", paths.home.display());
     }
+    let busy_switched = clite_core::config::migrate_busy_input_mode(&paths.home, &paths.config_file());
     let config = Config::load(&paths.config_file());
     setup_logging(&paths, config.as_ref().ok());
     tracing::info!(
@@ -85,6 +102,11 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         clite_core::VERSION,
         std::env::args().skip(1).collect::<Vec<_>>()
     );
+    if busy_switched {
+        tracing::info!(
+            "display.busy_input_mode was interrupt; switched to queue once (set it again to keep it)"
+        );
+    }
 
     match cli.command {
         Some(Command::Doctor) => return Ok(commands::doctor(&paths, config.as_ref(), &global)),

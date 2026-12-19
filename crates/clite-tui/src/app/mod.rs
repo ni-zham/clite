@@ -61,6 +61,8 @@ pub struct UiConfig {
     pub tool_progress: ToolProgress,
     pub busy_input_mode: BusyInputMode,
     pub mouse: bool,
+    /// The short answer to a message queued behind a running turn.
+    pub busy_ack: clite_core::busy_ack::AckSettings,
 }
 
 impl Default for UiConfig {
@@ -70,6 +72,7 @@ impl Default for UiConfig {
             tool_progress: ToolProgress::All,
             busy_input_mode: BusyInputMode::Queue,
             mouse: true,
+            busy_ack: clite_core::busy_ack::AckSettings::from_config(&clite_core::Config::default()),
         }
     }
 }
@@ -209,6 +212,8 @@ pub struct App {
     /// Id of the newest turn; events of older ones are dropped.
     pub turn_id: u64,
     pub queue: VecDeque<String>,
+    /// What the running (or last) turn was asked.
+    pub current_text: String,
     pub dialogs: VecDeque<Dialog>,
     pub picker: Option<Picker>,
     pub show_help: bool,
@@ -250,6 +255,7 @@ impl App {
             turn: None,
             turn_id: 0,
             queue: VecDeque::new(),
+            current_text: String::new(),
             dialogs: VecDeque::new(),
             picker: None,
             show_help: false,
@@ -804,6 +810,17 @@ impl App {
 
     fn send_message(&mut self, text: String, fx: &mut Vec<Effect>) {
         if self.busy() {
+            if self.ui.busy_input_mode == BusyInputMode::Queue
+                && let Some(ack) = clite_core::busy_ack::compose(
+                    &self.ui.busy_ack,
+                    &self.current_text,
+                    &text,
+                    self.queue.len(),
+                    clite_core::busy_ack::seed(),
+                )
+            {
+                self.transcript.push_notice(Level::Info, &ack);
+            }
             self.queue.push_back(text);
             if self.ui.busy_input_mode == BusyInputMode::Interrupt {
                 self.interrupt(fx);
@@ -815,6 +832,7 @@ impl App {
 
     fn start_turn(&mut self, text: String, fx: &mut Vec<Effect>) {
         self.turn_id += 1;
+        self.current_text = text.clone();
         self.transcript.push_user(&text);
         self.transcript.begin_turn();
         self.agents.clear();

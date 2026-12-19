@@ -138,7 +138,7 @@ impl Home {
             std::fs::write(paths.env_file(), format!("{TOKEN_ENV}={token}\n")).unwrap();
         }
         let config = Config::from_yaml(&format!(
-            "artex:\n  base_url: {base_url}\n  token_env: {TOKEN_ENV}\n  timeout: 5\n"
+            "artex:\n  base_url: {base_url}\n  token_env: {TOKEN_ENV}\n  timeout: 5\napprovals:\n  ask: all\n"
         ))
         .unwrap();
         Home { dir, paths, config }

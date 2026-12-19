@@ -35,6 +35,7 @@ pub fn ui_config(rt: &Runtime) -> UiConfig {
         tool_progress: ToolProgress::parse(&rt.tool_progress()),
         busy_input_mode: BusyInputMode::parse(&config.get_str("display.busy_input_mode")),
         mouse: config.get_bool("tui.mouse", true),
+        busy_ack: clite_core::busy_ack::AckSettings::from_config(&config),
     }
 }
 
