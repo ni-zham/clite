@@ -17,8 +17,8 @@ pub mod tool;
 pub mod types;
 
 pub use approval::{
-    ActionReviewer, ApprovalChoice, ApprovalRequest, Approver, ModeCell, PermissionMode, ReviewRequest,
-    ReviewVerdict,
+    ActionReviewer, ApprovalChoice, ApprovalRequest, Approver, ClarifyChoice, ModeCell, PermissionMode,
+    ReviewRequest, ReviewVerdict,
 };
 pub use config::Config;
 pub use error::ProviderError;

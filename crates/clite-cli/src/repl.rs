@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use clite_agent::{Runtime, SlashAction, TurnReport};
-use clite_core::approval::{ApprovalChoice, ApprovalRequest, Approver};
+use clite_core::approval::{ApprovalChoice, ApprovalRequest, Approver, ClarifyChoice};
 use clite_core::{AgentEvent, EventSink, StatusKind, SubagentEvent};
 use serde_json::{Value, json};
 
@@ -74,23 +74,63 @@ impl Approver for StdinApprover {
         answer.map(|a| parse_choice(&a, &choices)).unwrap_or(ApprovalChoice::Deny)
     }
 
-    async fn clarify(&self, question: String, choices: Vec<String>) -> Option<String> {
+    async fn clarify(&self, question: String, choices: Vec<ClarifyChoice>) -> Option<String> {
         if !self.interactive {
             return None;
         }
-        let mut prompt = format!("\n  The agent asks: {question}\n");
-        for (i, c) in choices.iter().enumerate() {
-            prompt.push_str(&format!("    {}. {c}\n", i + 1));
-        }
-        prompt.push_str("  > ");
+        let prompt = clarify_prompt(&question, &choices);
         let answer = tokio::task::spawn_blocking(move || read_answer(prompt)).await.ok().flatten()?;
-        if let Ok(n) = answer.parse::<usize>()
-            && n >= 1
-            && n <= choices.len()
-        {
-            return Some(choices[n - 1].clone());
+        match clarify_reply(&answer, &choices) {
+            ClarifyReply::Answer(a) => Some(a),
+            ClarifyReply::Skip => None,
+            ClarifyReply::Other => {
+                let ask = || read_answer("  Your answer > ".to_string());
+                let answer = tokio::task::spawn_blocking(ask).await.ok().flatten()?;
+                let answer = answer.trim().to_string();
+                (!answer.is_empty()).then_some(answer)
+            }
         }
-        (!answer.is_empty()).then_some(answer)
+    }
+}
+
+/// The plain prompt's clarify question: the choices numbered, with "type your own answer" last.
+pub fn clarify_prompt(question: &str, choices: &[ClarifyChoice]) -> String {
+    let mut prompt = format!("\n  The agent asks: {question}\n");
+    for (i, c) in choices.iter().enumerate() {
+        prompt.push_str(&format!("    {}. {}\n", i + 1, c.label));
+        if !c.description.is_empty() {
+            prompt.push_str(&format!("       {}\n", c.description));
+        }
+    }
+    if choices.is_empty() {
+        prompt.push_str("  > ");
+    } else {
+        prompt.push_str(&format!("    {}. Type your own answer\n", choices.len() + 1));
+        prompt.push_str("  Pick a number, or type your answer > ");
+    }
+    prompt
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClarifyReply {
+    Answer(String),
+    /// The "type your own answer" number: ask for the words.
+    Other,
+    Skip,
+}
+
+/// What a reply to [`clarify_prompt`] means.
+pub fn clarify_reply(reply: &str, choices: &[ClarifyChoice]) -> ClarifyReply {
+    let t = reply.trim();
+    if t.is_empty() {
+        return ClarifyReply::Skip;
+    }
+    if !choices.is_empty() && t.parse::<usize>().ok() == Some(choices.len() + 1) {
+        return ClarifyReply::Other;
+    }
+    match ClarifyChoice::pick(choices, t) {
+        Some(c) => ClarifyReply::Answer(c.label.clone()),
+        None => ClarifyReply::Answer(t.to_string()),
     }
 }
 
@@ -452,6 +492,22 @@ pub async fn run_repl(rt: Arc<Runtime>, images: Vec<String>) -> anyhow::Result<i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clarify_lists_choices_with_a_type_your_own_line() {
+        let choices =
+            vec![ClarifyChoice::with_description("main", "the stable branch"), ClarifyChoice::new("dev")];
+        let p = clarify_prompt("Which branch?", &choices);
+        assert!(p.contains("1. main\n       the stable branch\n"), "{p}");
+        assert!(p.contains("3. Type your own answer"), "{p}");
+        assert!(!clarify_prompt("Name?", &[]).contains("Type your own"));
+        assert_eq!(clarify_reply("2", &choices), ClarifyReply::Answer("dev".into()));
+        assert_eq!(clarify_reply("Main", &choices), ClarifyReply::Answer("main".into()));
+        assert_eq!(clarify_reply("3", &choices), ClarifyReply::Other);
+        assert_eq!(clarify_reply("staging please", &choices), ClarifyReply::Answer("staging please".into()));
+        assert_eq!(clarify_reply("  ", &choices), ClarifyReply::Skip);
+        assert_eq!(clarify_reply("1", &[]), ClarifyReply::Answer("1".into()));
+    }
 
     #[test]
     fn choices_parse_and_respect_the_offer() {

@@ -54,9 +54,36 @@ impl Approver for Answers {
     async fn approve(&self, _request: ApprovalRequest) -> ApprovalChoice {
         ApprovalChoice::Deny
     }
-    async fn clarify(&self, _question: String, _choices: Vec<String>) -> Option<String> {
+    async fn clarify(&self, _question: String, _choices: Vec<ClarifyChoice>) -> Option<String> {
         self.0.clone()
     }
+}
+
+#[test]
+fn clarify_choices_take_strings_or_labels_with_descriptions() {
+    let choices = clarify::parse_choices(Some(&json!([
+        "main",
+        {"label": "dev", "description": "the  work\nbranch"},
+        {"description": "no label"},
+        "main",
+        "  ",
+        {"label": "staging"},
+        {"label": "prod"},
+        "extra",
+    ])));
+    let labels: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec!["main", "dev", "staging", "prod"],
+        "blank, unlabeled and repeated ones dropped, 4 at most"
+    );
+    assert_eq!(choices[1].description, "the work branch");
+    assert_eq!(choices[0].description, "");
+    let long = "x".repeat(200);
+    let cut = clarify::parse_choices(Some(&json!([long])));
+    assert_eq!(cut[0].label.chars().count(), clarify::MAX_LABEL_CHARS);
+    assert!(clarify::parse_choices(Some(&json!("main"))).is_empty());
+    assert!(clarify::parse_choices(None).is_empty());
 }
 
 #[tokio::test]

@@ -13,7 +13,8 @@ use clite_agent::messages::{STEER_PREFIX, is_internal, is_summary, user_visible_
 use clite_agent::presentation::{result_failed, tool_diffs, tool_preview, tool_summary};
 use clite_agent::{Runtime, SlashAction, TurnReport};
 use clite_core::{
-    AgentEvent, ApprovalChoice, ApprovalRequest, Approver, EventSink, Role, StatusKind, SubagentEvent,
+    AgentEvent, ApprovalChoice, ApprovalRequest, Approver, ClarifyChoice, EventSink, Role, StatusKind,
+    SubagentEvent,
 };
 
 use crate::hub::Hub;
@@ -128,8 +129,10 @@ impl Approver for RpcApprover {
             .unwrap_or(ApprovalChoice::Deny)
     }
 
-    async fn clarify(&self, question: String, choices: Vec<String>) -> Option<String> {
+    async fn clarify(&self, question: String, choices: Vec<ClarifyChoice>) -> Option<String> {
         let server = self.link.server()?;
+        // The contract carries labels only; a client shows no descriptions.
+        let choices = ClarifyChoice::labels(&choices);
         let params = json!({"session_id": self.link.id(), "question": question, "choices": choices});
         let reply =
             server.request_client("clarify.request", params, crate::protocol::SERVER_REQUEST_TIMEOUT).await?;

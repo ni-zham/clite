@@ -6,15 +6,17 @@
 //! prefixes are listed here so every platform routes their presses back to the runner.
 
 use clite_agent::slash::REASONING_EFFORTS;
+use clite_core::ClarifyChoice;
 
 use crate::event::{Button, Keyboard, SessionSource};
 
 pub const APPROVAL_PREFIX: &str = "ap";
+pub const CLARIFY_PREFIX: &str = "cq";
 pub const MODEL_PICKER_PREFIX: &str = "mp";
 pub const REASONING_PICKER_PREFIX: &str = "rp";
 
 /// The prefixes of the gateway's own buttons.
-pub const CALLBACK_PREFIXES: &[&str] = &["ap:", "mp:", "rp:"];
+pub const CALLBACK_PREFIXES: &[&str] = &["ap:", "cq:", "mp:", "rp:"];
 /// The autonomous loop's operator buttons (`op:`, `oq:`, `pp:`, `fb:`).
 pub use clite_cron::operator::OPERATOR_PREFIXES;
 
@@ -37,6 +39,68 @@ pub fn approval_keyboard(key: &str, offered: &[&str]) -> Keyboard {
         .map(|(label, choice)| Button::callback(*label, format!("{APPROVAL_PREFIX}:{key}:{choice}")))
         .collect();
     buttons.chunks(2).map(|row| row.to_vec()).collect()
+}
+
+/// The button that lets the user type an answer of their own.
+pub const CLARIFY_OTHER_LABEL: &str = "Type my own answer";
+/// The payload word of that button.
+pub const CLARIFY_OTHER: &str = "other";
+
+/// A clarify question's buttons, one choice to a row so long answers stay readable, then the
+/// "type my own answer" button. Each press carries the choice's number, bound to `key`.
+pub fn clarify_keyboard(key: &str, choices: &[ClarifyChoice], label_bytes: Option<usize>) -> Keyboard {
+    let mut rows: Keyboard = choices
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            vec![Button::callback(
+                button_label(&c.label, false, label_bytes),
+                format!("{CLARIFY_PREFIX}:{key}:{}", i + 1),
+            )]
+        })
+        .collect();
+    rows.push(vec![Button::callback(
+        button_label(CLARIFY_OTHER_LABEL, false, label_bytes),
+        format!("{CLARIFY_PREFIX}:{key}:{CLARIFY_OTHER}"),
+    )]);
+    rows
+}
+
+/// The text a clarify question goes out with: the question, and the choices with what each
+/// means when the model said. With `buttons` the choices are pressed, otherwise numbered.
+pub fn clarify_text(question: &str, choices: &[ClarifyChoice], buttons: bool) -> String {
+    let mut text = question.trim().to_string();
+    if choices.is_empty() {
+        return text;
+    }
+    let described = choices.iter().any(|c| !c.description.is_empty());
+    if buttons && !described {
+        text.push_str("\n\nPick an answer below, or type your own.");
+        return text;
+    }
+    text.push('\n');
+    for (i, c) in choices.iter().enumerate() {
+        text.push_str(&format!("\n{}. {}", i + 1, c.label));
+        if !c.description.is_empty() {
+            text.push_str(&format!(": {}", c.description));
+        }
+    }
+    if buttons {
+        text.push_str("\n\nPick an answer below, or type your own.");
+    } else {
+        text.push_str("\n\nReply with a number, or type your own answer.");
+    }
+    text
+}
+
+/// What a clarify button's payload picks: `Some(Some(label))` a choice, `Some(None)` the
+/// "type my own answer" button, None a payload that names nothing.
+pub fn clarify_pick(word: &str, choices: &[ClarifyChoice]) -> Option<Option<String>> {
+    if word == CLARIFY_OTHER {
+        return Some(None);
+    }
+    let n: usize = word.parse().ok()?;
+    choices.get(n.checked_sub(1)?).map(|c| Some(c.label.clone()))
 }
 
 /// Buttons given as JSON (`[[{"text", "callback_data"}]]`, as the autonomous loop writes

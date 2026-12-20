@@ -247,3 +247,66 @@ async fn the_acknowledgement_can_be_turned_off() {
     let texts = h.local.wait_for("You said: bikin laporan penjualan", WAIT).await.expect("runs");
     assert!(!texts.iter().any(|t| t.contains("Bos")), "{texts:?}");
 }
+
+const CLARIFY: &str = r#"!clarify {"question": "Which branch?", "choices": ["main", {"label": "dev", "description": "the work branch"}]}"#;
+
+#[tokio::test]
+async fn a_clarify_question_comes_with_a_button_per_choice() {
+    let h = harness().await;
+    h.local.inject("alice", CLARIFY);
+    h.local.wait_for("Pick an answer below", WAIT).await.expect("question with buttons");
+    let prompt = h.local.outbox().into_iter().find(|m| m.text.contains("Pick an answer below")).unwrap();
+    assert!(prompt.text.contains("2. dev: the work branch"), "{}", prompt.text);
+    let keyboard = prompt.buttons.clone().expect("buttons");
+    let labels: Vec<&str> = keyboard.iter().flatten().map(|b| b.text.as_str()).collect();
+    assert_eq!(labels, vec!["main", "dev", "Type my own answer"]);
+    let dev = keyboard[1][0].data.clone().unwrap();
+    let source = LocalAdapter::source("alice", ChatType::Dm, None);
+    h.local.press(LocalAdapter::source("mallory", ChatType::Dm, None), &dev, &prompt.message_id);
+    h.local.press(source.clone(), "cq:nope:1", &prompt.message_id);
+    h.local.press(source.clone(), &dev, &prompt.message_id);
+    h.local.wait_for("The clarify tool returned", WAIT).await.expect("turn finishes");
+    let done = h.local.outbox().into_iter().find(|m| m.text.contains("The clarify tool returned")).unwrap();
+    assert!(done.text.contains("answer: dev"), "{}", done.text);
+    let answers = h.local.callback_answers();
+    assert_eq!(answers, vec!["You are not authorized.", "This question has expired.", "Answer sent."]);
+    let edited = h.local.outbox().into_iter().find(|m| m.message_id == prompt.message_id).unwrap();
+    assert_eq!(edited.text, "Which branch?\n\nAnswer: dev");
+    assert!(edited.buttons.unwrap().is_empty(), "the buttons go once it is answered");
+}
+
+#[tokio::test]
+async fn type_my_own_answer_waits_for_the_next_message() {
+    let h = harness().await;
+    h.local.inject("alice", CLARIFY);
+    h.local.wait_for("Pick an answer below", WAIT).await.expect("question with buttons");
+    let prompt = h.local.outbox().into_iter().find(|m| m.text.contains("Pick an answer below")).unwrap();
+    let other = prompt.buttons.clone().unwrap().last().unwrap()[0].data.clone().unwrap();
+    let source = LocalAdapter::source("alice", ChatType::Dm, None);
+    h.local.press(source.clone(), &other, &prompt.message_id);
+    h.local.press(source.clone(), &other, &prompt.message_id);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let waiting = h.local.outbox().into_iter().find(|m| m.message_id == prompt.message_id).unwrap();
+    assert!(
+        waiting.text.ends_with("Pick an answer below, or type your own.\n\nType your answer as a message.")
+    );
+    assert_eq!(waiting.buttons.unwrap().len(), 3, "the choices stay");
+    h.local.inject("alice", "staging, please");
+    h.local.wait_for("The clarify tool returned", WAIT).await.expect("turn finishes");
+    let done = h.local.outbox().into_iter().find(|m| m.text.contains("The clarify tool returned")).unwrap();
+    assert!(done.text.contains("staging, please"), "{}", done.text);
+    let edited = h.local.outbox().into_iter().find(|m| m.message_id == prompt.message_id).unwrap();
+    assert_eq!(edited.text, "Which branch?\n\nAnswer: staging, please");
+}
+
+#[tokio::test]
+async fn without_buttons_a_clarify_question_is_numbered() {
+    let h = harness_with("", LocalAdapter::build(&["alice"], false, false)).await;
+    h.local.inject("alice", CLARIFY);
+    let texts = h.local.wait_for("Reply with a number", WAIT).await.expect("numbered question");
+    assert!(has(&texts, "1. main\n2. dev: the work branch"), "{texts:?}");
+    h.local.inject("alice", "2");
+    h.local.wait_for("The clarify tool returned", WAIT).await.expect("turn finishes");
+    let done = h.local.outbox().into_iter().find(|m| m.text.contains("The clarify tool returned")).unwrap();
+    assert!(done.text.contains("answer: dev"), "{}", done.text);
+}
