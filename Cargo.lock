@@ -950,6 +950,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "clite-a2a",
  "clite-computer",
  "clite-core",
  "clite-cron",

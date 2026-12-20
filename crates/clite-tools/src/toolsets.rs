@@ -52,6 +52,7 @@ const CLI_INCLUDES: &[&str] = &[
     "browser",
     "messaging",
     "computer",
+    "agents",
 ];
 const CRON_INCLUDES: &[&str] = &[
     "terminal",
@@ -142,7 +143,7 @@ pub const TOOLSETS: &[ToolsetSpec] = &[
     ToolsetSpec {
         name: "autonomy",
         description: "Queue unattended work with priority, retry, verification and escalation",
-        tools: &["agent_task"],
+        tools: &["a2a_task"],
         includes: &[],
     },
     ToolsetSpec {
@@ -156,6 +157,13 @@ pub const TOOLSETS: &[ToolsetSpec] = &[
         name: "computer",
         description: "See and control this computer's screen: screenshots, mouse and keyboard",
         tools: &["computer"],
+        includes: &[],
+    },
+    // In the CLI and gateway toolsets, but available only with `agents.enabled: true` and peers.
+    ToolsetSpec {
+        name: "agents",
+        description: "Pass work to other AI agents over A2A (Hermes, a hub such as Nexa)",
+        tools: &["a2a_list", "a2a_send", "a2a_task", "a2a_cancel"],
         includes: &[],
     },
     // Not in any platform toolset: enable it with `toolsets: [..., mikrotik]`.

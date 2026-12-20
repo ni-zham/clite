@@ -101,7 +101,7 @@ impl Trace {
 
 // ── which session works for which incoming task ──────────────────────────────────────────
 
-/// The trace of the incoming task each running session serves, so the `agent_send` tool in
+/// The trace of the incoming task each running session serves, so the `a2a_send` tool in
 /// that session can count the hop (and refuse when the policy forbids passing work on).
 #[derive(Debug, Clone)]
 pub struct SessionLink {
