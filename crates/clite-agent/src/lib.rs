@@ -8,6 +8,7 @@ pub mod delegation;
 pub mod deps;
 mod ext;
 pub mod goal;
+pub mod graph_tool;
 pub mod memory;
 pub mod messages;
 pub mod presentation;

@@ -158,6 +158,8 @@ struct ManagerState {
     injected: HashSet<String>,
     /// Vault items already shown in this session (each is injected once).
     vault_shown: HashSet<i64>,
+    /// Relations between things already shown in this session.
+    links_shown: HashSet<i64>,
     /// Fresh MEMORY.md/USER.md entries (and vault texts) already shown in this session.
     fresh_shown: HashSet<String>,
     /// For corrections: the facts shown in the last turn, and that turn's exchange.
@@ -254,6 +256,7 @@ impl MemoryManager {
             g.recalled_for.clear();
             g.injected.clear();
             g.vault_shown.clear();
+            g.links_shown.clear();
             g.fresh_shown.clear();
             g.turn_shown.clear();
             g.last_exchange = None;
@@ -353,6 +356,7 @@ impl MemoryManager {
         }
         if let Some(vault) = &vault {
             parts.push(self.vault_facts(vault, query));
+            parts.push(self.links_for(vault, query));
             parts.push(self.corrections_for(vault, query));
         }
         parts.push(self.fresh_entries(&keywords));
@@ -500,6 +504,24 @@ impl MemoryManager {
             })
             .collect();
         format!("Known facts:\n{}", lines.join("\n"))
+    }
+
+    /// How the things this message names connect (the vault's relation graph), one hop out,
+    /// each link once per session. A question that needs more steps uses `memory_graph`.
+    fn links_for(&self, vault: &MemoryVault, query: &str) -> String {
+        let mut g = self.inner.lock().unwrap();
+        let found: Vec<clite_memory::Relation> = vault
+            .relations_mentioned(query, self.vault_limit * 2 + 4)
+            .into_iter()
+            .filter(|r| !g.links_shown.contains(&r.id))
+            .take(self.vault_limit * 2)
+            .collect();
+        if found.is_empty() {
+            return String::new();
+        }
+        g.links_shown.extend(found.iter().map(|r| r.id));
+        let lines: Vec<String> = found.iter().map(|r| format!("- {}", r.line())).collect();
+        format!("How these connect (follow further with memory_graph):\n{}", lines.join("\n"))
     }
 
     /// Corrections the user gave before on something like this message.

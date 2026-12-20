@@ -38,6 +38,19 @@ pub enum MemoryAction {
     Forget { id: i64 },
     /// Turn finished sessions into facts now.
     Consolidate,
+    /// The links between things: all of them, what one thing reaches, or how two connect.
+    Graph {
+        /// Start from this thing (all links when left out).
+        entity: Option<String>,
+        /// With an entity: the chain of links from it to this one.
+        #[arg(long)]
+        to: Option<String>,
+        /// How many links away at most.
+        #[arg(long, default_value_t = 2)]
+        hops: usize,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
 }
 
 fn redactor() -> clite_memory::vault::Redactor {
@@ -103,6 +116,11 @@ pub async fn command(paths: &Paths, config: &Config, action: Option<MemoryAction
             println!("{line}");
             i32::from(!done)
         }
+        MemoryAction::Graph { entity, to, hops, limit } => {
+            let (text, found) = vault_commands::graph(&vault, entity.as_deref(), to.as_deref(), hops, limit);
+            println!("{text}");
+            i32::from(!found)
+        }
         MemoryAction::Show | MemoryAction::Consolidate => unreachable!("handled above"),
     }
 }
@@ -158,10 +176,48 @@ mod tests {
             Some(Command::Memory { action: Some(MemoryAction::Forget { id: 12 }) })
         ));
         assert!(Cli::try_parse_from(["clite-rust", "memory", "facts", "--kind", "note"]).is_err());
+        match parse(&["memory", "graph", "Supplier A", "--to", "Toko Maju", "--hops", "4"]).command {
+            Some(Command::Memory {
+                action: Some(MemoryAction::Graph { entity, to, hops: 4, limit: 50 }),
+            }) => {
+                assert_eq!(entity.as_deref(), Some("Supplier A"));
+                assert_eq!(to.as_deref(), Some("Toko Maju"));
+            }
+            other => panic!("{other:?}"),
+        }
         assert!(matches!(
             parse(&["insights", "--days", "7", "--json"]).command,
             Some(Command::Insights { days: 7, json: true })
         ));
+    }
+
+    #[tokio::test]
+    async fn memory_graph_lists_walks_and_connects() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("home"));
+        let config = Config::default();
+        let vault = vault_commands::open_home_vault(&paths, &config, None).unwrap();
+        for (s, p, o) in [
+            ("Supplier A", "memasok", "resin"),
+            ("resin", "bahan untuk", "bracket"),
+            ("Toko Maju", "memesan", "bracket"),
+        ] {
+            vault.relate(clite_memory::NewRelation::new(s, p, o).origin("user_said")).unwrap();
+        }
+        let (all, found) = vault_commands::graph(&vault, None, None, 2, 50);
+        assert!(found && all.starts_with("3 links between 4 things"), "{all}");
+        let (walk, _) = vault_commands::graph(&vault, Some("Supplier A"), None, 1, 50);
+        assert_eq!(walk.lines().count(), 1);
+        let (chain, found) = vault_commands::graph(&vault, Some("Supplier A"), Some("Toko Maju"), 4, 50);
+        assert!(found && chain.contains("3. Toko Maju —memesan→ bracket"), "{chain}");
+        let (none, found) = vault_commands::graph(&vault, Some("Supplier A"), Some("Toko Maju"), 2, 50);
+        assert!(!found && none.contains("not connected"));
+        drop(vault);
+        assert_eq!(
+            command(&paths, &config, Some(MemoryAction::Graph { entity: None, to: None, hops: 2, limit: 5 }))
+                .await,
+            0
+        );
     }
 
     #[tokio::test]

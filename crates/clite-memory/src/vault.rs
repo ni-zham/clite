@@ -181,7 +181,7 @@ pub fn origin_rank(origin: &str) -> i32 {
     }
 }
 
-fn check_origin(origin: &str) -> Result<String, VaultError> {
+pub(crate) fn check_origin(origin: &str) -> Result<String, VaultError> {
     let origin = origin.trim();
     if !origin.is_empty() && !ORIGINS.contains(&origin) {
         return verr(format!("origin must be one of {}", ORIGINS.join(", ")));
@@ -191,7 +191,7 @@ fn check_origin(origin: &str) -> Result<String, VaultError> {
 
 static NON_WORD: Lazy<Regex> = Lazy::new(|| Regex::new(r"[^\w\s]").unwrap());
 
-fn normalize(text: &str) -> String {
+pub(crate) fn normalize(text: &str) -> String {
     NON_WORD.replace_all(&text.to_lowercase(), "").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -200,11 +200,11 @@ fn norm_hash(text: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn collapse(text: &str) -> String {
+pub(crate) fn collapse(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn truncate_chars(text: &str, n: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, n: usize) -> String {
     text.chars().take(n).collect()
 }
 
@@ -331,6 +331,7 @@ impl MemoryVault {
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(crate::graph::SCHEMA)?;
         let present: HashSet<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(items)")?;
             stmt.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<_>>()?
@@ -377,11 +378,11 @@ impl MemoryVault {
         &self.hasher.space
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn redact(&self, text: &str) -> String {
+    pub(crate) fn redact(&self, text: &str) -> String {
         match &self.redactor {
             Some(redact) => redact(text),
             None => text.to_string(),
@@ -389,14 +390,17 @@ impl MemoryVault {
     }
 
     /// Ask `pre_memory_write` guards; their reason when the write may not happen.
-    fn write_guard(&self, action: &str, content: &str, old_text: &str) -> Option<String> {
+    pub(crate) fn write_guard(&self, action: &str, content: &str, old_text: &str) -> Option<String> {
         let home = self.hook_home.as_ref()?;
         crate::guard::memory_write_guard(home, action, "vault", content, old_text)
     }
 
     /// Run `f` inside one transaction: committed when it returns Ok, rolled back otherwise,
     /// so a write that failed halfway (an item inserted, its vector not) never stays.
-    fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T, VaultError>) -> Result<T, VaultError> {
+    pub(crate) fn write<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, VaultError>,
+    ) -> Result<T, VaultError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let out = f(&tx)?;
