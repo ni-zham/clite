@@ -605,15 +605,38 @@ pub async fn command(
             }
             let data = state.read();
             let settings = clite_cron::initiative::InitiativeSettings::from_config(&config);
+            let habits = if settings.learn_habits {
+                clite_cron::habits::HabitStore::new(&state.directory).refresh(
+                    &paths.state_db(),
+                    &data,
+                    now,
+                    &settings.timezone,
+                    false,
+                )
+            } else {
+                clite_cron::habits::Habits::default()
+            };
+            let settings = settings.with_habits(&habits);
             match clite_cron::initiative::blocked_reason(now, &data, &settings) {
                 Some(reason) => println!("Not starting a conversation now: {reason}"),
                 None => println!("May start a conversation when something is worth it."),
             }
             let home = clite_cron::Autonomy::for_home(&paths, &config);
             let topics = clite_cron::initiative::gather_topics(&home, &settings, now, &data);
+            if settings.learn_habits {
+                if let Some(until) = habits.wait_until(now, &settings.timezone) {
+                    println!(
+                        "The user is rarely around at this hour: a question waits until {}.",
+                        local_when(Some(until))
+                    );
+                }
+                for line in habits.summary(now, &settings.timezone) {
+                    println!("{line}");
+                }
+            }
             println!(
                 "Tension {:.2} (asks from {:.2}) from {} topic(s).",
-                clite_cron::initiative::tension(&topics),
+                clite_cron::initiative::tension_with(&topics, &habits),
                 settings.tension_threshold,
                 topics.len()
             );
