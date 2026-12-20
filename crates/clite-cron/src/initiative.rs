@@ -31,6 +31,11 @@
 //! Topics also come from the memory vault ([`Autonomy::memory`]): open loops, facts relied on
 //! that nobody confirmed for long (`initiative.check_stale_facts`), and recent context.
 //!
+//! What C-lite learned of the user's habits ([`crate::habits`]) shapes the timing: an hour they
+//! are rarely around in waits for the next one they usually are (a watch hit does not wait),
+//! "active" lasts as long as they usually pause, and a kind of question they usually answer
+//! pulls harder than one they leave alone (`initiative.learn_habits`).
+//!
 //! The gateway's `/diam [duration]` silences it (until `/bicara` when no duration is given), and
 //! every message in the operator chat is noted ([`InitiativeState::note_user_message`]).
 
@@ -48,6 +53,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::answers::Autonomy;
 use crate::goals::{ACTIVE, GoalStore};
+use crate::habits::{HabitStore, Habits};
 use crate::reports::{in_quiet_hours, local_time};
 use crate::scheduler::{JobRunner, SideModel};
 use crate::tasks::{ESCALATED, PROPOSED, Task, clip, num, status, text};
@@ -103,6 +109,13 @@ pub struct InitiativeSettings {
     pub idle_minutes: f64,
     /// `initiative.wake_seconds` (20): how long to gather a burst of signals before looking.
     pub wake_seconds: f64,
+    /// `initiative.learn_habits` (true): time questions by when and to what the user usually
+    /// answers ([`crate::habits`]).
+    pub learn_habits: bool,
+    /// Whether `initiative.active_grace_minutes` was set: a learned pause never overrides it.
+    pub active_grace_configured: bool,
+    /// Whether `initiative.idle_minutes` was set (likewise).
+    pub idle_configured: bool,
 }
 
 impl InitiativeSettings {
@@ -132,7 +145,28 @@ impl InitiativeSettings {
             tension_threshold: f("initiative.tension_threshold", 0.75).clamp(0.0, 1.0),
             idle_minutes: f("initiative.idle_minutes", 5.0).max(0.0),
             wake_seconds: f("initiative.wake_seconds", 20.0).clamp(1.0, 600.0),
+            learn_habits: config.get_bool("initiative.learn_habits", true),
+            active_grace_configured: config.get("initiative.active_grace_minutes").is_some(),
+            idle_configured: config.get("initiative.idle_minutes").is_some(),
         }
+    }
+
+    /// These settings with what was learned of the user's habits in force: how long they count
+    /// as still in the conversation, and how long a quiet spell must last before the finished
+    /// conversation is reflected on, follow their usual pause, unless configured.
+    pub fn with_habits(&self, habits: &Habits) -> InitiativeSettings {
+        let mut settings = self.clone();
+        let Some(grace) = habits.active_grace_minutes().filter(|_| self.learn_habits) else {
+            return settings;
+        };
+        if !self.active_grace_configured {
+            settings.active_grace_minutes = grace;
+        }
+        // A user who often pauses ten minutes mid-conversation is not done after five.
+        if !self.idle_configured && settings.idle_minutes > 0.0 {
+            settings.idle_minutes = grace;
+        }
+        settings
     }
 }
 
@@ -245,6 +279,20 @@ impl InitiativeState {
         self.change(|data| {
             data.insert("quiet_until".into(), json!(until));
         });
+    }
+
+    /// A question is waiting for an hour the user is usually around in; `true` when this is
+    /// news (another hour than the wait already noted), so it is audited once.
+    pub fn note_wait(&self, until: f64) -> bool {
+        self.change(|data| {
+            let held = data.get("waiting_until").and_then(Value::as_f64);
+            if held == Some(until) {
+                return false;
+            }
+            data.insert("waiting_until".into(), json!(until));
+            true
+        })
+        .unwrap_or(false)
     }
 
     pub fn resume(&self) {
@@ -549,8 +597,21 @@ pub fn weight(kind: &str) -> f64 {
 /// to the rest without passing 1 (`1 - Π(1 - w)`). One task that gave up is enough; one open
 /// loop is not, four are.
 pub fn tension(topics: &[Topic]) -> f64 {
-    1.0 - topics.iter().map(|t| 1.0 - weight(&t.kind)).product::<f64>()
+    tension_with(topics, &Habits::default())
 }
+
+/// [`tension`] with each kind's weight scaled by how often the user answered that kind
+/// ([`Habits::kind_factor`]), never past 0.95: a kind they always leave unanswered needs more
+/// company before it is worth a question, one they always answer needs less.
+pub fn tension_with(topics: &[Topic], habits: &Habits) -> f64 {
+    1.0 - topics
+        .iter()
+        .map(|t| 1.0 - (weight(&t.kind) * habits.kind_factor(&t.kind)).min(0.95))
+        .product::<f64>()
+}
+
+/// Kinds of topic that do not wait for an hour the user is usually around in.
+const URGENT_KINDS: &[&str] = &["watch"];
 
 pub const INITIATIVE_PROMPT: &str = "\
 You are C-lite, the user's personal agent. You may start a conversation with them in their \
@@ -631,6 +692,9 @@ pub async fn initiative_tick(
     now: f64,
 ) -> Option<Value> {
     let data = state.read();
+    let habits =
+        if settings.learn_habits { HabitStore::new(&state.directory).read() } else { Habits::default() };
+    let settings = &settings.with_habits(&habits);
     if let Some(reason) = blocked_reason(now, &data, settings) {
         tracing::debug!("no initiative now: {reason}");
         return None;
@@ -639,13 +703,33 @@ pub async fn initiative_tick(
     if topics.is_empty() {
         return None;
     }
-    let pressure = tension(&topics);
+    let pressure = tension_with(&topics, &habits);
     if pressure < settings.tension_threshold {
         tracing::debug!("no initiative now: tension {pressure:.2} < {:.2}", settings.tension_threshold);
         return None;
     }
+    if !topics.iter().any(|t| URGENT_KINDS.contains(&t.kind.as_str()))
+        && let Some(until) = habits.wait_until(now, &settings.timezone)
+    {
+        tracing::debug!(
+            "no initiative now: the user is rarely around at this hour; waiting until {until:.0}"
+        );
+        if state.note_wait(until) {
+            home.guard.audit(
+                "initiative_waited",
+                now,
+                json!({"until": until, "why": "the user is rarely around at this hour",
+                       "tension": (pressure * 100.0).round() / 100.0}),
+            );
+        }
+        return None;
+    }
     let side = side?;
-    let preferences = home.feedback.preferences_text(8, now);
+    let preferences = [home.feedback.preferences_text(8, now), habits.note(now, &settings.timezone)]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
     let (topic, message) = compose(&topics, &preferences, settings.offer_automation, side).await?;
     let reference = home.feedback.remember(&format!("initiative:{}", topic.kind), topic.about(), None, now);
     if !post.post(&message, &reference).await {
@@ -674,11 +758,14 @@ impl InitiativeLoop {
         use crate::wake::{Due, Plan, Why};
         use tokio::sync::broadcast::error::RecvError;
         let mut signals = clite_core::signals::subscribe();
+        let state = InitiativeState::for_home(&self.paths);
+        let habit_store = HabitStore::new(&state.directory);
+        // The settings with the learned habits in force (how long the user counts as active).
         let settings_now = || {
             let config = Config::load(&self.paths.config_file()).unwrap_or_default();
-            (InitiativeSettings::from_config(&config), config)
+            let settings = InitiativeSettings::from_config(&config);
+            (settings.with_habits(&habit_store.read()), config)
         };
-        let state = InitiativeState::for_home(&self.paths);
         let last_user =
             |s: &InitiativeState| s.read().get("last_user_at").and_then(Value::as_f64).unwrap_or(0.0);
         let mut plan = Plan::new(crate::now(), last_user(&state), &settings_now().0);
@@ -712,15 +799,26 @@ impl InitiativeLoop {
                             if crate::spending::lean(&home, now) {
                                 continue; // the budget is for the work, not for small talk
                             }
+                            let habits = if settings.learn_habits {
+                                habit_store.refresh(&self.paths.state_db(), &state.read(), now, &settings.timezone, false)
+                            } else {
+                                Habits::default()
+                            };
+                            let settings = settings.with_habits(&habits);
                             let side = self.runner.side_model();
                             let asked =
                                 initiative_tick(&home, &state, &settings, side.as_deref(), self.post.as_ref(), now)
                                     .await;
-                            if asked.is_none()
-                                && why != Why::Clock
-                                && let Some(until) = active_until(now, &state.read(), &settings)
-                            {
-                                plan.defer(until + 1.0);
+                            if asked.is_none() {
+                                if why != Why::Clock
+                                    && let Some(until) = active_until(now, &state.read(), &settings)
+                                {
+                                    plan.defer(until + 1.0);
+                                } else if let Some(until) = habits.wait_until(now, &settings.timezone) {
+                                    // An hour the user is rarely around in: look again when they
+                                    // usually are.
+                                    plan.defer(until);
+                                }
                             }
                         }
                         None => {}
@@ -1058,5 +1156,93 @@ mod tests {
 
     fn data_with_last(at: f64) -> Map<String, Value> {
         data(json!({"asked": [], "last_user_at": at}))
+    }
+
+    fn learned_habits(w: &World) {
+        let today = NOW - 10.0 * HOUR;
+        let mut times = Vec::new();
+        for day in 1..=30 {
+            for n in 0..3 {
+                times.push(today - f64::from(day) * 86400.0 + 20.0 * HOUR + f64::from(n) * 240.0);
+            }
+        }
+        let habits = Habits::learn(&times, &Map::new(), NOW, "UTC");
+        assert!(habits.ready());
+        let store = HabitStore::new(&w.state.directory);
+        std::fs::create_dir_all(&store.directory).unwrap();
+        std::fs::write(store.path(), serde_json::to_vec(&habits).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_hour_the_user_is_rarely_around_in_waits_for_a_usual_one() {
+        let w = world();
+        learned_habits(&w); // writes only around 20:00; NOW is 10:00
+        let key = format!("task:{}:question", stuck_task(&w, 7.0, "Deploy staging"));
+        let posted = Posted::default();
+        let side = choose(&key);
+        assert!(initiative_tick(&w.home, &w.state, &w.settings, Some(&side), &posted, NOW).await.is_none());
+        assert!(side.prompts.lock().unwrap().is_empty(), "no model was asked");
+        assert_eq!(w.state.read()["waiting_until"], json!(NOW + 10.0 * HOUR));
+        let audit = || std::fs::read_to_string(w.home.guard.audit_path()).unwrap_or_default();
+        assert_eq!(audit().matches("initiative_waited").count(), 1);
+        // A second look in the same hour waits for the same evening: audited once.
+        let side = choose(&key);
+        assert!(
+            initiative_tick(&w.home, &w.state, &w.settings, Some(&side), &posted, NOW + 600.0)
+                .await
+                .is_none()
+        );
+        assert_eq!(audit().matches("initiative_waited").count(), 1);
+        // At 20:30 it asks, and the model hears how the user answers.
+        let side = choose(&key);
+        let sent =
+            initiative_tick(&w.home, &w.state, &w.settings, Some(&side), &posted, NOW + 10.5 * HOUR).await;
+        assert!(sent.is_some());
+        assert!(side.prompts.lock().unwrap()[0].1.contains("usually around at 20-21"));
+        // Learning switched off: 10:00 is fine again.
+        let w = world();
+        learned_habits(&w);
+        let key = format!("task:{}:question", stuck_task(&w, 7.0, "Deploy staging"));
+        let off = InitiativeSettings { learn_habits: false, ..w.settings.clone() };
+        let side = choose(&key);
+        assert!(initiative_tick(&w.home, &w.state, &off, Some(&side), &posted, NOW).await.is_some());
+    }
+
+    #[test]
+    fn the_learned_pause_sets_how_long_the_user_counts_as_active() {
+        let w = world();
+        learned_habits(&w); // pauses of four minutes: active for six
+        let habits = HabitStore::new(&w.state.directory).read();
+        let learned = w.settings.with_habits(&habits);
+        assert_eq!(learned.active_grace_minutes, 6.0);
+        assert_eq!(learned.idle_minutes, 6.0, "reflection waits for the usual pause too");
+        let last = data_with_last(NOW - 10.0 * 60.0);
+        assert_eq!(blocked_reason(NOW, &last, &w.settings).as_deref(), Some("the user is active"));
+        assert_ne!(blocked_reason(NOW, &last, &learned).as_deref(), Some("the user is active"));
+        // A configured grace stays.
+        let config = Config::from_yaml("initiative:\n  active_grace_minutes: 30\n").unwrap();
+        let fixed = InitiativeSettings::from_config(&config).with_habits(&habits);
+        assert_eq!(fixed.active_grace_minutes, 30.0);
+        assert_eq!(fixed.idle_minutes, 6.0);
+        let off = Config::from_yaml("initiative:\n  idle_minutes: 0\n").unwrap();
+        assert_eq!(InitiativeSettings::from_config(&off).with_habits(&habits).idle_minutes, 0.0);
+    }
+
+    #[test]
+    fn kinds_the_user_ignores_need_more_company() {
+        let mut asked = Vec::new();
+        for n in 0..3 {
+            asked.push(json!({"at": NOW - f64::from(n + 2) * 86400.0, "kind": "goal"}));
+        }
+        let habits = Habits::learn(&[], &data(json!({"asked": asked})), NOW, "UTC");
+        let goal = Topic {
+            key: "goal:g".into(),
+            kind: "goal".into(),
+            text: String::new(),
+            why_now: String::new(),
+            subject: String::new(),
+        };
+        assert!((tension(std::slice::from_ref(&goal)) - 0.6).abs() < 1e-9);
+        assert!((tension_with(&[goal], &habits) - 0.3).abs() < 1e-9);
     }
 }

@@ -13,7 +13,7 @@ default = []
 # The real backend: xcap for capture, enigo for input. Off by default so the workspace builds
 # and tests without display libraries. The platform features only pick the native backend's
 # extras; the code path is the same.
-native = ["dep:xcap", "dep:enigo", "enigo/x11rb", "dep:zbus", "dep:win-a11y"]
+native = ["dep:xcap", "dep:enigo", "enigo/x11rb", "dep:zbus", "dep:x11rb", "dep:win-a11y"]
 # Linux X11 (needs libxcb, libxrandr, libdbus and libpipewire development files to build).
 x11 = ["native"]
 # Linux Wayland: input through the virtual-pointer/keyboard protocols (wlroots compositors).
@@ -33,6 +33,9 @@ enigo = { version = "0.6", default-features = false, optional = true }
 # Linux: AT-SPI over D-Bus. zbus is already in the native build (the screen-capture portal).
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "6", default-features = false, features = ["default-rt"], optional = true }
+# The window title X11 programs set only the old way (WM_NAME), which xcap does not read.
+# x11rb is already in the native build (enigo's X11 input).
+x11rb = { version = "0.13", optional = true }
 
 # Windows: UI Automation. The `windows` crate is already in the native build (xcap).
 [target.'cfg(windows)'.dependencies]

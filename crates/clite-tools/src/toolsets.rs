@@ -107,7 +107,7 @@ pub const TOOLSETS: &[ToolsetSpec] = &[
     ToolsetSpec {
         name: "memory",
         description: "Persistent notes across sessions",
-        tools: &["memory", "recall"],
+        tools: &["memory", "recall", "memory_graph"],
         includes: &[],
     },
     ToolsetSpec {

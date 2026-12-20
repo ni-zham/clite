@@ -97,15 +97,15 @@ Workspace Cargo dengan 16 crate di `crates/`:
 | `clite-tools` | Tool bawaan (file, terminal, process, execute_code, todo, web, skills, delegate_task, mikrotik, artex, computer) dan gerbang persetujuan |
 | `clite-agent` | Loop agent, retry dan fallback, kompresi konteks, subagent, prompt sistem, runtime sesi, slash command |
 | `clite-state` | Penyimpanan sesi (SQLite + FTS5), `MEMORY.md`/`USER.md`, jurnal sesi |
-| `clite-memory` | Memori jangka panjang: vault fakta, episode, pelajaran dan open loop, recall hibrida, konsolidasi |
+| `clite-memory` | Memori jangka panjang: vault fakta, episode, pelajaran dan open loop, graf relasi antar hal, recall hibrida, konsolidasi |
 | `clite-ext` | MCP client, plugin, shell hook, skills hub dan skill bawaan |
 | `clite-tui` | TUI (ratatui) |
 | `clite-rpc` | Protokol JSON-RPC untuk semua front-end (stdio dan WebSocket), ACP untuk editor |
 | `clite-server` | Server HTTP dan WebSocket: dashboard tertanam, token akses, API kompatibel OpenAI opsional, webhook |
 | `clite-gateway` | Gateway chat: Telegram, Discord, Slack, WhatsApp |
-| `clite-cron` | Tugas terjadwal, goal jangka panjang, loop tugas otonom |
+| `clite-cron` | Tugas terjadwal, goal jangka panjang, loop tugas otonom, inisiatif dan model kebiasaan user |
 | `clite-mcp-server` | clite-rust sebagai MCP server (stdio, dan Streamable HTTP dengan autentikasi) |
-| `clite-computer` | Tangkapan layar dan input mouse/keyboard untuk tool `computer` |
+| `clite-computer` | Tangkapan layar, input mouse/keyboard, dan perekam contoh (belajar dari user) untuk tool `computer` |
 | `clite-desktop` | Aplikasi desktop: jendela native yang menjalankan `clite-rust serve` dan membuka dashboard |
 
 ## Aplikasi

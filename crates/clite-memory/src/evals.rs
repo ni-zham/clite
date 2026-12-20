@@ -6,7 +6,10 @@
 //!   (`update`), the past is found when asked about and marked as no longer true
 //!   (`temporal`), what ended is not offered as current (`ended`), a conclusion did not
 //!   overwrite what the user said (`origin`), facts from different sessions are both found
-//!   (`multi_session`), and a question nothing covers gets nothing (`abstain`).
+//!   (`multi_session`), and a question nothing covers gets nothing (`abstain`). Links between
+//!   things (`relations` in a step) are attached for the things a question names (`links`),
+//!   and a walk from one thing reaches what several links away depends on it, but not over a
+//!   link that ended (`multi_hop`, judged on what `memory_graph` explore gives).
 //! * **Retrieval** compares keyword search, keyword search with concept relatives, the
 //!   built-in hashing embedder and their rank fusion on a labelled set, per kind of query.
 //!
@@ -79,6 +82,8 @@ pub struct Question {
     pub kind: String,
     pub expect: Vec<String>,
     pub reject: Vec<String>,
+    /// For `multi_hop`: the thing the walk through the graph starts from.
+    pub from: String,
 }
 
 /// Local midnight of a `YYYY-MM-DD` (what a step's `at` is).
@@ -112,6 +117,7 @@ pub fn load_scenario(text: &str) -> Result<Scenario, EvalError> {
             kind,
             expect: strings(item.get("expect")),
             reject: strings(item.get("reject")),
+            from: item.get("from").map(text_of).unwrap_or_default(),
         });
     }
     if steps.is_empty() || questions.is_empty() {
@@ -147,6 +153,10 @@ pub fn replay(vault: &MemoryVault, steps: &[Map<String, Value>]) -> Result<HashM
                 refs.insert(reference, new.id);
             }
         }
+        if let Some(relations) = step.get("relations").filter(|r| r.is_array()) {
+            let data = serde_json::json!({"relations": relations});
+            apply_operations(vault, &data, &format!("step:{number}"), at, Some(at));
+        }
     }
     Ok(refs)
 }
@@ -170,8 +180,25 @@ pub fn context_for(vault: &MemoryVault, query: &str) -> Context {
             format!("- {}{}", item.text, time_note(item, &earlier))
         })
         .collect();
-    let current: Vec<&str> = found.iter().filter(|i| i.status == "active").map(|i| i.text.as_str()).collect();
-    Context { text: lines.join("\n"), current: current.join("\n"), shown: found.len() }
+    let mut current: Vec<String> =
+        found.iter().filter(|i| i.status == "active").map(|i| i.text.clone()).collect();
+    let mut lines = lines;
+    // The links between the things the question names, as a turn gets them.
+    let links = vault.relations_mentioned(query, 2 * SHOWN);
+    if !links.is_empty() {
+        lines.push("How these connect:".into());
+        lines.extend(links.iter().map(|r| format!("- {}", r.line())));
+        current.extend(links.iter().map(|r| r.line()));
+    }
+    Context { text: lines.join("\n"), current: current.join("\n"), shown: found.len() + links.len() }
+}
+
+/// What a walk through the graph from `from` reaches (three links out), as `memory_graph`
+/// gives it: the context a `multi_hop` question is judged on.
+pub fn walk_for(vault: &MemoryVault, from: &str) -> Context {
+    let steps = vault.explore(from, 3);
+    let text = crate::graph::steps_text(&steps);
+    Context { current: text.clone(), text, shown: steps.len() }
 }
 
 /// Why the context fails the question; empty when it passes. `reject` texts may appear as
@@ -226,7 +253,11 @@ pub fn run_memory_benchmark(path: Option<&Path>, home: Option<&Path>) -> Result<
         Ok(questions
             .iter()
             .map(|q| {
-                let context = context_for(&vault, &q.query);
+                let context = if q.kind == "multi_hop" && !q.from.is_empty() {
+                    walk_for(&vault, &q.from)
+                } else {
+                    context_for(&vault, &q.query)
+                };
                 (q.clone(), judge(q, &context), context.text)
             })
             .collect::<Vec<_>>())
@@ -514,10 +545,10 @@ mod tests {
     #[test]
     fn the_bundled_memory_scenario_passes() {
         let report = run_memory_benchmark(None, None).unwrap();
-        assert_eq!(report.questions, 16);
+        assert_eq!(report.questions, 20);
         assert!(report.failures.is_empty(), "{}", format_memory_report(&report));
         assert_eq!(report.score, 1.0);
-        assert!(format_memory_report(&report).starts_with("Memory over time: 16/16 (100.0%)"));
+        assert!(format_memory_report(&report).starts_with("Memory over time: 20/20 (100.0%)"));
     }
 
     #[test]
@@ -527,6 +558,7 @@ mod tests {
             kind: "update".into(),
             expect: vec!["Bandung".into()],
             reject: vec!["Jakarta".into()],
+            from: String::new(),
         };
         let stale =
             Context { text: "- Lives in Jakarta".into(), current: "Lives in Jakarta".into(), shown: 1 };
@@ -543,7 +575,13 @@ mod tests {
             shown: 1,
         };
         assert_eq!(judge(&q, &history), "");
-        let abstain = Question { query: "x".into(), kind: "abstain".into(), expect: vec![], reject: vec![] };
+        let abstain = Question {
+            query: "x".into(),
+            kind: "abstain".into(),
+            expect: vec![],
+            reject: vec![],
+            from: String::new(),
+        };
         assert!(judge(&abstain, &stale).contains("1 fact(s) offered"));
     }
 
@@ -594,7 +632,10 @@ mod tests {
         assert!(report.failures[0].why.contains("offered as current: Jakarta"));
         let bundled = run_memory_benchmark(None, None).unwrap();
         let kinds: Vec<&String> = bundled.by_kind.keys().collect();
-        assert_eq!(kinds, vec!["abstain", "ended", "multi_session", "origin", "temporal", "update"]);
+        assert_eq!(
+            kinds,
+            vec!["abstain", "ended", "links", "multi_hop", "multi_session", "origin", "temporal", "update"]
+        );
     }
 
     #[test]

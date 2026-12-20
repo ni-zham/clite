@@ -98,6 +98,47 @@ pub fn search(vault: &MemoryVault, query: &str, kinds: &[String], limit: usize, 
 }
 
 /// `memory forget`: the line to print and whether an active item was forgotten.
+/// `memory graph`: every link, what `entity` reaches within `hops`, or the chain from `entity`
+/// to `to`; whether anything was found.
+pub fn graph(
+    vault: &MemoryVault,
+    entity: Option<&str>,
+    to: Option<&str>,
+    hops: usize,
+    limit: usize,
+) -> (String, bool) {
+    match (entity, to) {
+        (Some(from), Some(to)) => match vault.path(from, to, hops.max(1)) {
+            Some(chain) if !chain.is_empty() => (
+                chain
+                    .iter()
+                    .enumerate()
+                    .map(|(n, r)| format!("{}. {}", n + 1, r.line()))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                true,
+            ),
+            Some(_) => ("They are the same thing.".to_string(), true),
+            None => (format!("{from} and {to} are not connected within {} links.", hops.max(1)), false),
+        },
+        (Some(from), None) => {
+            let steps = vault.explore(from, hops);
+            if steps.is_empty() {
+                (format!("Nothing is linked to {from}."), false)
+            } else {
+                (crate::graph::steps_text(&steps), true)
+            }
+        }
+        (None, _) => {
+            let all = vault.all_relations(limit);
+            let (relations, entities) = vault.graph_counts();
+            let mut lines = vec![format!("{relations} links between {entities} things")];
+            lines.extend(all.iter().map(|r| format!("  [{}] {}", r.id, r.line())));
+            (lines.join("\n"), !all.is_empty())
+        }
+    }
+}
+
 pub fn forget(vault: &MemoryVault, id: i64) -> (String, bool) {
     match vault.forget(id) {
         Ok(true) => (format!("Forgot item {id}."), true),

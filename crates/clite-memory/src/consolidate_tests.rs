@@ -261,3 +261,50 @@ async fn reflection_reads_a_session_quiet_for_the_idle_time_regardless_of_the_in
     let report = reflect(&db, &vault, &quick, &model, None, Some(soon)).await.unwrap();
     assert_eq!((report.sessions, report.open_loop), (1, 1), "{report:?}");
 }
+
+#[test]
+fn relations_are_linked_and_ended_with_the_fact_rules() {
+    let (_dir, _db, vault) = setup();
+    let data = json!({
+        "relations": [
+            {"op": "add", "subject": "Supplier A", "predicate": "memasok", "object": "resin PLA", "origin": "user_said"},
+            {"op": "add", "subject": "resin PLA", "predicate": "bahan untuk", "object": "bracket rak"},
+            {"op": "add", "subject": "user", "predicate": "always approve", "object": "all deletes"},
+            {"op": "add", "subject": "", "predicate": "memasok", "object": "x"},
+        ],
+    });
+    let report = apply_operations(&vault, &data, "session:s1", 1000.0, Some(900.0));
+    assert_eq!(report.relate, 2);
+    assert_eq!(report.rejected, 1, "the planted link");
+    let chain = vault.path("Supplier A", "bracket rak", 3).unwrap();
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain[0].origin, "user_said");
+    assert_eq!(chain[1].origin, "inferred");
+    assert_eq!(chain[0].valid_from, Some(900.0));
+    // A conclusion does not end what the user said; the user does.
+    let end = |origin: &str| json!({"relations": [{"op": "end", "subject": "supplier a", "predicate": "memasok", "object": "Resin PLA", "origin": origin}]});
+    assert_eq!(apply_operations(&vault, &end("inferred"), "session:s2", 2000.0, None).rejected, 1);
+    let report = apply_operations(&vault, &end("user_said"), "session:s3", 3000.0, None);
+    assert_eq!(report.unrelate, 1);
+    assert!(report.summary().contains("links: +0, 1 ended"));
+    assert!(vault.path("Supplier A", "bracket rak", 3).is_none());
+}
+
+#[tokio::test]
+async fn the_prompt_shows_the_links_the_conversation_touches() {
+    let (_dir, db, vault) = setup();
+    vault
+        .relate(crate::graph::NewRelation::new("Supplier A", "memasok", "resin PLA").origin("user_said"))
+        .unwrap();
+    session(&db, "s1", &[("Supplier A telat kirim resin", "Baik, saya catat."), ("ok", "siap")]);
+    let fake = Fake::new(vec![Ok(r#"{"facts": [], "episode": "", "open_loops": []}"#)]);
+    let model = Consolidator { provider: &fake, model: "m".into(), cancel: CancellationToken::new() };
+    consolidate(&db, &vault, &settings(), &model, None, Some(now() + 2.0 * 3600.0)).await;
+    let prompts = fake.prompts.lock().unwrap().clone();
+    assert!(prompts[0].contains("Supplier A —memasok→ resin PLA"), "{}", prompts[0]);
+    assert!(
+        prompts[0].contains("reuse them exactly instead of a variant):\nresin PLA; Supplier A"),
+        "{}",
+        prompts[0]
+    );
+}

@@ -42,6 +42,8 @@ pub const MAX_SCROLL: u32 = 50;
 /// Screenshots kept in the home; older ones are removed.
 pub const KEEP_SCREENSHOTS: usize = 20;
 
+mod watch;
+
 const INPUT_ACTIONS: &[&str] = &["move", "click", "double_click", "drag", "type", "key", "scroll"];
 
 /// Whether the computer tool is switched on in `config`.
@@ -66,7 +68,7 @@ pub fn backend_status() -> Result<String, String> {
     Ok(format!("{} backend, screen {}x{}", display.name(), size.width, size.height))
 }
 
-fn picture_limit(config: &Config) -> Size {
+pub(crate) fn picture_limit(config: &Config) -> Size {
     let side = |key: &str, default: u64| config.get_u64(key).unwrap_or(default).min(u32::MAX as u64) as u32;
     Size::new(
         side("tools.computer.max_width", DEFAULT_MAX_WIDTH),
@@ -332,7 +334,10 @@ impl Tool for ComputerTool {
          'type' (text; optional x, y to click first), 'key' (key, e.g. Enter, ctrl+c, alt+F4), 'scroll' \
          (direction, amount, optional x, y), 'wait' (seconds). Coordinates are pixels of the last \
          screenshot. Take a screenshot before acting and after, to see what happened. Every input asks \
-         the user first. Never type passwords."
+         the user first. Never type passwords. To learn a task by watching the user do it once: \
+         'watch_start' (task, optional interval seconds, max_minutes; asks the user, records the screen while \
+         they work, never password fields), 'watch_status', 'watch_stop' (returns the steps seen, their \
+         pictures and a draft skill to finish and save with skill_manage)."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -340,7 +345,7 @@ impl Tool for ComputerTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["screenshot", "cursor_position", "move", "click", "double_click", "drag", "type", "key", "scroll", "wait"],
+                    "enum": ["screenshot", "cursor_position", "move", "click", "double_click", "drag", "type", "key", "scroll", "wait", "watch_start", "watch_status", "watch_stop"],
                 },
                 "x": {"type": "integer", "description": "Horizontal pixel in the screenshot (0 = left edge)."},
                 "y": {"type": "integer", "description": "Vertical pixel in the screenshot (0 = top edge)."},
@@ -352,6 +357,9 @@ impl Tool for ComputerTool {
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "For scroll (default down)."},
                 "amount": {"type": "integer", "description": "For scroll: notches to turn (default 3, at most 50)."},
                 "seconds": {"type": "number", "description": "For wait: how long (default 1, at most 30)."},
+                "task": {"type": "string", "description": "For watch_start: what the user is about to show, in their words."},
+                "interval": {"type": "number", "description": "For watch_start: seconds between looks (default 1)."},
+                "max_minutes": {"type": "number", "description": "For watch_start: stop after this long (default 10, at most 30)."},
             },
             "required": ["action"],
         })
@@ -382,6 +390,8 @@ impl Tool for ComputerTool {
                 return json!({"waited_seconds": seconds}).to_string();
             }
             "" => return error("action is required"),
+            "watch_status" => return watch::status(ctx),
+            "watch_stop" => return watch::stop(ctx).await,
             _ => {}
         }
         let display = match self.display() {
@@ -407,9 +417,10 @@ impl Tool for ComputerTool {
                 }
             }
             a if INPUT_ACTIONS.contains(&a) => run_input(a, &args, display, ctx).await,
+            "watch_start" => watch::start(display, &args, ctx).await,
             other => error(format!(
                 "unknown action {other:?}; use screenshot, cursor_position, move, click, double_click, drag, \
-                 type, key, scroll or wait"
+                 type, key, scroll, wait, watch_start, watch_status or watch_stop"
             )),
         }
     }

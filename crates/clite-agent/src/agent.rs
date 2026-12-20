@@ -286,6 +286,9 @@ impl Agent {
                         &setup.config,
                     )));
                 }
+                if memory.vault_enabled() && !existing.contains(crate::graph_tool::NAME) {
+                    tools.push(Arc::new(crate::graph_tool::MemoryGraphTool { manager: memory.clone() }));
+                }
                 if let Some(store) = &setup.store
                     && !existing.contains("session_search")
                 {

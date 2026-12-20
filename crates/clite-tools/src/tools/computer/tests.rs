@@ -462,3 +462,125 @@ async fn by_default_input_runs_without_a_prompt() {
     plan.mode = PermissionMode::Plan;
     assert!(refused(&s.call(&plan, json!({"action": "click", "x": 1, "y": 1})).await));
 }
+
+// ── learning from a demonstration ────────────────────────────────────────────────────────
+
+async fn pause(seconds: f64) {
+    tokio::time::sleep(std::time::Duration::from_secs_f64(seconds)).await;
+}
+
+/// A small screen: a look takes milliseconds even in a debug build.
+fn small_setup() -> Setup {
+    let s = setup();
+    let display = Arc::new(MockDisplay::new(320, 180));
+    let tool = ComputerTool::with_display(display.clone() as Arc<dyn Display>);
+    Setup { display, tool, ..s }
+}
+
+#[tokio::test]
+async fn watching_asks_first_records_the_steps_and_never_a_password_field() {
+    let s = small_setup();
+    let user = FakeUser::answering(ApprovalChoice::Once);
+    // The default config: input runs unasked, but recording the screen is asked every time.
+    let mut ctx = s.ctx(ON, PermissionMode::Normal, &user);
+    ctx.config = Arc::new(Config::from_yaml(ON).unwrap());
+    s.display.set_focus(Focus {
+        app: "firefox".into(),
+        title: "Shopee Seller Centre".into(),
+        secure: Some(false),
+    });
+    let out =
+        s.call(&ctx, json!({"action": "watch_start", "task": "update stok produk", "interval": 0.25})).await;
+    assert_eq!(out["watching"], true, "{out}");
+    assert_eq!(user.asked().len(), 1);
+    assert!(user.asked()[0].command.contains("update stok produk"));
+    assert_eq!(user.asked()[0].choices, vec![ApprovalChoice::Once, ApprovalChoice::Deny]);
+    // Only one recording at a time.
+    let again = s.call(&ctx, json!({"action": "watch_start"})).await;
+    assert!(again["error"].as_str().unwrap().contains("already watching"), "{again}");
+
+    pause(0.6).await;
+    s.display.set_overlay(Some(0x10)); // a dialog opens and stays
+    pause(1.2).await;
+    s.display.set_focus(Focus { app: "firefox".into(), title: "Masuk".into(), secure: Some(true) });
+    pause(0.6).await;
+    s.display.set_focus(Focus { app: "libreoffice".into(), title: "stok.ods".into(), secure: Some(false) });
+    pause(0.6).await;
+    let status = s.call(&ctx, json!({"action": "watch_status"})).await;
+    assert_eq!(status["watching"], true, "{status}");
+
+    let out = s.call(&ctx, json!({"action": "watch_stop"})).await;
+    assert_eq!(out["watching"], false, "{out}");
+    let moments = out["moments"].as_array().unwrap();
+    let whats: Vec<&str> = moments.iter().map(|m| m["what"].as_str().unwrap()).collect();
+    assert_eq!(whats, ["start", "screen", "password", "window"], "{out}");
+    for m in moments {
+        let picture = m.get("picture").and_then(Value::as_str);
+        if m["what"] == "password" {
+            assert!(picture.is_none(), "a password field is never pictured");
+        } else {
+            assert!(std::path::Path::new(picture.unwrap()).is_file(), "{m}");
+        }
+    }
+    let draft = out["draft_skill"].as_str().unwrap();
+    assert!(draft.starts_with("---\nname: "), "{draft}");
+    assert!(draft.contains("# update stok produk"));
+    assert!(draft.contains("Never type the password"));
+    assert!(draft.contains("Go to libreoffice, \"stok.ods\""));
+    assert!(out["timeline"].as_str().unwrap().contains("switched to libreoffice — stok.ods"));
+    let folder = std::path::PathBuf::from(out["folder"].as_str().unwrap());
+    assert!(folder.join("demo.json").is_file());
+    // Nothing runs any more; no input was ever sent.
+    assert_eq!(s.call(&ctx, json!({"action": "watch_status"})).await["watching"], false);
+    assert!(
+        s.call(&ctx, json!({"action": "watch_stop"})).await["error"].as_str().unwrap().contains("nothing")
+    );
+    assert!(s.display.inputs().is_empty());
+}
+
+#[tokio::test]
+async fn watching_is_refused_when_denied_remote_or_in_plan_mode() {
+    let s = small_setup();
+    let no = FakeUser::answering(ApprovalChoice::Deny);
+    let out = s.call(&s.ctx(ON, PermissionMode::Normal, &no), json!({"action": "watch_start"})).await;
+    assert!(refused(&out), "{out}");
+    assert_eq!(
+        s.call(&s.ctx(ON, PermissionMode::Normal, &no), json!({"action": "watch_status"})).await["watching"],
+        false
+    );
+
+    let yes = FakeUser::answering(ApprovalChoice::Once);
+    let mut remote = s.ctx(&format!("{ON}    allow_remote: true\n"), PermissionMode::Normal, &yes);
+    remote.platform = "telegram".into();
+    let out = s.call(&remote, json!({"action": "watch_start"})).await;
+    assert!(refused(&out) && out["error"].as_str().unwrap().contains("telegram"), "{out}");
+    let mut cron = s.ctx(ON, PermissionMode::Normal, &yes);
+    cron.platform = "cron".into();
+    assert!(refused(&s.call(&cron, json!({"action": "watch_start"})).await));
+    assert!(refused(&s.call(&s.ctx(ON, PermissionMode::Plan, &yes), json!({"action": "watch_start"})).await));
+    assert!(yes.asked().is_empty(), "nothing was put to the user");
+    let bad = s
+        .call(&s.ctx(ON, PermissionMode::Normal, &yes), json!({"action": "watch_start", "max_minutes": -1}))
+        .await;
+    assert!(bad["error"].as_str().unwrap().contains("positive"), "{bad}");
+}
+
+#[tokio::test]
+async fn a_screen_where_nothing_happened_says_so_instead_of_drafting() {
+    let s = small_setup();
+    let user = FakeUser::answering(ApprovalChoice::Once);
+    let ctx = s.ctx(ON, PermissionMode::Normal, &user);
+    s.display.set_cursor(Point::new(160, 90));
+    s.call(&ctx, json!({"action": "watch_start", "interval": 0.25})).await;
+    pause(0.4).await;
+    s.display.set_cursor(Point::new(160, 90));
+    let out = s.call(&ctx, json!({"action": "watch_stop"})).await;
+    assert!(out.get("draft_skill").is_none(), "{out}");
+    assert!(out["note"].as_str().unwrap().contains("Almost nothing changed"));
+    // The kept picture is the screen with a ring where the pointer was, not the bare screen.
+    let kept = std::fs::read(out["moments"][0]["picture"].as_str().unwrap()).unwrap();
+    let bare = clite_computer::picture_of(s.display.capture().unwrap(), clite_computer::Size::new(1280, 800))
+        .unwrap();
+    assert!(kept.starts_with(b"\x89PNG"));
+    assert_ne!(kept, bare);
+}

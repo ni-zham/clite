@@ -672,6 +672,23 @@ impl SessionDb {
         Ok(n.max(0) as u64)
     }
 
+    /// When the user wrote, newest first: every user message since `since` in a conversation
+    /// someone had (root sessions, not runs that clite started itself), at most `limit`.
+    /// Archived messages count too: compressing a conversation does not change when it happened.
+    pub fn user_message_times(&self, since: f64, limit: usize) -> Result<Vec<f64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT m.timestamp FROM messages m JOIN sessions s ON s.id = m.session_id \
+             WHERE m.role = 'user' AND s.parent_id IS NULL AND m.timestamp >= ?1 \
+             AND s.source NOT IN ('cron', 'batch', 'api', 'webhook', 'a2a') \
+             ORDER BY m.timestamp DESC LIMIT ?2",
+        )?;
+        let times = stmt
+            .query_map(params![since, limit as i64], |row| row.get::<_, f64>(0))?
+            .collect::<rusqlite::Result<Vec<f64>>>()?;
+        Ok(times)
+    }
+
     // ── search ───────────────────────────────────────────────────────────────────────────
 
     /// Full-text search over message text, newest first. `exclude_session` is skipped.

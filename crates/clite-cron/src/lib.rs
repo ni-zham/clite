@@ -21,6 +21,7 @@ pub mod effects;
 pub mod feedback;
 pub mod goals;
 pub mod guard;
+pub mod habits;
 pub mod history;
 pub mod ideas;
 pub mod initiative;

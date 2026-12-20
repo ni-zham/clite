@@ -321,3 +321,19 @@ fn the_first_message_text_of_a_role_is_one_row() {
     assert_eq!(db.first_message_text("s1", "user").unwrap().as_deref(), Some("first ask"));
     assert_eq!(db.first_message_text("s1", "assistant").unwrap().as_deref(), Some("hello"));
 }
+
+#[test]
+fn user_message_times_count_conversations_not_clites_own_runs() {
+    let db = db();
+    db.create_session("chat", "telegram", "m", None).unwrap();
+    db.create_session("job", "cron", "m", None).unwrap();
+    db.create_session("child", "cli", "m", Some("chat")).unwrap();
+    db.append_messages("chat", &users(&["pagi", "cek stok"])).unwrap();
+    db.append_messages("chat", &[Message::assistant("siap")]).unwrap();
+    db.append_messages("job", &users(&["run the report"])).unwrap();
+    db.append_messages("child", &users(&["subtask"])).unwrap();
+    db.conn().execute("UPDATE messages SET timestamp = 1000 + seq WHERE session_id = 'chat'", []).unwrap();
+    assert_eq!(db.user_message_times(0.0, 10).unwrap(), vec![1001.0, 1000.0]);
+    assert_eq!(db.user_message_times(1000.5, 10).unwrap(), vec![1001.0]);
+    assert_eq!(db.user_message_times(0.0, 1).unwrap(), vec![1001.0]);
+}

@@ -28,6 +28,18 @@ steps:
     facts:
       - {op: add, text: "Anak pengguna mulai sekolah SD di bulan Juli.", entity: user, origin: user_said}
       - {op: add, text: "The user prefers answers in short Indonesian.", entity: user, origin: user_said}
+  - at: 2026-08-10
+    relations:
+      - {op: add, subject: "Supplier A", predicate: memasok, object: "resin PLA", origin: user_said}
+      - {op: add, subject: "resin PLA", predicate: "bahan untuk", object: "bracket rak", origin: user_said}
+      - {op: add, subject: "Toko Maju", predicate: memesan, object: "bracket rak", origin: user_said}
+      - {op: add, subject: "CV Sinar", predicate: memesan, object: "bracket rak", origin: user_said}
+      - {op: add, subject: "Kopi Senja", predicate: memesan, object: "bracket rak", origin: user_said}
+      - {op: add, subject: "Supplier B", predicate: memasok, object: "baut M4", origin: user_said}
+  - at: 2026-09-01
+    relations:
+      # Kopi Senja stopped ordering: the link ends and the walk no longer reaches it.
+      - {op: end, subject: "Kopi Senja", predicate: memesan, object: "bracket rak", origin: user_said}
 
 questions:
   # update: the present answer is the new one, the old is not offered as current
@@ -48,6 +60,14 @@ questions:
   - {query: "kapan laporan mingguan dikirim", kind: multi_session, expect: [Jumat]}
   - {query: "anak saya sekolah apa", kind: multi_session, expect: [SD]}
   - {query: "how should you answer me", kind: multi_session, expect: [short Indonesian]}
+  # links: the links of the things a question names are attached
+  - {query: "Supplier A telat kirim minggu ini", kind: links, expect: [Supplier A —memasok→ resin PLA]}
+  - {query: "siapa yang memasok baut M4", kind: links, expect: [Supplier B]}
+  # multi_hop: a walk reaches what depends on a thing several links away, not over an ended link
+  - {query: "kalau Supplier A telat, pesanan siapa yang kena?", kind: multi_hop, from: "Supplier A",
+     expect: [bracket rak, Toko Maju, CV Sinar], reject: [Kopi Senja, baut M4]}
+  - {query: "siapa yang terpengaruh kalau resin PLA habis", kind: multi_hop, from: "resin PLA",
+     expect: [Supplier A, Toko Maju]}
   # abstain: nothing in memory covers these
   - {query: "what is my blood type", kind: abstain}
   - {query: "siapa nama dokter gigi saya", kind: abstain}
