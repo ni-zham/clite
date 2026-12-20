@@ -302,4 +302,9 @@ async fn the_prompt_shows_the_links_the_conversation_touches() {
     consolidate(&db, &vault, &settings(), &model, None, Some(now() + 2.0 * 3600.0)).await;
     let prompts = fake.prompts.lock().unwrap().clone();
     assert!(prompts[0].contains("Supplier A —memasok→ resin PLA"), "{}", prompts[0]);
+    assert!(
+        prompts[0].contains("reuse them exactly instead of a variant):\nresin PLA; Supplier A"),
+        "{}",
+        prompts[0]
+    );
 }

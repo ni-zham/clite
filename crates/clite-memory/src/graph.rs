@@ -527,6 +527,39 @@ impl MemoryVault {
         found
     }
 
+    /// The things the graph knows by name, with how many active links each has, most linked
+    /// first. With `like`, only those sharing a word of four letters or more with it, or whose
+    /// name holds it whole: the names to reuse instead of writing a new variant.
+    pub fn entity_names(&self, like: Option<&str>, limit: usize) -> Vec<(String, usize)> {
+        let conn = self.conn();
+        let sql = "SELECT name, key, COUNT(*) AS n FROM ( \
+                       SELECT subject AS name, subject_key AS key FROM relations WHERE status = 'active' \
+                       UNION ALL SELECT object, object_key FROM relations WHERE status = 'active') \
+                   GROUP BY key ORDER BY n DESC, key LIMIT 5000";
+        let Ok(mut stmt) = conn.prepare(sql) else { return Vec::new() };
+        let rows: Vec<(String, String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default();
+        let wanted: Option<(String, HashSet<String>)> = like.map(|text| {
+            let key = normalize(text);
+            let words =
+                key.split_whitespace().filter(|w| w.chars().count() >= 4).map(str::to_string).collect();
+            (key, words)
+        });
+        rows.into_iter()
+            .filter(|(_, key, _)| match &wanted {
+                None => true,
+                Some((whole, words)) => {
+                    (!whole.is_empty() && (key.contains(whole.as_str()) || whole.contains(key.as_str())))
+                        || key.split_whitespace().any(|w| words.contains(w))
+                }
+            })
+            .take(limit)
+            .map(|(name, _, n)| (name, n.max(0) as usize))
+            .collect()
+    }
+
     /// How many active relations and distinct entities the graph holds.
     pub fn graph_counts(&self) -> (i64, i64) {
         let conn = self.conn();

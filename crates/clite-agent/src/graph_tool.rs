@@ -25,7 +25,9 @@ things are connected, what depends on what. Actions: 'explore' (entity, hops: ev
 hops links away, either direction), 'path' (from, to, hops: the shortest chain of links between two things), \
 'relate' (subject, predicate, object, origin: store one link the user told you, e.g. 'Supplier A' 'memasok' \
 'resin PLA'; use the same names each time, a short verb as predicate), 'unrelate' (id, or subject+predicate+object, \
-origin: a link stopped holding; it is kept as history), 'alias' (alias, entity: two names of one thing). \
+origin: a link stopped holding; it is kept as history), 'alias' (alias, entity: two names of one thing), \
+'names' (query, optional: the names memory already uses for things, most linked first; check them before \
+relate so one thing keeps one name). \
 Links about the things a message names are already attached to it; use this to go further. Answer from the \
 links, and say which link each step of your reasoning rests on.";
 
@@ -64,7 +66,8 @@ impl Tool for MemoryGraphTool {
         json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["explore", "path", "relate", "unrelate", "alias"]},
+                "action": {"type": "string", "enum": ["explore", "path", "relate", "unrelate", "alias", "names"]},
+                "query": {"type": "string", "description": "For names: only names like this (default: all)."},
                 "entity": {"type": "string", "description": "For explore: where to start. For alias: the main name."},
                 "hops": {"type": "integer", "description": "For explore and path: how many links away at most (default 2 for explore, 4 for path, at most 6)."},
                 "from": {"type": "string", "description": "For path: one end."},
@@ -95,8 +98,18 @@ impl Tool for MemoryGraphTool {
                 }
                 let steps = vault.explore(&entity, hops(&args, 2));
                 if steps.is_empty() {
-                    return tool_result(json!({"entity": entity, "links": 0,
-                        "note": "Nothing is linked to this name. Try another name for it, or recall for facts."}));
+                    let like: Vec<String> =
+                        vault.entity_names(Some(&entity), 8).into_iter().map(|(name, _)| name).collect();
+                    let mut out = json!({"entity": entity, "links": 0,
+                        "note": "Nothing is linked to this name. Try another name for it, or recall for facts."});
+                    if !like.is_empty() {
+                        out["did_you_mean"] = json!(like);
+                        out["note"] = json!(
+                            "Nothing is linked to this exact name; memory knows these similar names. \
+                            If one is the same thing, explore it, and add an alias so both names lead there."
+                        );
+                    }
+                    return tool_result(out);
                 }
                 tool_result(json!({"entity": entity, "links": steps.len(), "graph": steps_text(&steps)}))
             }
@@ -151,10 +164,20 @@ impl Tool for MemoryGraphTool {
                 Ok(changed) => tool_result(json!({"success": true, "changed": changed})),
                 Err(e) => tool_result(json!({"success": false, "error": e.to_string()})),
             },
-            "" => tool_error("action is required"),
-            other => {
-                tool_error(format!("unknown action {other:?}; use explore, path, relate, unrelate or alias"))
+            "names" => {
+                let query = s(&args, "query");
+                let names = vault.entity_names((!query.is_empty()).then_some(query.as_str()), 60);
+                let (links, things) = vault.graph_counts();
+                tool_result(json!({
+                    "things": things,
+                    "links": links,
+                    "names": names.iter().map(|(name, n)| json!({"name": name, "links": n})).collect::<Vec<_>>(),
+                }))
             }
+            "" => tool_error("action is required"),
+            other => tool_error(format!(
+                "unknown action {other:?}; use explore, path, relate, unrelate, alias or names"
+            )),
         }
     }
 }
@@ -223,6 +246,24 @@ mod tests {
         assert!(attached.contains("Supplier A —memasok→ resin PLA"), "{attached}");
         let again = manager.prefetch("Supplier A telat lagi", "s1", None);
         assert!(!again.contains("—memasok→"));
+    }
+
+    #[tokio::test]
+    async fn names_and_near_misses_keep_one_name_per_thing() {
+        let (_d, tool, _m, ctx) = setup();
+        let relate = json!({"action": "relate", "subject": "PT Maju Jaya", "predicate": "memesan", "object": "bracket rak"});
+        call(&tool, &ctx, relate).await;
+        let out = call(&tool, &ctx, json!({"action": "names"})).await;
+        assert_eq!(out["things"], 2);
+        assert_eq!(out["names"][0]["links"], 1);
+        let out = call(&tool, &ctx, json!({"action": "explore", "entity": "Maju Jaya"})).await;
+        assert_eq!(out["links"], 0);
+        assert_eq!(out["did_you_mean"], json!(["PT Maju Jaya"]));
+        let out =
+            call(&tool, &ctx, json!({"action": "alias", "alias": "Maju Jaya", "entity": "PT Maju Jaya"}))
+                .await;
+        assert_eq!(out["changed"], true);
+        assert_eq!(call(&tool, &ctx, json!({"action": "explore", "entity": "Maju Jaya"})).await["links"], 1);
     }
 
     #[tokio::test]

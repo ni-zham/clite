@@ -131,3 +131,22 @@ fn an_older_vault_gets_the_tables_on_open() {
     relate(&v, "A", "memasok", "B");
     assert_eq!(v.graph_counts(), (1, 2));
 }
+
+#[test]
+fn known_names_are_offered_so_variants_are_not_made() {
+    let (_d, v) = vault();
+    supply_chain(&v);
+    relate(&v, "PT Maju Jaya", "berlokasi di", "Bandung");
+    let all = v.entity_names(None, 50);
+    assert_eq!(all[0], ("bracket rak".to_string(), 3), "the most linked first");
+    let like: Vec<String> =
+        v.entity_names(Some("toko maju jaya minta bracket"), 10).into_iter().map(|n| n.0).collect();
+    assert!(
+        like.contains(&"PT Maju Jaya".to_string()) && like.contains(&"bracket rak".to_string()),
+        "{like:?}"
+    );
+    assert!(!like.contains(&"Supplier B".to_string()));
+    // A whole short name counts too.
+    let named: Vec<String> = v.entity_names(Some("resin"), 10).into_iter().map(|n| n.0).collect();
+    assert_eq!(named, ["resin PLA"]);
+}

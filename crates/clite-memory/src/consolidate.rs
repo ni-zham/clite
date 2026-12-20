@@ -88,6 +88,9 @@ Stored facts that may be related:
 Stored links between things that may be related:
 {links}
 
+Names already used for things (reuse them exactly instead of a variant):
+{names}
+
 Conversation (session {session_id}, {date}):
 {transcript}
 "#;
@@ -464,6 +467,13 @@ fn apply_relation(
     })
 }
 
+/// The names the graph already uses for things a conversation may be about.
+fn names_for(vault: &MemoryVault, transcript: &str) -> String {
+    let names: Vec<String> =
+        vault.entity_names(Some(transcript), 40).into_iter().map(|(name, _)| name).collect();
+    if names.is_empty() { "(none)".to_string() } else { names.join("; ") }
+}
+
 /// The stored links touching what a conversation talks about, for the consolidation prompt.
 fn links_for(vault: &MemoryVault, transcript: &str) -> String {
     let lines: Vec<String> =
@@ -553,6 +563,7 @@ pub async fn consolidate(
         let prompt = PROMPT
             .replace("{existing}", &existing)
             .replace("{links}", &links_for(vault, &text))
+            .replace("{names}", &names_for(vault, &text))
             .replace("{session_id}", &session.id)
             .replace("{date}", &day(Some(started)))
             .replace("{transcript}", &text);
