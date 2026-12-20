@@ -20,6 +20,7 @@ computer-wayland = ["computer", "clite-computer/wayland"]
 clite-core.workspace = true
 clite-computer.workspace = true
 clite-cron.workspace = true
+clite-a2a.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true

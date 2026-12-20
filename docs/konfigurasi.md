@@ -276,3 +276,29 @@ mcp_servers:
 Tool sebuah server muncul sebagai `mcp_<server>_<tool>`. Tambah dan uji lewat
 `clite-rust mcp add` dan `clite-rust mcp test <nama>`. Contoh lengkap untuk satu server:
 [konektor-artex.md](konektor-artex.md).
+
+## Konektor antar-agen
+
+Mati secara bawaan. Panduan lengkap: [konektor-antar-agen.md](konektor-antar-agen.md).
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `agents.enabled` | `false` | Nyalakan tool `a2a_*` dan listener |
+| `agents.self` | `{id: clite, name: C-lite}` | Identitas di kartu agen dan jejak hop |
+| `agents.listen` | `[]` | `[{network, address, port, allow_sources}]`; `network`: `wireguard`, `tailscale`, `local`, `other` |
+| `agents.allow_public` | `false` | Izinkan listener di alamat publik (tidak disarankan) |
+| `agents.peers` | `{}` | `{nama: {addresses, token_env, expect_source, tailscale_node, policy, via, timeout}}` |
+| `agents.policies` | `penuh`, `tamu` | `{nama: {toolsets, max_mode, may_forward}}`; `toolsets: all` untuk semua |
+| `agents.limits.max_hops` | `4` | Batas agen yang dilewati satu pekerjaan |
+| `agents.limits.max_concurrent` | `2` | Tugas bersamaan dari satu agen |
+| `agents.limits.rate_per_minute` | `30` | Permintaan per menit dari satu agen |
+| `agents.limits.task_timeout` | `1800` | Detik sebelum tugas masuk dihentikan |
+| `agents.limits.max_attachment_mb` | `10` | Total ukuran lampiran per pesan |
+| `agents.limits.blocking_wait` | `60` | Detik `SendMessage` menunggu hasil sebelum menjawab "masih bekerja" |
+| `agents.tailscale.command` | `tailscale` | CLI untuk `ip`, `whois`, `status` |
+| `agents.tailscale.whois` | `true` | Cocokkan node pengirim dengan `tailscale_node` |
+| `agents.tailscale.tag` | `tag:agent` | Tag yang dicari `clite-rust agents discover` |
+
+Token tidak pernah di `config.yaml`: token keluar di `.env` (`token_env`, bawaan
+`A2A_TOKEN_<NAMA>`), token masuk dibuat dengan `clite-rust agents token create <nama>`.
+

@@ -38,6 +38,7 @@ berlapis. Lapisan bawah tidak tahu apa-apa tentang lapisan di atasnya.
 | | `clite-gateway` | Telegram, Discord, Slack, WhatsApp |
 | | `clite-cron` | Tugas terjadwal, goal, loop otonom |
 | | `clite-mcp-server` | clite-rust sebagai MCP server |
+| | `clite-a2a` | Konektor antar-agen (A2A): klien, server, token per agen; mati secara bawaan |
 | Aplikasi | `clite-desktop` | Menjalankan `clite-rust serve` dan membuka dashboard di jendela native |
 
 `clite-desktop`, dashboard `apps/web`, dan aplikasi `apps/android` tidak memuat agent sendiri:

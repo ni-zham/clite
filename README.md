@@ -158,6 +158,8 @@ Hasil build dashboard ikut di-commit. Sebuah tes Rust mencocokkan hash sumber da
 - [Arsitektur](docs/arsitektur.md): peta crate dan alur satu giliran
 - [Konfigurasi](docs/konfigurasi.md): kunci utama `config.yaml`
 - [Konektor ARTEX](docs/konektor-artex.md): contoh menyambungkan MCP server
+- [Konektor antar-agen](docs/konektor-antar-agen.md): C-lite bicara dengan Hermes dan agen lain lewat A2A (opsional)
+- [Rancangan konektor antar-agen](docs/rancangan-konektor-antar-agen.md): alasan dan keputusan di baliknya
 - [Roadmap](ROADMAP.md): pekerjaan yang masih terbuka
 
 ## Lisensi

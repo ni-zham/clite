@@ -57,6 +57,7 @@ pub async fn run_in_process(
 ) -> anyhow::Result<i32> {
     let scheduler = stop.child_token();
     crate::cron::spawn_scheduler(paths.clone(), &global, true, scheduler.clone());
+    crate::agents::spawn_beside_gateway(&paths, &global, scheduler.clone());
     let result = service::run_service(runner(&paths, &global), stop, Duration::from_secs(30)).await;
     scheduler.cancel();
     result
@@ -100,6 +101,8 @@ pub async fn command(
             // Scheduled jobs run beside the gateway, and deliver through it.
             let scheduler = stop.child_token();
             crate::cron::spawn_scheduler(paths.clone(), global, true, scheduler.clone());
+            // Other agents' tasks run beside the gateway, so approvals reach the operator chat.
+            crate::agents::spawn_beside_gateway(&paths, global, scheduler.clone());
             let result = service::run_service(runner(&paths, global), stop, Duration::from_secs(drain)).await;
             scheduler.cancel();
             match result {

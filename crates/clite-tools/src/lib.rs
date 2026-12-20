@@ -4,8 +4,9 @@
 //! `search_files`, `terminal`, `process`, `execute_code`, `todo`, `clarify`, `delegate_task`,
 //! `web_fetch`, `web_search`, `skills_list`, `skill_view`, `mikrotik` (off until its toolset
 //! is enabled), the `artex_*` tools (off until the `artex` toolset is enabled), and `computer`
-//! (off until `tools.computer.enabled`). Each one reaches the approval gate (`gate`) through `guard`.
+//! (off until `tools.computer.enabled`), and the `a2a_*` tools (off until `agents.enabled`). Each one reaches the approval gate (`gate`) through `guard`.
 
+pub mod agents;
 pub mod artex;
 pub mod checkpoints;
 pub mod env;
@@ -60,6 +61,7 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(clite_cron::tool::AgentTaskTool),
     ];
     tools.extend(crate::artex::artex_tools());
+    tools.extend(crate::agents::agent_tools());
     tools
 }
 
