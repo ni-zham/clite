@@ -625,6 +625,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "clap",
+ "clite-a2a",
  "clite-agent",
  "clite-core",
  "clite-cron",

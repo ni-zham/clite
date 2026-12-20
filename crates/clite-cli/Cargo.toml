@@ -32,6 +32,7 @@ clite-gateway.workspace = true
 clite-ext.workspace = true
 clite-mcp-server.workspace = true
 clite-cron.workspace = true
+clite-a2a.workspace = true
 dirs.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

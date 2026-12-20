@@ -1,5 +1,6 @@
 //! `clite-rust`: the command line of C-lite (Rust).
 
+mod agents;
 mod auth;
 mod cli;
 mod commands;
@@ -179,6 +180,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             chat(paths, config, &global, args, true).await
         }
         Some(Command::Mcp { action }) => ext::mcp(&paths, config, &global, action).await,
+        Some(Command::Agents { action }) => Ok(agents::command(&paths, &config, &global, action).await),
         Some(Command::Plugins { action }) => ext::plugins(&paths, &config, &global, action).await,
         Some(Command::Hooks { action }) => ext::hooks(&paths, &config, action),
         Some(Command::Skills { action }) => Ok(skills::skills(&paths, &config, &global, action).await),

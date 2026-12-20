@@ -11,7 +11,7 @@ Tailscale, sehingga jalur langsung dan jalur lewat Nexa sama-sama jalan tanpa ub
 | --- | --- | --- |
 | 1 | Crate `clite-a2a`: tipe A2A, config `agents`, jejak hop, token per agen, klien dengan alamat cadangan, server JSON-RPC + SSE | Selesai |
 | 2 | Tool `a2a_list`, `a2a_send`, `a2a_task`, `a2a_cancel` (toolset `agents`; nama `agent_task` sudah dipakai antrean otonom) | Selesai |
-| 3 | Runner tugas masuk (sesi agent, izin lewat operator), `clite-rust agents ...`, server di gateway | Belum |
+| 3 | Runner tugas masuk (sesi agent, izin lewat operator), `clite-rust agents ...`, server di gateway | Selesai |
 | 4 | Jaringan: WhoIs dan penemuan Tailscale di CLI, pemeriksaan config, `agents doctor` | Belum |
 
 ## Ringkasan keputusan

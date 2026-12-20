@@ -140,6 +140,11 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<crate::ext::McpAction>,
     },
+    /// Talk to other AI agents over A2A: serve, tokens, peers, ping (off until agents.enabled).
+    Agents {
+        #[command(subcommand)]
+        action: Option<crate::agents::AgentsAction>,
+    },
     /// List, enable, install, remove or write plugins.
     Plugins {
         #[command(subcommand)]
