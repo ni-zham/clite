@@ -80,6 +80,18 @@ Dengan `approvals.ask: destructive` (bawaan), yang tetap minta izin:
 - path terlindung (`.git`, file startup shell);
 - router: remove/unset/reset/disable, serta aksi ketat (user, firewall, reboot, skrip, akses).
 
+Merekam layar untuk belajar dari contoh (`computer` aksi `watch_start`) selalu ditanyakan, setiap
+kali, dan hanya dari sesi di mesin itu sendiri (TUI, CLI, desktop).
+
+Belajar dari contoh: minta C-lite memperhatikan ("perhatikan saya update stok di Shopee"), kerjakan
+sekali seperti biasa, lalu bilang sudah. Selama merekam, C-lite melihat layar tiap detik dan
+menyimpan momen penting saja (jendela atau judul berganti, layar berubah lalu diam, pointer
+berhenti di tempat baru) beserta gambarnya di `computer/demos/` (5 rekaman terakhir). Saat kotak
+password aktif, layar tidak ditangkap sama sekali. Klik dan ketikan tidak direkam (tidak ada
+keylogger); C-lite menyimpulkan langkahnya dari gambar, menanyakan nilai yang berubah tiap kali,
+lalu menyimpannya sebagai skill lewat `skill_manage`. Rekaman berhenti sendiri setelah 10 menit
+(`max_minutes`, paling lama 30).
+
 Yang jalan tanpa ditanya: edit file di luar workspace, klik dan ketikan di layar atau browser,
 perubahan router biasa (misalnya tambah alamat), tugas ARTEX, dan permintaan sampling dari
 server MCP. Mengetik ke kotak password tetap ditolak, dan sesi dari aplikasi chat tetap tidak
@@ -102,6 +114,17 @@ boleh menyentuh layar tanpa `computer.allow_remote`.
 | `sessions.retention_days` | `90` | Umur checkpoint file sebelum dibersihkan |
 | `journal.enabled` | `true` | Jurnal sesi untuk pemulihan setelah crash |
 | `journal.keep_days` | `30` | Umur file jurnal |
+
+### Graf relasi
+
+Vault juga menyimpan hubungan antar hal (subjek, predikat, objek), misalnya
+`Supplier A —memasok→ resin PLA`, `resin PLA —bahan untuk→ bracket rak`,
+`Toko Maju —memesan→ bracket rak`. Konsolidasi mengisinya dari obrolan yang selesai; hubungan
+hal yang disebut di pesan ikut dilampirkan (satu langkah), dan tool `memory_graph` menelusuri
+lebih jauh (`explore`, `path`) atau menambah dan mengakhiri hubungan (`relate`, `unrelate`,
+`alias`). Hubungan yang dikatakan user hanya diakhiri oleh user; yang berakhir tetap disimpan
+sebagai riwayat. Lihat isinya dengan `clite-rust memory graph`, `clite-rust memory graph
+"Supplier A" --hops 3`, atau `clite-rust memory graph "Supplier A" --to "Toko Maju"`.
 
 ## Tampilan
 
@@ -181,6 +204,22 @@ melewati ambang. Batas anti-spam di bawah tetap berlaku untuk semua jalur.
 | `initiative.max_per_day` | `2` | Pesan per hari |
 | `initiative.min_gap_hours` | `3` | Jeda antarpesan, berlipat ganda bila tidak dijawab |
 | `initiative.quiet_hours` | `02:00-07:00` | Jam tanpa pesan |
+| `initiative.learn_habits` | `true` | Atur waktu dan bobot inisiatif dari kebiasaan user (lihat di bawah) |
+
+Kebiasaan user dipelajari dari pesan user 60 hari terakhir (sesi buatan cron tidak dihitung) dan
+dari pertanyaan inisiatif yang dijawab atau dibiarkan, lalu disimpan di
+`cron/autonomy/habits.json` (dihitung ulang paling sering tiap 6 jam). Setelah ada minimal 40
+pesan dalam 7 hari:
+
+- jam yang jarang dipakai user tidak dipakai menyapa; pertanyaan menunggu jam berikutnya yang
+  biasa dipakai, paling jauh 12 jam (hit pantauan tidak menunggu);
+- "user masih aktif" berlaku selama jeda biasa user di tengah obrolan dikali 1,5 (5 sampai 90
+  menit), kecuali `initiative.active_grace_minutes` diisi sendiri;
+- jenis topik yang biasa dijawab bobotnya naik (sampai 1,5 kali), yang selalu dibiarkan turun
+  (sampai 0,5 kali), setelah minimal 3 pertanyaan per jenis;
+- model penulis pesan diberi tahu jenis mana yang biasa dijawab dan jam berapa user biasa ada.
+
+`clite-rust cron initiative` menampilkan kebiasaan yang dipelajari.
 
 Pantauan (standing watch) dipasang dengan `clite-rust cron watch --add "tender gudang"` atau
 lewat tool `agent_task` (`watch_add`). Fakta, episode, open loop dan tugas baru dicocokkan
