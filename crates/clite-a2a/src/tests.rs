@@ -646,3 +646,102 @@ fn listener_networks_parse() {
     assert_eq!(Network::parse("WG").unwrap(), Network::WireGuard);
     assert!(Network::parse("zerotier").is_err());
 }
+
+// ── tailscale and the doctor (a fake `tailscale` CLI) ────────────────────────────────────
+
+#[cfg(unix)]
+fn fake_tailscale(dir: &std::path::Path, node: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(format!("tailscale-{node}"));
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  ip) echo 127.0.0.1 ;;\n  whois) echo '{{\"Node\": {{\"ComputedName\": \"{node}\", \
+         \"Tags\": [\"tag:agent\"]}}}}' ;;\n  status) echo '{{\"Peer\": {{}}}}' ;;\n  *) exit 1 ;;\nesac\n"
+    );
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.display().to_string()
+}
+
+#[cfg(unix)]
+async fn tailnet_harness(node: &str) -> Harness {
+    let scripts = tempfile::tempdir().unwrap();
+    let command = fake_tailscale(scripts.path(), node);
+    let h = harness(json!({
+        "listen": [{"network": "tailscale", "address": "127.0.0.1", "allow_sources": ["127.0.0.0/8"]}],
+        "tailscale": {"command": command, "whois": true},
+        "peers": {"hermes": {"addresses": ["http://127.0.0.1:1"], "tailscale_node": "hermes-riset"}},
+    }))
+    .await;
+    // Keep the script alive as long as the harness.
+    std::mem::forget(scripts);
+    h
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tailscale_whois_must_name_the_pinned_node() {
+    let right = tailnet_harness("hermes-riset").await;
+    let task = task_of(client(&right).send_message(text_message("hi"), &origin(), false).await.unwrap());
+    assert_eq!(task.status.state, TaskState::Completed);
+    let wrong = tailnet_harness("laptop").await;
+    let err = client(&wrong).get_task("x").await.unwrap_err();
+    assert!(matches!(err, ClientError::Auth(_)), "{err:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_auto_address_comes_from_tailscale() {
+    let dir = tempfile::tempdir().unwrap();
+    let command = fake_tailscale(dir.path(), "clite");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let config = AgentsConfig::from_value(&json!({
+        "enabled": true,
+        "listen": [{"network": "tailscale", "address": "auto", "port": port, "allow_sources": ["127.0.0.0/8"]}],
+        "tailscale": {"command": command},
+        "peers": {"hermes": {"addresses": ["http://127.0.0.1:1"]}},
+    }))
+    .unwrap();
+    let server =
+        Server::new(config, Paths::at(dir.path()), Arc::new(FakeRunner { runs: AtomicUsize::new(0) }));
+    let stop = CancellationToken::new();
+    let serving = tokio::spawn(server.serve(stop.clone()));
+    let c = Client::direct("x", vec![format!("http://127.0.0.1:{port}")], None, Duration::from_secs(2));
+    let mut card = None;
+    for _ in 0..50 {
+        if let Ok((value, _)) = c.fetch_card().await {
+            card = Some(value);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(CardSummary::from_value(&card.expect("no card")).url, format!("http://127.0.0.1:{port}"));
+    stop.cancel();
+    serving.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_doctor_names_what_is_wrong() {
+    use crate::doctor::{Level, run};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::at(dir.path());
+    let config = AgentsConfig::from_value(&json!({
+        "enabled": true,
+        "listen": [
+            {"network": "wireguard", "address": "10.250.250.250", "allow_sources": ["100.64.0.0/24"]},
+            {"network": "local", "port": 0},
+        ],
+        "peers": {
+            "hermes": {"addresses": ["http://8.8.8.8:9900"]},
+        },
+    }))
+    .unwrap();
+    let checks = run(&config, &paths, false).await;
+    let has = |level: Level, text: &str| checks.iter().any(|c| c.level == level && c.what.contains(text));
+    assert!(has(Level::Warn, "overlaps Tailscale"), "{checks:?}");
+    assert!(has(Level::Fail, "not an address of this host"), "{checks:?}");
+    assert!(has(Level::Ok, "listen local 127.0.0.1:0"), "{checks:?}");
+    assert!(has(Level::Fail, "A2A_TOKEN_HERMES"), "{checks:?}");
+    assert!(has(Level::Warn, "agents token create hermes"), "{checks:?}");
+    assert!(has(Level::Warn, "public address over plain HTTP"), "{checks:?}");
+}

@@ -10,11 +10,13 @@
 //! - [`trace`]: the hop-count extension against loops.
 //! - [`store`]: incoming tokens (hashed) and the record of tasks sent out.
 //! - [`client`]: sending to another agent, with address fallback.
+//! - [`doctor`]: what would stop the connector, checked one by one.
 //! - [`server`]: receiving from other agents; the work itself is done by an [`InboundRunner`]
 //!   the caller supplies, so this crate does not depend on the agent loop.
 
 pub mod client;
 pub mod config;
+pub mod doctor;
 pub mod net;
 pub mod server;
 pub mod store;

@@ -1,7 +1,7 @@
 # Rancangan: konektor antar-agen
 
-Status: **sedang dibangun** sebagai fitur pelengkap, mati secara bawaan (`agents.enabled: false`).
-Lihat [Status pembangunan](#status-pembangunan). Dokumen ini menjawab satu pertanyaan: bagaimana C-lite
+Status: **dibangun** sebagai fitur pelengkap, mati secara bawaan (`agents.enabled: false`).
+Panduan pemakaian: [konektor-antar-agen.md](konektor-antar-agen.md). Dokumen ini menjawab satu pertanyaan: bagaimana C-lite
 bicara dengan agen lain (Hermes, agen buatan sendiri, hub Nexa nanti) di atas WireGuard maupun
 Tailscale, sehingga jalur langsung dan jalur lewat Nexa sama-sama jalan tanpa ubahan di C-lite.
 
@@ -12,7 +12,14 @@ Tailscale, sehingga jalur langsung dan jalur lewat Nexa sama-sama jalan tanpa ub
 | 1 | Crate `clite-a2a`: tipe A2A, config `agents`, jejak hop, token per agen, klien dengan alamat cadangan, server JSON-RPC + SSE | Selesai |
 | 2 | Tool `a2a_list`, `a2a_send`, `a2a_task`, `a2a_cancel` (toolset `agents`; nama `agent_task` sudah dipakai antrean otonom) | Selesai |
 | 3 | Runner tugas masuk (sesi agent, izin lewat operator), `clite-rust agents ...`, server di gateway | Selesai |
-| 4 | Jaringan: WhoIs dan penemuan Tailscale di CLI, pemeriksaan config, `agents doctor` | Belum |
+| 4 | Jaringan: WhoIs dan penemuan Tailscale, alamat `auto`, `agents doctor` | Selesai |
+
+Yang berbeda dari rancangan awal:
+
+- Tool bernama `a2a_list`, `a2a_send`, `a2a_task`, `a2a_cancel`, karena `agent_task` sudah dipakai
+  antrean otonom (dan Hermes juga memakai awalan `a2a_`).
+- Tipe A2A ditulis sendiri untuk bagian yang dipakai, tanpa dependensi SDK baru.
+- Tugas masuk berjalan di proses listener; pemisahan ke proses worker ada di ROADMAP.
 
 ## Ringkasan keputusan
 
@@ -413,18 +420,18 @@ Setiap fase di branch sendiri, lengkap dengan tes. Bos yang membuka dan me-merge
 Fase 0 sampai 2 sudah cukup untuk C-lite dan Hermes saling bicara lewat WireGuard. Tailscale dan
 cadangan alamat ada di fase 3.
 
-## Pertanyaan terbuka
+## Keputusan atas pertanyaan terbuka
 
-Sudah dijawab: kebijakan tugas masuk (semua tool, destruktif tetap izin), lihat bagian Izin dan
-persetujuan.
+Bos meminta semuanya diputuskan sesuai rekomendasi (2026-12-19), dengan konektor sebagai pelengkap:
 
-1. **Peta host:** host mana saja yang di WireGuard, mana yang di Tailscale, dan mana yang di
-   keduanya? Berapa subnet tunnel WireGuard di CHR?
-2. **Port:** usulan C-lite di `9910`, Hermes tetap `9900` (bawaannya), Nexa nanti `9920`. Setuju?
-3. **Pertanyaan balik dari agen lain:** model C-lite boleh menjawab klarifikasi sendiri, atau semua
-   diteruskan ke Bos?
-4. **Nexa:** setuju Nexa dibangun sebagai agen A2A biasa yang meneruskan tugas, dan juga jadi
-   salah satu saluran persetujuan?
+1. **Peta host dan subnet:** tidak ditanam di kode; diisi di `agents.listen` dan `agents.peers`.
+   Daftar isiannya ada di [konektor-antar-agen.md](konektor-antar-agen.md).
+2. **Port:** C-lite `9910`, Hermes `9900` (bawaannya), Nexa `9920`.
+3. **Kebijakan tugas masuk:** semua tool, aksi destruktif tetap minta izin Bos (`penuh`).
+4. **Pertanyaan balik dari agen lain:** model C-lite boleh menjawab klarifikasi; persetujuan aksi
+   berisiko tidak pernah dijawab model, selalu ke Bos.
+5. **Nexa:** agen A2A biasa yang meneruskan tugas (`via: nexa`), dan nanti jadi salah satu
+   saluran persetujuan.
 
 ## Sumber
 

@@ -5,6 +5,7 @@
 //! - `agents token create|list|revoke <peer>`: the tokens other agents use to reach C-lite.
 //! - `agents peers` / `agents ping [peer]`: who C-lite knows, and whether they answer.
 //! - `agents card`: C-lite's own agent card. `agents discover`: agent nodes on the tailnet.
+//! - `agents doctor [--reach]`: what would stop the connector, with what to do about it.
 //!
 //! The listener also starts inside `clite-rust gateway run` (and `serve --gateway`) when
 //! `agents.enabled` and `agents.listen` are set, so approval requests reach the operator chat
@@ -48,6 +49,12 @@ pub enum AgentsAction {
     Card,
     /// List tailnet nodes that carry the agent tag (agents.tailscale.tag).
     Discover,
+    /// Check the settings, the listeners, the tokens and (with --reach) the peers.
+    Doctor {
+        /// Also fetch every peer's card.
+        #[arg(long)]
+        reach: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -414,6 +421,19 @@ pub async fn command(
             );
             println!("{}", serde_json::to_string_pretty(&card).unwrap_or_default());
             0
+        }
+        AgentsAction::Doctor { reach } => {
+            use clite_a2a::doctor::Level;
+            let checks = clite_a2a::doctor::run(&agents, paths, reach).await;
+            for check in &checks {
+                let mark = match check.level {
+                    Level::Ok => "ok  ",
+                    Level::Warn => "warn",
+                    Level::Fail => "FAIL",
+                };
+                println!("{mark}  {}", check.what);
+            }
+            i32::from(checks.iter().any(|c| c.level == Level::Fail))
         }
         AgentsAction::Discover => {
             match clite_a2a::net::discover(&agents.tailscale.command, &agents.tailscale.tag).await {
