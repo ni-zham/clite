@@ -34,7 +34,7 @@ fn expand(path: &str, cwd: &std::path::Path) -> PathBuf {
 }
 
 /// The picture as a content part. BMP is taken here too, as the Python tool does.
-fn image_part(path: &std::path::Path, max_bytes: u64) -> anyhow::Result<Value> {
+pub(crate) fn image_part(path: &std::path::Path, max_bytes: u64) -> anyhow::Result<Value> {
     use base64::Engine;
     let bmp = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("bmp"));
     if !bmp {

@@ -444,7 +444,7 @@ pub struct ChatArgs {
     /// Run one prompt and exit (the answer goes to stdout).
     #[arg(short = 'q', long = "query", value_name = "TEXT")]
     pub query: Option<String>,
-    /// Attach an image to the prompt (repeat for more than one).
+    /// Attach a picture or a PDF to the prompt (repeat for more than one).
     #[arg(long, value_name = "PATH")]
     pub image: Vec<String>,
     /// With -q: print the full result as JSON.

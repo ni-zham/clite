@@ -84,7 +84,7 @@ pub fn footer_row(app: &App, w: usize, theme: &Theme) -> WLine {
     let mut hint = String::new();
     if app.info.pending_images > 0 {
         let n = app.info.pending_images;
-        hint.push_str(&format!("{n} image{} attached · ", if n == 1 { "" } else { "s" }));
+        hint.push_str(&format!("{n} file{} attached · ", if n == 1 { "" } else { "s" }));
     }
     if app.busy() {
         hint.push_str(if app.composer.is_empty() {

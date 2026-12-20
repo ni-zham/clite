@@ -28,7 +28,7 @@ pub const REASONING_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "h
 pub static COMMANDS: &[SlashCommandInfo] = &[
     // Session
     cmd("new", &["reset"], "", "Start a fresh session", false),
-    cmd("image", &["attach"], "<path>", "Attach an image file to your next message", false),
+    cmd("image", &["attach"], "<path>", "Attach a picture or a PDF to your next message", false),
     cmd("retry", &[], "", "Remove the last exchange and send your last message again", false),
     cmd("undo", &[], "", "Remove the last exchange", false),
     cmd("history", &[], "[count]", "Show the conversation so far", false),
@@ -251,7 +251,7 @@ fn handle_new(rt: &Runtime) -> SlashResult {
 fn handle_image(rt: &Runtime, args: &str) -> SlashResult {
     let stripped = args.trim();
     if stripped.is_empty() {
-        return ok("Usage: /image <path> [prompt]. It is attached to your next message.");
+        return ok("Usage: /image <path> [prompt]. A picture or a PDF; it is attached to your next message.");
     }
     let (path, caption) = match stripped.chars().next() {
         Some(q @ ('"' | '\'')) => match stripped[1..].find(q) {

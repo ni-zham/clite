@@ -93,7 +93,10 @@ pub fn wrap_mode_context(text: &str) -> String {
 }
 
 static CONTEXT_BLOCK: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?s)<memory-context>.*?</memory-context>\s*|\s*<mode-context>.*?</mode-context>\s*").unwrap()
+    Regex::new(
+        r"(?s)<memory-context>.*?</memory-context>\s*|\s*<mode-context>.*?</mode-context>\s*|\s*<attachment-text>.*?</attachment-text>\s*",
+    )
+    .unwrap()
 });
 
 /// The user's own words: the recalled block and the nudge that rode on the message removed.

@@ -94,3 +94,16 @@ journal:
   fsync: true
   keep_days: 30
 timezone: ""
+ocr:                    # pictures and PDFs attached to a message are read before the model sees it
+  mode: auto            # auto | model | local | off (auto: auxiliary.ocr when set, else the main model reads)
+  main_model_sees: true # false: the main model is text-only, so Tesseract reads for it
+  languages: eng+ind    # Tesseract languages; only installed ones are used
+  tesseract: ""         # path to the binary; empty: tesseract on PATH
+  max_pages: 20         # PDF pages read per file
+  dpi: 150              # resolution a scanned page is drawn at
+  max_parallel: 3       # pictures and pages read at once
+  timeout: 120          # seconds per picture
+  max_chars: 60000      # text added to one message
+  min_text_layer_chars: 16  # a PDF page with this much text of its own needs no OCR
+  keep_images: false    # also send the picture to the main model after it was read
+  cache: true           # <home>/cache/ocr: the same file is not read twice
