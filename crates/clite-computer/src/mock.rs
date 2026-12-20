@@ -14,6 +14,8 @@ pub struct MockDisplay {
     inputs: Mutex<Vec<Input>>,
     focus: Mutex<Focus>,
     failing: Mutex<Option<String>>,
+    /// A box drawn over the grid in this grey, when set (a "dialog" for the tests).
+    overlay: Mutex<Option<u8>>,
 }
 
 impl MockDisplay {
@@ -25,6 +27,7 @@ impl MockDisplay {
             inputs: Mutex::new(Vec::new()),
             focus: Mutex::new(Focus::default()),
             failing: Mutex::new(None),
+            overlay: Mutex::new(None),
         }
     }
 
@@ -47,6 +50,12 @@ impl MockDisplay {
         *self.cursor.lock().unwrap() = point;
     }
 
+    /// Draw a box of `tone` over the middle of the screen (`None`: take it away), so the
+    /// screen visibly changes.
+    pub fn set_overlay(&self, tone: Option<u8>) {
+        *self.overlay.lock().unwrap() = tone;
+    }
+
     /// Make every later input fail with `message` (None: work again).
     pub fn fail_inputs(&self, message: Option<&str>) {
         *self.failing.lock().unwrap() = message.map(String::from);
@@ -64,11 +73,17 @@ impl Display for MockDisplay {
 
     fn capture(&self) -> Result<Frame> {
         let Size { width, height } = self.frame;
+        let overlay = *self.overlay.lock().unwrap();
         let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
         for y in 0..height {
             for x in 0..width {
                 // A plain two-tone grid, so a resized picture still has edges.
-                let shade = if (x / 16 + y / 16) % 2 == 0 { 0xe8 } else { 0x30 };
+                let in_box = x > width / 4 && x < width * 3 / 4 && y > height / 4 && y < height * 3 / 4;
+                let shade = match overlay {
+                    Some(tone) if in_box => tone,
+                    _ if (x / 16 + y / 16) % 2 == 0 => 0xe8,
+                    _ => 0x30,
+                };
                 rgba.extend_from_slice(&[shade, shade, shade, 0xff]);
             }
         }

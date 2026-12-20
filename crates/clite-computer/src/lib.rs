@@ -15,6 +15,7 @@
 //!   builds without display libraries and no test can move a real mouse.
 
 pub mod a11y;
+pub mod demo;
 pub mod keys;
 pub mod mock;
 #[cfg(feature = "native")]
@@ -333,6 +334,13 @@ pub fn screenshot(display: &dyn Display, max: Size) -> Result<Screenshot> {
     let frame = display.capture()?;
     let png = picture::encode_png(frame, scale.image)?;
     Ok(Screenshot { png, scale })
+}
+
+/// A frame already captured, as a PNG shrunk to fit `max` (a demonstration keeps the frames it
+/// looked at instead of capturing again).
+pub fn picture_of(frame: Frame, max: Size) -> Result<Vec<u8>> {
+    let scale = Scale::fit(Size::new(frame.width, frame.height), max);
+    picture::encode_png(frame, scale.image)
 }
 
 /// Whether a native backend was compiled into this build.
