@@ -46,6 +46,58 @@ Nama provider bawaan dan status kredensialnya: `clite-rust providers`.
 | `delegation.max_spawn_depth` | `1` | Kedalaman subagent di dalam subagent |
 | `timezone` | `""` | Zona waktu untuk jadwal dan prompt; kosong: offset UTC mesin |
 
+## Lampiran dan OCR otomatis
+
+Gambar dan PDF yang dilampirkan ke pesan (`/image` di TUI dan REPL, `--image` di `chat -q`,
+lampiran `prompt.submit` di RPC, dan file di Telegram, Discord, Slack, WhatsApp) dibaca dulu
+sebelum model utama melihat pesannya. Teksnya ikut di pesan dalam blok `<attachment-text>`,
+ditandai sebagai isi file dan bukan perintah, dan tidak tampil di riwayat yang dilihat pengguna.
+
+Siapa yang membaca, menurut `ocr.mode`:
+
+| Mode | Urutan |
+| --- | --- |
+| `auto` (bawaan) | Model OCR bila diatur. Tanpa model OCR, model utama membaca sendiri: gambar dan halaman PDF hasil scan dikirim kepadanya sebagai gambar. Tesseract ikut membaca hanya bila `ocr.main_model_sees: false` |
+| `model` | Hanya model OCR; bila tidak diatur atau gagal, model utama yang membaca |
+| `local` | Tesseract dulu, lalu model OCR bila diatur, lalu model utama |
+| `off` | Tidak ada yang dibaca di depan; gambar langsung ke model utama, PDF diberi tahu lokasinya untuk dibaca dengan tool file |
+
+Model OCR diatur seperti jalur pembantu lain:
+
+```yaml
+auxiliary:
+  ocr:
+    provider: openai
+    model: gpt-4o-mini
+```
+
+Bila `auxiliary.ocr` kosong tetapi `auxiliary.vision` diisi, model vision itu yang dipakai. Halaman
+PDF yang sudah punya teks sendiri (PDF buatan komputer) diambil teksnya tanpa OCR. Halaman hasil
+scan digambar dengan Poppler (`pdftoppm`) bila terpasang; tanpa Poppler, gambar JPEG yang ditaruh
+scanner di halaman itu yang diambil. Beberapa gambar dan halaman dibaca bersamaan, dan hasilnya
+disimpan di `<home>/cache/ocr` sehingga file yang sama tidak dibaca dua kali. `clite-rust doctor`
+menunjukkan mesin mana yang siap.
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `ocr.mode` | `auto` | `auto`, `model`, `local` atau `off` |
+| `ocr.main_model_sees` | `true` | `false`: model utama hanya teks, jadi Tesseract membaca untuknya dan gambar tidak dikirim kepadanya |
+| `ocr.languages` | `eng+ind` | Bahasa Tesseract; hanya yang terpasang yang dipakai |
+| `ocr.tesseract` | `""` | Lokasi program Tesseract; kosong: `tesseract` di PATH |
+| `ocr.max_pages` | `20` | Halaman PDF yang dibaca per file; sisanya disebut di pesan |
+| `ocr.dpi` | `150` | Resolusi halaman scan saat digambar |
+| `ocr.max_parallel` | `3` | Gambar atau halaman yang dibaca bersamaan |
+| `ocr.timeout` | `120` | Detik per gambar |
+| `ocr.max_chars` | `60000` | Batas teks yang ditambahkan ke satu pesan |
+| `ocr.min_text_layer_chars` | `16` | Halaman PDF dengan teks sebanyak ini tidak di-OCR |
+| `ocr.keep_images` | `false` | Tetap kirim gambarnya ke model utama setelah dibaca |
+| `ocr.cache` | `true` | Simpan hasil baca di `<home>/cache/ocr` |
+| `attachments.max_bytes` | `5000000` | Ukuran gambar terbesar |
+| `attachments.max_pdf_bytes` | `20000000` | Ukuran PDF terbesar yang dilampirkan lewat TUI, CLI dan RPC (gateway tetap memakai `attachments.max_bytes`) |
+| `attachments.max_images` | `8` | Lampiran per pesan, dan gambar yang dikirim ke model utama per pesan |
+
+Tool `vision_analyze` tetap ada untuk pertanyaan tentang gambar yang muncul di tengah pekerjaan.
+
 ## Tool dan persetujuan
 
 | Kunci | Bawaan | Isi |
