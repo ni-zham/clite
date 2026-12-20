@@ -106,10 +106,11 @@ impl Habits {
     /// Learn from the times the user wrote (any order) and the initiative's record of what it
     /// asked, as of `now`, in `timezone` ("" = the system's).
     pub fn learn(times: &[f64], initiative: &Map<String, Value>, now: f64, timezone: &str) -> Habits {
+        // A second of slack: clocks that round differently must not drop the latest message.
         let mut times: Vec<f64> = times
             .iter()
             .copied()
-            .filter(|t| *t > 0.0 && *t <= now && now - t <= WINDOW_DAYS * 86400.0)
+            .filter(|t| *t > 0.0 && *t <= now + 1.0 && now - t <= WINDOW_DAYS * 86400.0)
             .collect();
         times.sort_by(f64::total_cmp);
         let mut weekday = vec![0.0; 24];

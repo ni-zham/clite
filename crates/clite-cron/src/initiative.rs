@@ -114,6 +114,8 @@ pub struct InitiativeSettings {
     pub learn_habits: bool,
     /// Whether `initiative.active_grace_minutes` was set: a learned pause never overrides it.
     pub active_grace_configured: bool,
+    /// Whether `initiative.idle_minutes` was set (likewise).
+    pub idle_configured: bool,
 }
 
 impl InitiativeSettings {
@@ -145,18 +147,24 @@ impl InitiativeSettings {
             wake_seconds: f("initiative.wake_seconds", 20.0).clamp(1.0, 600.0),
             learn_habits: config.get_bool("initiative.learn_habits", true),
             active_grace_configured: config.get("initiative.active_grace_minutes").is_some(),
+            idle_configured: config.get("initiative.idle_minutes").is_some(),
         }
     }
 
     /// These settings with what was learned of the user's habits in force: how long they count
-    /// as still in the conversation follows their usual pause, unless it was configured.
+    /// as still in the conversation, and how long a quiet spell must last before the finished
+    /// conversation is reflected on, follow their usual pause, unless configured.
     pub fn with_habits(&self, habits: &Habits) -> InitiativeSettings {
         let mut settings = self.clone();
-        if self.learn_habits
-            && !self.active_grace_configured
-            && let Some(grace) = habits.active_grace_minutes()
-        {
+        let Some(grace) = habits.active_grace_minutes().filter(|_| self.learn_habits) else {
+            return settings;
+        };
+        if !self.active_grace_configured {
             settings.active_grace_minutes = grace;
+        }
+        // A user who often pauses ten minutes mid-conversation is not done after five.
+        if !self.idle_configured && settings.idle_minutes > 0.0 {
+            settings.idle_minutes = grace;
         }
         settings
     }
@@ -271,6 +279,20 @@ impl InitiativeState {
         self.change(|data| {
             data.insert("quiet_until".into(), json!(until));
         });
+    }
+
+    /// A question is waiting for an hour the user is usually around in; `true` when this is
+    /// news (another hour than the wait already noted), so it is audited once.
+    pub fn note_wait(&self, until: f64) -> bool {
+        self.change(|data| {
+            let held = data.get("waiting_until").and_then(Value::as_f64);
+            if held == Some(until) {
+                return false;
+            }
+            data.insert("waiting_until".into(), json!(until));
+            true
+        })
+        .unwrap_or(false)
     }
 
     pub fn resume(&self) {
@@ -692,6 +714,14 @@ pub async fn initiative_tick(
         tracing::debug!(
             "no initiative now: the user is rarely around at this hour; waiting until {until:.0}"
         );
+        if state.note_wait(until) {
+            home.guard.audit(
+                "initiative_waited",
+                now,
+                json!({"until": until, "why": "the user is rarely around at this hour",
+                       "tension": (pressure * 100.0).round() / 100.0}),
+            );
+        }
         return None;
     }
     let side = side?;
@@ -1152,6 +1182,17 @@ mod tests {
         let side = choose(&key);
         assert!(initiative_tick(&w.home, &w.state, &w.settings, Some(&side), &posted, NOW).await.is_none());
         assert!(side.prompts.lock().unwrap().is_empty(), "no model was asked");
+        assert_eq!(w.state.read()["waiting_until"], json!(NOW + 10.0 * HOUR));
+        let audit = || std::fs::read_to_string(w.home.guard.audit_path()).unwrap_or_default();
+        assert_eq!(audit().matches("initiative_waited").count(), 1);
+        // A second look in the same hour waits for the same evening: audited once.
+        let side = choose(&key);
+        assert!(
+            initiative_tick(&w.home, &w.state, &w.settings, Some(&side), &posted, NOW + 600.0)
+                .await
+                .is_none()
+        );
+        assert_eq!(audit().matches("initiative_waited").count(), 1);
         // At 20:30 it asks, and the model hears how the user answers.
         let side = choose(&key);
         let sent =
@@ -1174,6 +1215,7 @@ mod tests {
         let habits = HabitStore::new(&w.state.directory).read();
         let learned = w.settings.with_habits(&habits);
         assert_eq!(learned.active_grace_minutes, 6.0);
+        assert_eq!(learned.idle_minutes, 6.0, "reflection waits for the usual pause too");
         let last = data_with_last(NOW - 10.0 * 60.0);
         assert_eq!(blocked_reason(NOW, &last, &w.settings).as_deref(), Some("the user is active"));
         assert_ne!(blocked_reason(NOW, &last, &learned).as_deref(), Some("the user is active"));
@@ -1181,6 +1223,9 @@ mod tests {
         let config = Config::from_yaml("initiative:\n  active_grace_minutes: 30\n").unwrap();
         let fixed = InitiativeSettings::from_config(&config).with_habits(&habits);
         assert_eq!(fixed.active_grace_minutes, 30.0);
+        assert_eq!(fixed.idle_minutes, 6.0);
+        let off = Config::from_yaml("initiative:\n  idle_minutes: 0\n").unwrap();
+        assert_eq!(InitiativeSettings::from_config(&off).with_habits(&habits).idle_minutes, 0.0);
     }
 
     #[test]

@@ -90,7 +90,11 @@ berhenti di tempat baru) beserta gambarnya di `computer/demos/` (5 rekaman terak
 password aktif, layar tidak ditangkap sama sekali. Klik dan ketikan tidak direkam (tidak ada
 keylogger); C-lite menyimpulkan langkahnya dari gambar, menanyakan nilai yang berubah tiap kali,
 lalu menyimpannya sebagai skill lewat `skill_manage`. Rekaman berhenti sendiri setelah 10 menit
-(`max_minutes`, paling lama 30).
+(`max_minutes`, paling lama 30). Di setiap gambar ada cincin magenta di posisi pointer.
+
+Perekam ini diuji di server X sungguhan (Xvfb dengan openbox) lewat `scripts/uji-layar-x11.sh`,
+yang menjalankan `crates/clite-computer/tests/real_screen.rs` (butuh Xvfb, openbox, xmessage,
+xsetroot dan xdotool).
 
 Yang jalan tanpa ditanya: edit file di luar workspace, klik dan ketikan di layar atau browser,
 perubahan router biasa (misalnya tambah alamat), tugas ARTEX, dan permintaan sampling dari
@@ -122,7 +126,9 @@ Vault juga menyimpan hubungan antar hal (subjek, predikat, objek), misalnya
 `Toko Maju —memesan→ bracket rak`. Konsolidasi mengisinya dari obrolan yang selesai; hubungan
 hal yang disebut di pesan ikut dilampirkan (satu langkah), dan tool `memory_graph` menelusuri
 lebih jauh (`explore`, `path`) atau menambah dan mengakhiri hubungan (`relate`, `unrelate`,
-`alias`). Hubungan yang dikatakan user hanya diakhiri oleh user; yang berakhir tetap disimpan
+`alias`). Supaya satu hal tetap satu nama, konsolidasi diberi daftar nama yang sudah dipakai,
+`memory_graph` punya aksi `names`, dan `explore` dengan nama yang tidak dikenal menyarankan nama
+yang mirip. `clite-rust eval memory` ikut mengukur graf (pertanyaan `links` dan `multi_hop`). Hubungan yang dikatakan user hanya diakhiri oleh user; yang berakhir tetap disimpan
 sebagai riwayat. Lihat isinya dengan `clite-rust memory graph`, `clite-rust memory graph
 "Supplier A" --hops 3`, atau `clite-rust memory graph "Supplier A" --to "Toko Maju"`.
 
@@ -214,10 +220,13 @@ pesan dalam 7 hari:
 - jam yang jarang dipakai user tidak dipakai menyapa; pertanyaan menunggu jam berikutnya yang
   biasa dipakai, paling jauh 12 jam (hit pantauan tidak menunggu);
 - "user masih aktif" berlaku selama jeda biasa user di tengah obrolan dikali 1,5 (5 sampai 90
-  menit), kecuali `initiative.active_grace_minutes` diisi sendiri;
+  menit), kecuali `initiative.active_grace_minutes` diisi sendiri; refleksi obrolan
+  (`initiative.idle_minutes`) juga menunggu selama itu, kecuali diisi sendiri;
 - jenis topik yang biasa dijawab bobotnya naik (sampai 1,5 kali), yang selalu dibiarkan turun
   (sampai 0,5 kali), setelah minimal 3 pertanyaan per jenis;
 - model penulis pesan diberi tahu jenis mana yang biasa dijawab dan jam berapa user biasa ada.
+
+Penundaan karena jam jarang dicatat sekali di audit (`initiative_waited`).
 
 `clite-rust cron initiative` menampilkan kebiasaan yang dipelajari.
 
