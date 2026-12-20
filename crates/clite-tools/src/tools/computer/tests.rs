@@ -570,9 +570,17 @@ async fn a_screen_where_nothing_happened_says_so_instead_of_drafting() {
     let s = small_setup();
     let user = FakeUser::answering(ApprovalChoice::Once);
     let ctx = s.ctx(ON, PermissionMode::Normal, &user);
+    s.display.set_cursor(Point::new(160, 90));
     s.call(&ctx, json!({"action": "watch_start", "interval": 0.25})).await;
     pause(0.4).await;
+    s.display.set_cursor(Point::new(160, 90));
     let out = s.call(&ctx, json!({"action": "watch_stop"})).await;
     assert!(out.get("draft_skill").is_none(), "{out}");
     assert!(out["note"].as_str().unwrap().contains("Almost nothing changed"));
+    // The kept picture is the screen with a ring where the pointer was, not the bare screen.
+    let kept = std::fs::read(out["moments"][0]["picture"].as_str().unwrap()).unwrap();
+    let bare = clite_computer::picture_of(s.display.capture().unwrap(), clite_computer::Size::new(1280, 800))
+        .unwrap();
+    assert!(kept.starts_with(b"\x89PNG"));
+    assert_ne!(kept, bare);
 }

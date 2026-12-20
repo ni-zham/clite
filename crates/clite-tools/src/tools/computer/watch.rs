@@ -217,11 +217,15 @@ async fn record(
                 if let Some(moment) = recorder.feed(&sample) {
                     let mut kept = Kept { moment, picture: None };
                     if kept.moment.picture
-                        && let Some(frame) = frame
+                        && let Some(mut frame) = frame
                     {
                         let n = progress.lock().unwrap().kept.len() + 1;
                         let path = dir.join(format!("{n:02}-{}.png", kept.moment.why.as_str()));
+                        let cursor = kept.moment.cursor;
                         let encoded = tokio::task::spawn_blocking(move || {
+                            if let Some(screen) = screen {
+                                mark_pointer(&mut frame, cursor, screen);
+                            }
                             clite_computer::picture_of(frame, picture_max)
                         })
                         .await
