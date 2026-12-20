@@ -202,6 +202,7 @@ fn status_label(kind: &StatusKind) -> &'static str {
         StatusKind::Title => "title",
         StatusKind::Review => "review",
         StatusKind::Goal => "goal",
+        StatusKind::Reading => "reading",
     }
 }
 

@@ -66,6 +66,7 @@ subtle = "2"
 getrandom = "0.2"
 tokio-tungstenite = "0.29"
 include_dir = "0.7"
+lopdf = { version = "0.48", default-features = false }
 
 [profile.release]
 opt-level = 3

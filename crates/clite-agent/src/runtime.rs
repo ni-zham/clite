@@ -128,7 +128,8 @@ pub struct Runtime {
     pub(crate) tools: Vec<Arc<dyn clite_core::Tool>>,
     pub(crate) agent: RwLock<Arc<Agent>>,
     pub(crate) cwd: PathBuf,
-    pub(crate) pending_images: Mutex<Vec<Value>>,
+    /// Pictures and PDFs for the next message.
+    pub(crate) pending_images: Mutex<Vec<crate::ocr::PendingFile>>,
     pub(crate) tool_progress: Mutex<Option<String>>,
     /// The live permission mode, shared with every agent of this runtime.
     pub(crate) mode: Arc<ModeCell>,
@@ -419,11 +420,27 @@ impl Runtime {
                 g.target.clone()
             })
         };
-        let images: Vec<Value> = std::mem::take(&mut *self.pending_images.lock().unwrap());
-        let mut message = Message::user(input.clone());
+        let files = std::mem::take(&mut *self.pending_images.lock().unwrap());
+        // The attachments are read first (automatic OCR), so the text rides on the message.
+        let prepared = if files.is_empty() {
+            crate::ocr::Prepared::default()
+        } else {
+            let cancel = agent.preparation_cancel();
+            crate::ocr::prepare(&agent, files, &events, &cancel).await
+        };
+        if prepared.interrupted {
+            drop(guard);
+            return Ok(TurnReport {
+                interrupted: true,
+                exit_reason: "interrupted".into(),
+                ..Default::default()
+            });
+        }
+        let images = prepared.parts;
+        let mut message = Message::user(crate::messages::append_text(&input, &prepared.text));
         if let Some(target) = &target {
             let note = crate::memory::wrap_mode_context(&goal::goal_note(target));
-            message.content = Some(crate::messages::append_text(&input, &note));
+            message.content = Some(crate::messages::append_text(message.text(), &note));
         }
         if !images.is_empty() {
             let mut parts = vec![serde_json::json!({"type": "text", "text": message.text()})];
@@ -642,7 +659,8 @@ impl Runtime {
         self.config.read().unwrap().clone()
     }
 
-    /// Attach an image file to the next message. Returns a short description.
+    /// Attach a picture or a PDF to the next message. Returns a short description. Both are
+    /// read before the main model sees the message when OCR is on (see `ocr`).
     pub fn queue_image(&self, path: &str) -> anyhow::Result<String> {
         let full = {
             let p = PathBuf::from(shell_expand(path));
@@ -653,19 +671,33 @@ impl Runtime {
         let max_bytes = config.get_u64("attachments.max_bytes").filter(|v| *v > 0).unwrap_or(5_000_000);
         let mut pending = self.pending_images.lock().unwrap();
         if pending.len() >= max_count {
-            anyhow::bail!("at most {max_count} images per message");
+            anyhow::bail!("at most {max_count} files per message");
         }
-        let part = load_image_part(&full, max_bytes)?;
-        pending.push(part);
+        let file = if crate::ocr::pdf::looks_like_pdf(&full) {
+            let limit = config.get_u64("attachments.max_pdf_bytes").filter(|v| *v > 0).unwrap_or(20_000_000);
+            let size = std::fs::metadata(&full)?.len();
+            if size > limit {
+                anyhow::bail!("{} is {size} bytes; the limit for a PDF is {limit}", full.display());
+            }
+            crate::ocr::PendingFile { path: full.clone(), kind: crate::ocr::FileKind::Pdf, part: None }
+        } else {
+            let part = load_image_part(&full, max_bytes)?;
+            crate::ocr::PendingFile {
+                path: full.clone(),
+                kind: crate::ocr::FileKind::Image,
+                part: Some(part),
+            }
+        };
+        pending.push(file);
         Ok(format!(
-            "Attached {} ({} image{} waiting)",
+            "Attached {} ({} file{} waiting)",
             full.file_name().and_then(|n| n.to_str()).unwrap_or("image"),
             pending.len(),
             if pending.len() == 1 { "" } else { "s" }
         ))
     }
 
-    /// How many images wait for the next message.
+    /// How many pictures and PDFs wait for the next message.
     pub fn pending_image_count(&self) -> usize {
         self.pending_images.lock().unwrap().len()
     }
@@ -700,7 +732,7 @@ pub fn load_image_part(path: &std::path::Path, max_bytes: u64) -> anyhow::Result
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
-        _ => anyhow::bail!("not an image (png, jpg, gif or webp): {}", path.display()),
+        _ => anyhow::bail!("not an image (png, jpg, gif or webp) or a PDF: {}", path.display()),
     };
     let meta = std::fs::metadata(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
     if meta.len() > max_bytes {

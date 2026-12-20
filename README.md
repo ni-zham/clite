@@ -45,6 +45,10 @@ clite-rust cron list|add|run|...    # tugas terjadwal
 clite-rust mcp list|add|test|serve  # sambungkan MCP server, atau jalankan clite-rust sebagai MCP server
 ```
 
+Gambar dan PDF yang dilampirkan (`/image`, `--image`, atau file di chat gateway) dibaca dulu
+dengan OCR sebelum model utama melihatnya: lewat model OCR di `auxiliary.ocr`, Tesseract, atau
+model utama sendiri bila tidak ada model OCR. Lihat [konfigurasi](docs/konfigurasi.md#lampiran-dan-ocr-otomatis).
+
 Mode izin dipilih dengan `--permission-mode normal|accept-edits|plan|auto` atau digilir dengan
 Shift+Tab di TUI. Mode tanpa persetujuan sama sekali hanya bisa dinyalakan saat start, lewat
 `--dangerously-skip-approvals`. Daftar lengkap perintah: `clite-rust --help`.

@@ -417,6 +417,8 @@ pub fn doctor(paths: &Paths, config: Result<&Config, &anyhow::Error>, global: &G
             Err(e) => c.check("Computer tool can see the screen", false, &e, false),
         }
     }
+    let (ocr_ok, ocr_detail) = clite_agent::ocr::doctor_report(config);
+    c.check("Attachments are read before the model (OCR)", ocr_ok, &ocr_detail, false);
     let backend = clite_tools::environments::backend(config);
     c.check(
         "Terminal backend exists",

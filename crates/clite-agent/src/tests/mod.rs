@@ -25,6 +25,7 @@ use crate::store::{MemStore, Store};
 mod delegation;
 mod goal;
 mod hooks;
+mod ocr;
 mod persistence;
 mod recovery;
 mod runtime;

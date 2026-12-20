@@ -3,8 +3,10 @@
 //! anything is written, the kind is decided from the first bytes rather than the name, and
 //! everything lands under `<home>/gateway/media/<session>`.
 //!
-//! An image becomes a picture the model sees; anything else is announced as a path the model
-//! can read with its file tools; a voice message becomes the words in it (`voice.rs`).
+//! An image becomes a picture the model sees, and a PDF goes the same way unless `ocr.mode` is
+//! off; both are read before the model sees the message (`clite_agent::ocr`). Anything else is
+//! announced as a path the model can read with its file tools; a voice message becomes the
+//! words in it (`voice.rs`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -116,12 +118,27 @@ pub fn store(
     let directory = media_dir(paths, session_key);
     std::fs::create_dir_all(&directory).map_err(|e| format!("cannot create the media directory: {e}"))?;
     let count = std::fs::read_dir(&directory).map(|d| d.count()).unwrap_or(0);
-    let path = directory.join(format!("attachment-{}{extension}", count + 1));
+    // The sender's name, made safe, so the model can call the file by it.
+    let stem: String = Path::new(&attachment.file_name)
+        .file_stem()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_alphanumeric() || "-_".contains(c) { c } else { '_' })
+        .take(60)
+        .collect();
+    let stem = stem.trim_matches('_');
+    let name = if stem.is_empty() {
+        format!("attachment-{}{extension}", count + 1)
+    } else {
+        format!("attachment-{}-{stem}{extension}", count + 1)
+    };
+    let path = directory.join(name);
     std::fs::write(&path, data).map_err(|e| format!("cannot save {}: {e}", describe(attachment)))?;
     Ok((path, kind))
 }
 
-/// Store a message's files: the image paths for the turn, notes on the rest, and the
+/// Store a message's files: the pictures and PDFs for the turn, notes on the rest, and the
 /// transcripts of the voice messages.
 pub async fn collect_attachments(
     runner: &Runner,
@@ -135,6 +152,7 @@ pub async fn collect_attachments(
     let max_bytes =
         runner.config().get_u64("attachments.max_bytes").filter(|m| *m > 0).unwrap_or(DEFAULT_MAX_BYTES);
     let adapter = runner.adapter(&event.source.platform);
+    let pdfs_ride = clite_agent::ocr::Mode::parse(&config.get_str("ocr.mode")) != clite_agent::ocr::Mode::Off;
     let mut images = Vec::new();
     let mut notes = Vec::new();
     let mut spoken = Vec::new();
@@ -157,6 +175,9 @@ pub async fn collect_attachments(
                 runner.reply(&event.source, &format!("I could not take that file: {why}"), None, None).await;
             }
             Ok((path, IMAGE)) => images.push(path),
+            Ok((path, DOCUMENT)) if pdfs_ride && clite_agent::ocr::pdf::looks_like_pdf(&path) => {
+                images.push(path)
+            }
             Ok((path, AUDIO)) => {
                 let (words, note) = crate::voice::transcribe(&config, &runner.paths, attachment, &path).await;
                 if words.is_empty() {

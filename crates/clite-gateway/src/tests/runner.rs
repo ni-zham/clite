@@ -188,6 +188,41 @@ async fn an_oversized_file_is_refused_with_a_message() {
     );
 }
 
+fn pdf_event(name: &str) -> MessageEvent {
+    MessageEvent {
+        text: "ringkas".into(),
+        source: LocalAdapter::source("alice", ChatType::Dm, None),
+        message_id: "m1".into(),
+        attachments: vec![Attachment {
+            kind: "document".into(),
+            file_id: "pdf".into(),
+            file_name: name.into(),
+            ..Attachment::default()
+        }],
+        ..MessageEvent::default()
+    }
+}
+
+const DIGITAL_PDF: &[u8] = include_bytes!("../../../clite-agent/tests/fixtures/ocr/digital.pdf");
+
+#[tokio::test]
+async fn an_attached_pdf_is_read_before_the_model_sees_the_message() {
+    let h = harness().await;
+    h.local.add_upload("pdf", DIGITAL_PDF);
+    h.runner.dispatch(pdf_event("faktur.pdf")).await;
+    let texts = h.local.wait_for("INV-2026-0042", WAIT).await.unwrap();
+    assert!(has(&texts, "attachment-1-faktur.pdf, page 1 (text in the PDF)"), "{texts:?}");
+}
+
+#[tokio::test]
+async fn with_ocr_off_a_pdf_is_left_for_the_file_tools() {
+    let h = harness_with("ocr:\n  mode: off\n", LocalAdapter::new(&["alice"])).await;
+    h.local.add_upload("pdf", DIGITAL_PDF);
+    h.runner.dispatch(pdf_event("faktur.pdf")).await;
+    let texts = h.local.wait_for("Read it with the file tools", WAIT).await.unwrap();
+    assert!(!has(&texts, "INV-2026-0042"), "{texts:?}");
+}
+
 #[tokio::test]
 async fn long_answers_are_split_and_code_gets_copy_buttons() {
     let h = harness().await;

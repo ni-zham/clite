@@ -422,7 +422,9 @@ impl Transcript {
             StatusKind::Title => return,
             StatusKind::Retry | StatusKind::Fallback | StatusKind::Warning => Level::Warn,
             StatusKind::Compressed => Level::Success,
-            StatusKind::Compressing | StatusKind::Review | StatusKind::Goal => Level::Info,
+            StatusKind::Compressing | StatusKind::Review | StatusKind::Goal | StatusKind::Reading => {
+                Level::Info
+            }
         };
         let text = text.trim().to_string();
         if text.is_empty() {

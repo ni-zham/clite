@@ -18,6 +18,8 @@ pub enum StatusKind {
     Review,
     /// Progress of a `/goal` run (a step checked, met, waiting on the user, stopped).
     Goal,
+    /// Attachments read before the turn (automatic OCR).
+    Reading,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

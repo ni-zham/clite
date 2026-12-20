@@ -10,6 +10,7 @@ mod ext;
 pub mod goal;
 pub mod memory;
 pub mod messages;
+pub mod ocr;
 pub mod presentation;
 pub mod prompt;
 pub mod reviewer;

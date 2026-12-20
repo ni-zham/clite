@@ -668,6 +668,17 @@ impl Agent {
 
     // ── interrupt ────────────────────────────────────────────────────────────────────────
 
+    /// A fresh stop token for the work the runtime does before the turn starts (reading the
+    /// attachments), so `interrupt` reaches it too. The turn itself makes its own.
+    pub(crate) fn preparation_cancel(&self) -> CancellationToken {
+        let cancel = match &self.parent_cancel {
+            Some(parent) => parent.child_token(),
+            None => CancellationToken::new(),
+        };
+        *self.cancel.lock().unwrap() = cancel.clone();
+        cancel
+    }
+
     /// Stop the running turn, and the background subagents this agent started.
     pub fn interrupt(&self) {
         self.cancel.lock().unwrap().cancel();
