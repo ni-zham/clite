@@ -255,6 +255,39 @@ impl Recorder {
     }
 }
 
+/// Draw a ring where the pointer is, so a picture shows what the user pointed at: magenta on
+/// a black edge, seen on light and dark screens. `cursor` is in screen pixels (`screen`); the
+/// frame may be larger (HiDPI), so the point is scaled to it.
+pub fn mark_pointer(frame: &mut Frame, cursor: Point, screen: crate::Size) {
+    let (w, h) = (frame.width as i64, frame.height as i64);
+    if w == 0 || h == 0 || screen.width == 0 || screen.height == 0 {
+        return;
+    }
+    let cx = i64::from(cursor.x) * w / i64::from(screen.width);
+    let cy = i64::from(cursor.y) * h / i64::from(screen.height);
+    // About 1.5% of the frame's width, at least 10 pixels.
+    let radius = (w * 15 / 1000).max(10);
+    let mut paint = |x: i64, y: i64, rgb: [u8; 3]| {
+        if (0..w).contains(&x) && (0..h).contains(&y) {
+            let i = ((y * w + x) * 4) as usize;
+            if let Some(px) = frame.rgba.get_mut(i..i + 3) {
+                px.copy_from_slice(&rgb);
+            }
+        }
+    };
+    for dy in -(radius + 3)..=(radius + 3) {
+        for dx in -(radius + 3)..=(radius + 3) {
+            let d = ((dx * dx + dy * dy) as f64).sqrt();
+            let off = (d - radius as f64).abs();
+            if off <= 1.5 {
+                paint(cx + dx, cy + dy, [0xff, 0x00, 0xcc]);
+            } else if off <= 3.0 {
+                paint(cx + dx, cy + dy, [0, 0, 0]);
+            }
+        }
+    }
+}
+
 /// One moment as a line the model reads: `12.5s  window  Firefox — Shopee Seller Centre`.
 pub fn moment_line(moment: &Moment) -> String {
     let place = match (moment.app.is_empty(), moment.title.is_empty()) {
@@ -378,6 +411,20 @@ mod tests {
         assert!(r.feed(&Sample { at: 2.0, ..typing }).is_none(), "one moment for the whole password");
         let after = r.feed(&sample(3.0, &page, (0, 0), &plain)).unwrap();
         assert_eq!(after.why, Why::Window, "leaving the field is a moment of its own");
+    }
+
+    #[test]
+    fn the_pointer_is_ringed_where_it_was_even_on_a_hidpi_frame() {
+        let mut picture = frame(200, None); // 320x180
+        let before = picture.clone();
+        // The screen is half the frame's size: (80, 45) on screen is (160, 90) in the frame.
+        mark_pointer(&mut picture, Point::new(80, 45), crate::Size::new(160, 90));
+        let px = |f: &Frame, x: usize, y: usize| f.rgba[(y * 320 + x) * 4..(y * 320 + x) * 4 + 3].to_vec();
+        assert_eq!(px(&picture, 170, 90), [0xff, 0x00, 0xcc], "on the ring");
+        assert_eq!(px(&picture, 160, 90), px(&before, 160, 90), "the middle stays visible");
+        assert_eq!(px(&picture, 10, 10), px(&before, 10, 10), "far away nothing changes");
+        // A pointer off the frame draws nothing outside it and does not panic.
+        mark_pointer(&mut picture, Point::new(-50, 5000), crate::Size::new(160, 90));
     }
 
     fn frame_or(tone: u8) -> Frame {

@@ -6,7 +6,8 @@
 //! sitting at the screen to show anything, and unattended runs (cron) have no one there.
 //!
 //! While it runs, a background task looks every `interval` seconds and keeps the moments a
-//! [`clite_computer::demo::Recorder`] picks, each with a picture shrunk like a screenshot. A
+//! [`clite_computer::demo::Recorder`] picks, each with a picture shrunk like a screenshot and a
+//! ring drawn where the pointer was. A
 //! password field is never captured. It stops at `watch_stop`, after `max_minutes`, or at
 //! [`MAX_MOMENTS`] moments. The result is kept in `<home>/computer/demos/<id>/` (`demo.json`
 //! and the pictures); the newest [`KEEP_DEMOS`] demonstrations are kept.
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use clite_computer::demo::{Moment, Recorder, Sample, Why, moment_line};
+use clite_computer::demo::{Moment, Recorder, Sample, Why, mark_pointer, moment_line};
 use clite_computer::{Display, Size};
 use clite_core::{CancellationToken, ToolContext};
 use once_cell::sync::Lazy;
@@ -198,6 +199,10 @@ async fn record(
 ) {
     let started = Instant::now();
     let mut recorder = Recorder::default();
+    let screen = {
+        let display = display.clone();
+        tokio::task::spawn_blocking(move || display.screen_size()).await.ok().and_then(Result::ok)
+    };
     let mut failures = 0usize;
     let ended = loop {
         let at = started.elapsed().as_secs_f64();
@@ -381,7 +386,7 @@ pub(super) async fn stop(ctx: &ToolContext) -> String {
     out["draft_skill"] = json!(draft_skill(&r.task, &kept));
     out["note"] = json!(
         "Turn this into a skill: look at the pictures with vision_analyze (a few at a time, in order) to see \
-         what the user did at each step; fill in the draft (name, when to use, inputs, each step in words a \
+         what the user did at each step (the magenta ring in each picture is where the pointer was); fill in the draft (name, when to use, inputs, each step in words a \
          later run can follow, how to check it worked); ask the user what the pictures do not show, above all \
          which values change each time. Show them the skill, then save it with skill_manage (action create). \
          Never put a password or what was typed into a password field in it."

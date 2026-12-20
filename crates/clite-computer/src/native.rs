@@ -222,11 +222,34 @@ impl Display for NativeDisplay {
         let Ok(windows) = Window::all() else { return Ok(Focus { secure, ..Focus::default() }) };
         let focused = windows.into_iter().find(|w| w.is_focused().unwrap_or(false));
         Ok(focused
-            .map(|w| Focus {
-                app: w.app_name().unwrap_or_default(),
-                title: w.title().unwrap_or_default(),
-                secure,
+            .map(|w| {
+                let mut title = w.title().unwrap_or_default();
+                #[cfg(target_os = "linux")]
+                if title.is_empty()
+                    && let Ok(id) = w.id()
+                {
+                    title = x11_wm_name(id).unwrap_or_default();
+                }
+                Focus { app: w.app_name().unwrap_or_default(), title, secure }
             })
             .unwrap_or(Focus { secure, ..Focus::default() }))
     }
+}
+
+/// The title an X11 window set only the old way (`WM_NAME`; xcap reads `_NET_WM_NAME`, which
+/// xterm, xmessage, many Java and Wine programs leave out). `None` off X11 or when unset.
+#[cfg(target_os = "linux")]
+fn x11_wm_name(window: u32) -> Option<String> {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+    std::env::var_os("DISPLAY")?;
+    let (conn, _) = x11rb::connect(None).ok()?;
+    let reply =
+        conn.get_property(false, window, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 1024).ok()?.reply().ok()?;
+    // STRING is Latin-1; anything else is read as UTF-8.
+    let text = match String::from_utf8(reply.value.clone()) {
+        Ok(text) => text,
+        Err(_) => reply.value.iter().map(|b| char::from(*b)).collect(),
+    };
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
