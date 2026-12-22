@@ -90,6 +90,44 @@ fn a_torn_tail_is_ignored_and_cut_off_by_the_next_write() {
 }
 
 #[test]
+fn a_write_that_failed_halfway_does_not_spoil_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let j = journal(&dir);
+    session(&j, "s1");
+    // What a full disk leaves of a line, with the journal still open in this process.
+    let mut file = OpenOptions::new().append(true).open(j.path_for("s1").unwrap()).unwrap();
+    file.write_all(b"0badc0de {\"v\":1,\"seq\":2").unwrap();
+    assert_eq!(j.record("s1", Event::Hidden { hidden: true }).unwrap(), 2);
+    let out = j.read("s1").unwrap();
+    assert_eq!((out.damage, out.records.len()), (None, 2));
+}
+
+/// Two processes that go on with one session (the gateway and a terminal), and a third that
+/// clears old journals.
+#[test]
+fn several_writers_of_one_session_keep_one_order() {
+    let dir = tempfile::tempdir().unwrap();
+    std::thread::scope(|scope| {
+        for n in 0..4 {
+            let j = Journal::open(&dir.path().join("journal"), false).unwrap();
+            scope.spawn(move || {
+                for i in 0..40 {
+                    let text = format!("{n}-{i} {}", "x".repeat(4000));
+                    j.record("s1", Event::Append { messages: vec![Message::user(text)] }).unwrap();
+                    if n == 0 {
+                        assert_eq!(j.prune(30.0), 0);
+                        j.remove("another").unwrap();
+                    }
+                }
+            });
+        }
+    });
+    let out = journal(&dir).read("s1").unwrap();
+    assert_eq!(out.damage, None);
+    assert_eq!(out.records.iter().map(|r| r.seq).collect::<Vec<_>>(), (1..=160).collect::<Vec<_>>());
+}
+
+#[test]
 fn a_bad_checksum_stops_reading_and_is_reported() {
     let dir = tempfile::tempdir().unwrap();
     let j = journal(&dir);

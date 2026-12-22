@@ -19,12 +19,12 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use clite_core::Message;
+use clite_core::{FileLock, Message};
 
 use crate::SessionDb;
 
@@ -109,14 +109,31 @@ pub enum Restored {
 pub struct Journal {
     dir: PathBuf,
     fsync: bool,
-    /// Last sequence number per session, filled on first write.
-    seqs: Mutex<HashMap<String, u64>>,
+    /// Where this process left each journal it wrote to.
+    ends: Mutex<HashMap<String, End>>,
+}
+
+/// The right to change the files: one writer at a time in this process and, by the lock file,
+/// across processes. Always taken as one, so that no two threads hold a half each.
+struct Writing<'a> {
+    ends: MutexGuard<'a, HashMap<String, End>>,
+    /// `None` on a filesystem without locks: the journal still works for the one process there.
+    _lock: Option<FileLock>,
+}
+
+/// The end of a journal after our last write.
+#[derive(Clone, Copy)]
+struct End {
+    /// Sequence number of the last record.
+    seq: u64,
+    /// Length of the file.
+    len: u64,
 }
 
 impl Journal {
     pub fn open(dir: &Path, fsync: bool) -> Result<Journal> {
         create_private_dir(dir)?;
-        Ok(Journal { dir: dir.to_path_buf(), fsync, seqs: Mutex::new(HashMap::new()) })
+        Ok(Journal { dir: dir.to_path_buf(), fsync, ends: Mutex::new(HashMap::new()) })
     }
 
     pub fn dir(&self) -> &Path {
@@ -128,15 +145,22 @@ impl Journal {
         Ok(self.dir.join(format!("{session}.{EXT}")))
     }
 
+    fn writing(&self) -> Writing<'_> {
+        let ends = self.ends.lock().unwrap_or_else(|p| p.into_inner());
+        Writing { ends, _lock: FileLock::acquire(&self.dir.join(".lock")).ok() }
+    }
+
     /// Append one event, durably when `fsync` is on. Returns its sequence number.
     pub fn record(&self, session: &str, event: Event) -> Result<u64> {
         let path = self.path_for(session)?;
-        let mut seqs = self.seqs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut writing = self.writing();
         let mut file = open_append(&path)?;
-        let last = match seqs.get(session) {
-            Some(n) => *n,
-            None => {
-                // First write from this process: cut a torn tail off and find the last seq.
+        let len = file.metadata()?.len();
+        let last = match writing.ends.remove(session) {
+            Some(end) if end.len == len => end.seq,
+            // The first write from this process, or not the file we left: another process wrote
+            // to it, or our last write failed halfway. Cut a torn tail off and find the last seq.
+            _ => {
                 cut_torn_tail(&mut file)?;
                 read_file(&path)?.records.last().map(|r| r.seq).unwrap_or(0)
             }
@@ -149,7 +173,7 @@ impl Journal {
         if self.fsync {
             file.sync_data().with_context(|| format!("syncing {}", path.display()))?;
         }
-        seqs.insert(session.to_string(), seq);
+        writing.ends.insert(session.to_string(), End { seq, len: file.metadata()?.len() });
         Ok(seq)
     }
 
@@ -187,8 +211,12 @@ impl Journal {
 
     /// Remove a session's journal. True when there was one.
     pub fn remove(&self, session: &str) -> Result<bool> {
+        self.remove_file(&mut self.writing(), session)
+    }
+
+    fn remove_file(&self, writing: &mut Writing<'_>, session: &str) -> Result<bool> {
         let path = self.path_for(session)?;
-        self.seqs.lock().unwrap_or_else(|p| p.into_inner()).remove(session);
+        writing.ends.remove(session);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -205,6 +233,8 @@ impl Journal {
         let cutoff = std::time::Duration::from_secs_f64(keep_days * 86_400.0);
         let now = std::time::SystemTime::now();
         let mut removed = 0;
+        // No write between the look at a journal's age and its end.
+        let mut writing = self.writing();
         for id in self.sessions().unwrap_or_default() {
             let Ok(path) = self.path_for(&id) else { continue };
             let old = std::fs::metadata(&path)
@@ -212,7 +242,7 @@ impl Journal {
                 .ok()
                 .and_then(|t| now.duration_since(t).ok())
                 .is_some_and(|age| age > cutoff);
-            if old && self.remove(&id).unwrap_or(false) {
+            if old && self.remove_file(&mut writing, &id).unwrap_or(false) {
                 removed += 1;
             }
         }

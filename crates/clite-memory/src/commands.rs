@@ -190,6 +190,9 @@ pub async fn consolidate_home(
         None => e,
     });
     let report = if force {
+        let Some(_pass) = crate::consolidate::Pass::begin(&vault) else {
+            anyhow::bail!("another consolidation pass is running on this memory; try again when it is done");
+        };
         Some(
             crate::consolidate::consolidate(&db, &vault, &settings, &consolidator, embedder.as_mut(), None)
                 .await,

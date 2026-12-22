@@ -12,7 +12,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clite_core::{FinishReason, Message, Role, Usage};
@@ -157,11 +156,7 @@ pub struct SessionDb {
 
 impl SessionDb {
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        }
-        let conn = Connection::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-        Self::init(conn, Some(path.to_path_buf()))
+        Self::init(crate::sqlite::open(path)?, Some(path.to_path_buf()))
             .with_context(|| format!("cannot prepare session database {}", path.display()))
     }
 
@@ -170,10 +165,7 @@ impl SessionDb {
     }
 
     fn init(mut conn: Connection, path: Option<PathBuf>) -> Result<Self> {
-        conn.busy_timeout(Duration::from_secs(30))?;
         conn.set_prepared_statement_cache_capacity(64);
-        // Returns the mode in effect ("memory" for an in-memory database).
-        let _mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
         schema::prepare(&mut conn)?;
         Ok(SessionDb { conn: Mutex::new(conn), path })
@@ -361,7 +353,6 @@ impl SessionDb {
         self.update_column(session_id, "hidden", SqlValue::Integer(hidden.into()))
     }
 
-    /// `column` is always one of the literals above, never caller text.
     /// Record that the session was closed, and why. Ok(false) when there is no such session.
     pub fn end_session(&self, session_id: &str, reason: &str) -> Result<bool> {
         let changed = self.write(|tx| {
@@ -788,8 +779,11 @@ impl SessionDb {
 
 impl Drop for SessionDb {
     fn drop(&mut self) {
-        // Cheap: lets SQLite refresh statistics the query planner uses.
-        let _ = self.conn().execute_batch("PRAGMA optimize;");
+        // Cheap: lets SQLite refresh statistics the query planner uses. Not worth waiting for:
+        // while another process writes, the next one to close does it.
+        let conn = self.conn();
+        let _ = conn.busy_timeout(std::time::Duration::ZERO);
+        let _ = conn.execute_batch("PRAGMA optimize;");
     }
 }
 

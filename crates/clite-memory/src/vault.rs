@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use once_cell::sync::Lazy;
 use regex::Regex;
-use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use sha1::{Digest, Sha1};
 
 use clite_core::CancellationToken;
@@ -300,6 +300,13 @@ impl SearchOptions {
     }
 }
 
+/// The columns an older vault lacks, with their declarations.
+fn missing_columns(conn: &Connection) -> rusqlite::Result<Vec<(&'static str, &'static str)>> {
+    let mut stmt = conn.prepare("PRAGMA table_info(items)")?;
+    let present: HashSet<String> = stmt.query_map([], |r| r.get(1))?.collect::<rusqlite::Result<_>>()?;
+    Ok(ADDED_COLUMNS.iter().copied().filter(|(column, _)| !present.contains(*column)).collect())
+}
+
 type Rows = Arc<Vec<(i64, Vec<i8>)>>;
 
 /// One SQLite file per home (`memories/vault.sqlite3`), shared by every session.
@@ -324,22 +331,17 @@ impl MemoryVault {
     /// (256 in the default config). The hooks of the home two levels up
     /// (`<home>/memories/vault.sqlite3`) guard its writes.
     pub fn open(path: &Path, hash_dimensions: usize) -> Result<Self, VaultError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| VaultError(format!("memory vault: {e}")))?;
-        }
-        let conn = Connection::open(path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(30))?;
-        let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        let mut conn =
+            clite_state::sqlite::open(path).map_err(|e| VaultError(format!("memory vault: {e:#}")))?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(crate::graph::SCHEMA)?;
-        let present: HashSet<String> = {
-            let mut stmt = conn.prepare("PRAGMA table_info(items)")?;
-            stmt.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<_>>()?
-        };
-        for (column, declaration) in ADDED_COLUMNS {
-            if !present.contains(*column) {
-                conn.execute_batch(&format!("ALTER TABLE items ADD COLUMN {column} {declaration}"))?;
+        if !missing_columns(&conn)?.is_empty() {
+            // Looked up again inside the write lock: another process may be adding them too.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (column, declaration) in missing_columns(&tx)? {
+                tx.execute_batch(&format!("ALTER TABLE items ADD COLUMN {column} {declaration}"))?;
             }
+            tx.commit()?;
         }
         let hook_home = path.parent().and_then(Path::parent).map(Path::to_path_buf);
         Ok(MemoryVault {
@@ -402,7 +404,9 @@ impl MemoryVault {
         f: impl FnOnce(&Connection) -> Result<T, VaultError>,
     ) -> Result<T, VaultError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        // Immediate: one that reads first and then writes would fail, without waiting, whenever
+        // another process wrote in between.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let out = f(&tx)?;
         tx.commit()?;
         Ok(out)
@@ -436,10 +440,10 @@ impl MemoryVault {
         let current = new.now.unwrap_or_else(now);
         let vector = self.hasher.embed(&text);
         let probe = to_i8(&quantize(&vector));
-        let duplicate = self.find_duplicate(&new.kind, &text, &probe)?;
         let kind = new.kind.clone();
         self.write(|conn| {
-            if let Some(duplicate) = duplicate {
+            // Looked up in the same transaction: somebody else may be storing it right now.
+            if let Some(duplicate) = self.find_duplicate(conn, &kind, &text, &probe)? {
                 conn.execute(
                     "UPDATE items SET updated_at = ?1, confidence = MIN(1.0, MAX(confidence, ?2) + 0.05) WHERE id = ?3",
                     params![current, new.confidence, duplicate],
@@ -479,8 +483,13 @@ impl MemoryVault {
         })
     }
 
-    fn find_duplicate(&self, kind: &str, text: &str, probe: &[i8]) -> Result<Option<i64>, VaultError> {
-        let conn = self.conn();
+    fn find_duplicate(
+        &self,
+        conn: &Connection,
+        kind: &str,
+        text: &str,
+        probe: &[i8],
+    ) -> Result<Option<i64>, VaultError> {
         let row: Option<i64> = conn
             .query_row(
                 "SELECT id FROM items WHERE norm_hash = ?1 AND kind = ?2 AND status = 'active'",
@@ -491,7 +500,7 @@ impl MemoryVault {
         if row.is_some() {
             return Ok(row);
         }
-        let rows = self.rows_locked(&conn, &self.hasher.space, &["active"])?;
+        let rows = self.rows_locked(conn, &self.hasher.space, &["active"])?;
         let mut best = 0.0;
         let mut best_id = None;
         for (item_id, row_vector) in rows.iter() {

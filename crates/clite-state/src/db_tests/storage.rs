@@ -22,6 +22,39 @@ fn a_file_database_uses_wal_and_records_its_schema_version() {
     assert_eq!(fk, 1);
 }
 
+/// `clite-rust` in two terminals and a gateway, all started together on a new home.
+#[test]
+fn a_new_database_can_be_opened_by_many_at_once() {
+    for _ in 0..12 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            for n in 0..6 {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    let db = SessionDb::open(path).unwrap_or_else(|e| panic!("opener {n}: {e:#}"));
+                    db.create_session(&format!("s{n}"), "cli", "m", None).unwrap();
+                });
+            }
+        });
+        assert_eq!(SessionDb::open(&path).unwrap().list_sessions(10, true).unwrap().len(), 6);
+    }
+}
+
+#[test]
+fn opening_and_closing_do_not_wait_for_somebody_who_is_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    drop(SessionDb::open(&path).unwrap());
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    assert!(SessionDb::open(&path).unwrap().list_sessions(10, true).unwrap().is_empty());
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+}
+
 #[test]
 fn an_older_database_is_migrated_and_its_messages_become_searchable() {
     let dir = tempfile::tempdir().unwrap();

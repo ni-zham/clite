@@ -7,7 +7,7 @@
 //! know) is refused rather than guessed at.
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{StateError, now_secs};
 
@@ -124,19 +124,19 @@ ALTER TABLE sessions ADD COLUMN ended_at REAL;
 ALTER TABLE sessions ADD COLUMN end_reason TEXT;
 "#;
 
-/// The schema version recorded in `conn` (0 for an empty database).
+/// The schema version recorded in `conn` (0 for an empty database). Only reads.
 pub(crate) fn current_version(conn: &Connection) -> Result<i64> {
-    conn.execute_batch(MIGRATIONS_TABLE)?;
-    let version: Option<i64> = conn
-        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| row.get(0))
-        .optional()?
-        .flatten();
+    let recorded = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'";
+    if !conn.prepare(recorded)?.exists([])? {
+        return Ok(0);
+    }
+    let version: Option<i64> =
+        conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| row.get(0))?;
     Ok(version.unwrap_or(0))
 }
 
 /// Apply every migration `conn` lacks, up to `target` (normally [`SCHEMA_VERSION`]).
 pub(crate) fn migrate_to(conn: &mut Connection, target: i64) -> Result<()> {
-    conn.execute_batch(MIGRATIONS_TABLE)?;
     for &(version, name, sql) in MIGRATIONS.iter().filter(|(v, _, _)| *v <= target) {
         // Re-read inside the write lock: another process may have migrated meanwhile.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -144,6 +144,7 @@ pub(crate) fn migrate_to(conn: &mut Connection, target: i64) -> Result<()> {
         if have >= version {
             continue;
         }
+        tx.execute_batch(MIGRATIONS_TABLE)?;
         tx.execute_batch(sql).with_context(|| format!("schema migration {version} ({name}) failed"))?;
         tx.execute(
             "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?1, ?2, ?3)",
@@ -161,5 +162,9 @@ pub(crate) fn prepare(conn: &mut Connection) -> Result<()> {
     if found > SCHEMA_VERSION {
         return Err(StateError::SchemaTooNew { found, supported: SCHEMA_VERSION }.into());
     }
-    migrate_to(conn, SCHEMA_VERSION)
+    // A database that is up to date is only read: opening one never waits for a writer.
+    if found < SCHEMA_VERSION {
+        migrate_to(conn, SCHEMA_VERSION)?;
+    }
+    Ok(())
 }

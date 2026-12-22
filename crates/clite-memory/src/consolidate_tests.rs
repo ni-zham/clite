@@ -7,9 +7,6 @@ use super::*;
 
 const DAY: f64 = 86_400.0;
 
-/// `maybe_consolidate` keeps process-wide state (the running lock, last runs): its tests take turns.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 struct Fake {
     answers: Mutex<VecDeque<Result<String, String>>>,
     prompts: Mutex<Vec<String>>,
@@ -203,8 +200,6 @@ async fn failures_retry_then_give_up() {
 
 #[tokio::test]
 async fn maybe_consolidate_respects_interval_and_switch() {
-    let _serial = SERIAL.lock().await;
-    reset_consolidation_state();
     let (_dir, db, vault) = setup();
     let fake = Fake::new(vec![]);
     let model = Consolidator { provider: &fake, model: "aux".into(), cancel: CancellationToken::new() };
@@ -214,6 +209,23 @@ async fn maybe_consolidate_respects_interval_and_switch() {
     assert!(maybe_consolidate(&db, &vault, &settings(), &model, None, Some(1e9)).await.is_some());
     assert!(maybe_consolidate(&db, &vault, &settings(), &model, None, Some(1e9 + 60.0)).await.is_none());
     assert!(maybe_consolidate(&db, &vault, &settings(), &model, None, Some(1e9 + 7200.0)).await.is_some());
+}
+
+#[tokio::test]
+async fn one_pass_at_a_time_runs_on_a_vault() {
+    let (_dir, db, vault) = setup();
+    let (_other_dir, other_db, other_vault) = setup();
+    let fake = Fake::new(vec![]);
+    let model = Consolidator { provider: &fake, model: "aux".into(), cancel: CancellationToken::new() };
+    // Another process on the same home is reading the sessions.
+    let same_home = MemoryVault::open(&vault.path, 256).unwrap();
+    let running = Pass::begin(&same_home).unwrap();
+    assert!(Pass::begin(&vault).is_none());
+    assert!(maybe_consolidate(&db, &vault, &settings(), &model, None, Some(1e9)).await.is_none());
+    assert!(reflect(&db, &vault, &settings(), &model, None, Some(1e9)).await.is_none());
+    assert!(maybe_consolidate(&other_db, &other_vault, &settings(), &model, None, Some(1e9)).await.is_some());
+    drop(running);
+    assert!(maybe_consolidate(&db, &vault, &settings(), &model, None, Some(1e9)).await.is_some());
 }
 
 #[test]
@@ -232,7 +244,6 @@ fn settings_read_the_config() {
 
 #[tokio::test]
 async fn maybe_consolidate_interval_survives_a_new_process() {
-    let _serial = SERIAL.lock().await;
     let (_dir, db, vault) = setup();
     let fake = Fake::new(vec![]);
     let model = Consolidator { provider: &fake, model: "aux".into(), cancel: CancellationToken::new() };

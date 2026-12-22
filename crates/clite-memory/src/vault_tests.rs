@@ -31,6 +31,71 @@ fn creates_the_python_layout() {
     assert_eq!(vault.hash_space(), "hash-v1:256");
 }
 
+/// Each session has its own handle, and other processes have theirs.
+#[test]
+fn a_write_that_reads_first_waits_for_another_writer() {
+    let (dir, vault) = open();
+    let other = MemoryVault::open_in(&dir.path().join("memories"), 256).unwrap();
+    vault.add(NewItem::new("fact", "the kettle is red")).unwrap();
+    let written = std::thread::scope(|scope| {
+        vault.write(|conn| {
+            let count: i64 = conn.query_row("SELECT count(*) FROM items", [], |r| r.get(0))?;
+            scope.spawn(|| other.add(NewItem::new("fact", "the garage is behind the barn")).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            conn.execute("UPDATE items SET use_count = use_count + ?1", [count])?;
+            Ok(())
+        })
+    });
+    written.expect("the first writer is not disturbed");
+    let texts: Vec<String> = vault.items(&["fact"], "active", 10).into_iter().map(|i| i.text).collect();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+}
+
+#[test]
+fn a_fact_stored_by_several_at_once_is_kept_once() {
+    let (dir, vault) = open();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let own = MemoryVault::open_in(&dir.path().join("memories"), 256).unwrap();
+                for i in 0..10 {
+                    own.add(NewItem::new("fact", &format!("shelf {i} holds the box of colour number {i}")))
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let mut texts: Vec<String> =
+        vault.items(&["fact"], "active", 100).into_iter().map(|item| item.text).collect();
+    texts.sort();
+    let stored = texts.len();
+    texts.dedup();
+    assert_eq!(texts.len(), stored, "{texts:?}");
+}
+
+#[test]
+fn an_old_vault_opened_twice_at_once_gains_its_columns_once() {
+    for _ in 0..12 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        for (column, _) in ADDED_COLUMNS {
+            conn.execute_batch(&format!("ALTER TABLE items DROP COLUMN {column}")).unwrap();
+        }
+        drop(conn);
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    MemoryVault::open(&path, 256).unwrap();
+                });
+            }
+        });
+    }
+}
+
 #[test]
 fn an_old_vault_gains_the_new_columns_and_keeps_its_items() {
     let dir = tempfile::tempdir().unwrap();

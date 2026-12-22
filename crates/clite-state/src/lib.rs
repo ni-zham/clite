@@ -19,6 +19,7 @@ pub mod journal;
 pub mod memory;
 pub mod schema;
 pub mod search;
+pub mod sqlite;
 pub mod threats;
 
 pub use db::{ListFilter, PruneOptions, SearchOptions, SessionDb, StoredMessage, UsageTotals};

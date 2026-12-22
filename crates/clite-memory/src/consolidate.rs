@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use clite_core::{
-    CancellationToken, ChatRequest, Config, Message, Provider, RequestParams, Role, StreamChunk,
+    CancellationToken, ChatRequest, Config, InstanceLock, Message, Provider, RequestParams, Role, StreamChunk,
 };
 use clite_providers::embeddings::ProviderEmbedder;
 use clite_state::SessionDb;
@@ -514,7 +514,8 @@ struct Candidate {
     started: f64,
 }
 
-/// One consolidation pass over sessions that settled since the last one.
+/// One consolidation pass over sessions that settled since the last one. The caller holds the
+/// vault's [`Pass`].
 pub async fn consolidate(
     db: &SessionDb,
     vault: &MemoryVault,
@@ -611,7 +612,27 @@ pub async fn consolidate(
 }
 
 static LAST_RUN: Lazy<Mutex<HashMap<std::path::PathBuf, f64>>> = Lazy::new(Default::default);
-static RUNNING: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+
+/// The right to run a pass on one vault. One at a time, in this process and any other: two
+/// would read the same sessions, pay for the model twice and store the same facts twice.
+pub struct Pass {
+    /// `None` on a filesystem without locks: the interval alone keeps passes apart there.
+    _lock: Option<InstanceLock>,
+}
+
+impl Pass {
+    /// `None` while another pass runs.
+    pub fn begin(vault: &MemoryVault) -> Option<Pass> {
+        match InstanceLock::try_acquire(&vault.path.with_file_name(".consolidation.lock")) {
+            Ok(Some(lock)) => Some(Pass { _lock: Some(lock) }),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::debug!("consolidation runs without its lock: {e}");
+                Some(Pass { _lock: None })
+            }
+        }
+    }
+}
 
 /// Consolidate when enabled and the interval has passed since the last pass for this vault
 /// (in this process or, through the session database, any other); never two passes at once
@@ -632,7 +653,7 @@ pub async fn maybe_consolidate(
     if !pass_due(db, &vault.path, settings, current) {
         return None;
     }
-    let _running = RUNNING.try_lock().ok()?;
+    let _pass = Pass::begin(vault)?;
     // Checked again under the lock: a pass that just finished has stored its start.
     if !pass_due(db, &vault.path, settings, current) {
         return None;
@@ -657,7 +678,7 @@ pub async fn reflect(
         return None;
     }
     let current = now_at.unwrap_or_else(now);
-    let _running = RUNNING.try_lock().ok()?;
+    let _pass = Pass::begin(vault)?;
     LAST_RUN.lock().unwrap_or_else(|p| p.into_inner()).insert(vault.path.clone(), current);
     let _ = db.set_meta(LAST_PASS_KEY, &current.to_string());
     Some(consolidate(db, vault, settings, model, embedder, Some(current)).await)
