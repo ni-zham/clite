@@ -142,7 +142,7 @@ impl AttemptRunner for AgentAttempt {
     ) -> anyhow::Result<StepsOutcome> {
         let paths = Paths::at(home);
         let config = Config::load(&paths.config_file()).unwrap_or_default();
-        let timeout = Duration::from_secs_f64(case.timeout.max(1.0));
+        let timeout = clite_core::seconds(case.timeout.max(1.0));
         let mut outcome = StepsOutcome::default();
         let mut runtime: Option<Arc<Runtime>> = None;
         for (index, step) in case.steps.iter().enumerate() {
@@ -211,12 +211,11 @@ async fn watched_turn(
     runtime: &Arc<Runtime>,
     prompt: &str,
     timeout: Duration,
-) -> (anyhow::Result<clite_agent::TurnOutcome>, u64) {
+) -> (anyhow::Result<clite_agent::TurnReport>, u64) {
     let (events, mut rx) = EventSink::channel();
-    let turn = {
-        let runtime = runtime.clone();
-        let prompt = prompt.to_string();
-        tokio::spawn(async move { runtime.run_turn(prompt, events).await })
+    let turn = match runtime.begin_turn() {
+        Ok(turn) => tokio::spawn(turn.run(prompt.to_string(), events)),
+        Err(e) => return (Err(e), 0),
     };
     tokio::pin!(turn);
     let check = (timeout / 4).max(Duration::from_millis(10));
@@ -252,7 +251,7 @@ async fn watched_turn(
             tools += 1;
         }
     }
-    (result.map_err(anyhow::Error::from).and_then(|r| r), tools)
+    (result.map_err(anyhow::Error::from), tools)
 }
 
 /// Asks the model named by `auxiliary.evolve` (default: the main route) for a variant.

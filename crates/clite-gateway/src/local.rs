@@ -32,6 +32,10 @@ struct State {
     inbox: Option<Inbox>,
     /// Inbound files by id, for [`Platform::fetch_attachment`].
     uploads: std::collections::HashMap<String, Vec<u8>>,
+    /// Chats a send does not get through to for now (a slow platform).
+    held: HashSet<String>,
+    /// How many of the next sends are asked to come again later.
+    put_off: usize,
 }
 
 pub struct LocalAdapter {
@@ -105,6 +109,22 @@ impl LocalAdapter {
     /// Make every send fail (`true`) or work again.
     pub fn refuse_sends(&self, refuse: bool) {
         self.refuse.store(refuse, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Let what is sent to `chat_id` wait (`true`), or let it through.
+    pub fn hold_chat(&self, chat_id: &str, hold: bool) {
+        let held = &mut self.state.lock().unwrap().held;
+        if hold {
+            held.insert(chat_id.into());
+        } else {
+            held.remove(chat_id);
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Ask the next `count` sends to come again a little later.
+    pub fn put_off_sends(&self, count: usize) {
+        self.state.lock().unwrap().put_off = count;
     }
 
     pub fn outbox(&self) -> Vec<Sent> {
@@ -183,8 +203,19 @@ impl Platform for LocalAdapter {
         if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
             return SendResult::failed("local is refusing sends");
         }
+        loop {
+            let changed = self.changed.notified();
+            if !self.state.lock().unwrap().held.contains(chat_id) {
+                break;
+            }
+            changed.await;
+        }
         let id = {
             let mut state = self.state.lock().unwrap();
+            if state.put_off > 0 {
+                state.put_off -= 1;
+                return SendResult::later("local is busy", Duration::from_millis(20));
+            }
             let id = (state.outbox.len() + 1).to_string();
             state.outbox.push(Sent {
                 message_id: id.clone(),

@@ -2,24 +2,34 @@
 //! (mirrors `clite/runtime/session.py` ChatSession + `runtime/slash.py`).
 //!
 //! All methods take `&self`: the runtime is shared as `Arc<Runtime>` between the UI task and
-//! the task running a turn. Only one turn runs at a time (`run_turn` holds the turn lock);
-//! `interrupt` may be called from anywhere at any time.
+//! the task running a turn. Two things keep them apart:
+//!
+//! - `turn` is the turn in progress. Taking it makes the session busy at once; `interrupt` and
+//!   `steer` reach the turn through it, from anywhere and at any time.
+//! - `conversation` is held by whatever changes the conversation: a turn for as long as it runs,
+//!   or a command between turns. So a `/new` or a `/compress` never works under a turn, and a
+//!   turn that starts meanwhile waits for it and then sees the conversation it left behind.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use clite_core::{
     AgentEvent, Approver, Config, EventSink, Message, ModeCell, Paths, PermissionMode, StatusKind, Usage,
 };
 use clite_state::SessionInfo;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Agent, AgentSetup, DefaultProviderSource, ProviderSource, TurnReport};
+use crate::agent::{Agent, AgentSetup, Compression, DefaultProviderSource, ProviderSource, TurnReport};
 use crate::goal::{self, Goal, GoalLimits, Verdict};
 use crate::memory::{FileMemory, MemoryApi};
-use crate::messages::{is_internal, user_visible_text};
+use crate::messages::{is_internal, steer_note, user_visible_text};
 use crate::store::Store;
+use crate::turn::TurnControl;
+
+/// How long a command waits for another one to be done with the conversation.
+const COMMAND_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct RuntimeOptions {
@@ -50,6 +60,21 @@ pub struct TurnOutcome {
     pub error: Option<String>,
     pub usage: Usage,
     pub iterations: u32,
+    /// What the user added when the turn was already ending (see [`TurnReport::unread`]).
+    pub unread: Vec<String>,
+}
+
+impl From<TurnReport> for TurnOutcome {
+    fn from(report: TurnReport) -> Self {
+        TurnOutcome {
+            final_text: report.final_text,
+            interrupted: report.interrupted,
+            error: report.error,
+            usage: report.usage,
+            iterations: report.iterations,
+            unread: report.unread,
+        }
+    }
 }
 
 /// Something the surface should do after a slash command.
@@ -126,6 +151,11 @@ pub struct Runtime {
     pub(crate) memory: Option<Arc<dyn MemoryApi>>,
     pub(crate) source: Arc<dyn ProviderSource>,
     pub(crate) tools: Vec<Arc<dyn clite_core::Tool>>,
+    /// The turn in progress.
+    turn: Mutex<Option<Arc<TurnControl>>>,
+    /// Held by a turn, or by a command that changes the conversation.
+    conversation: tokio::sync::Mutex<()>,
+    /// Replaced only while `conversation` is held.
     pub(crate) agent: RwLock<Arc<Agent>>,
     pub(crate) cwd: PathBuf,
     /// Pictures and PDFs for the next message.
@@ -135,8 +165,64 @@ pub struct Runtime {
     pub(crate) mode: Arc<ModeCell>,
     /// The `/goal` in progress, if any.
     pub(crate) goal: Mutex<Option<Goal>>,
-    /// Set by `interrupt`: a goal run stops between its turns too.
-    pub(crate) goal_stop: AtomicBool,
+}
+
+/// A turn that is about to run. The session is busy from the moment it has one, and
+/// `interrupt` and `steer` reach it; dropping it makes room for the next.
+pub struct Turn {
+    runtime: Arc<Runtime>,
+    control: Arc<TurnControl>,
+}
+
+impl Turn {
+    /// Run it to completion, streaming events to `events` (see [`Runtime::run_turn_report`]).
+    pub async fn run(self, input: String, events: EventSink) -> TurnReport {
+        let runtime = &self.runtime;
+        // A command that is still changing the conversation finishes first.
+        let held = match runtime.conversation.try_lock() {
+            Ok(held) => Some(held),
+            Err(_) => tokio::select! {
+                biased;
+                _ = self.control.cancel().cancelled() => None,
+                held = runtime.conversation.lock() => Some(held),
+            },
+        };
+        let agent = runtime.agent();
+        let mut report = match held {
+            Some(_) => runtime.work(&agent, input, &events, &self.control).await,
+            None => {
+                // Stopped before it could begin. What the user wrote goes with the next message.
+                if !input.trim().is_empty() {
+                    agent.queue_note(&steer_note(input.trim()));
+                }
+                TurnReport::interrupted()
+            }
+        };
+        let unread = self.end();
+        if report.interrupted {
+            // Whoever stops a turn does not want another one: it goes with the next message.
+            unread.iter().for_each(|text| agent.queue_note(&steer_note(text)));
+        } else {
+            report.unread = unread;
+        }
+        report
+    }
+
+    /// It is over and nothing reaches it any more. Returns what the user added that the model
+    /// did not read.
+    fn end(&self) -> Vec<String> {
+        let mut turn = self.runtime.turn.lock().unwrap();
+        if turn.as_ref().is_some_and(|t| Arc::ptr_eq(t, &self.control)) {
+            *turn = None;
+        }
+        self.control.take_steers()
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
 fn profile_name(paths: &Paths) -> String {
@@ -234,13 +320,14 @@ impl Runtime {
             memory: parts.memory,
             source: parts.source,
             tools: parts.tools,
-            agent: RwLock::new(Arc::clone(&placeholder_agent())),
+            turn: Mutex::new(None),
+            conversation: tokio::sync::Mutex::new(()),
+            agent: RwLock::new(placeholder_agent()),
             cwd,
             pending_images: Mutex::new(Vec::new()),
             tool_progress: Mutex::new(None),
             mode,
             goal: Mutex::new(None),
-            goal_stop: AtomicBool::new(false),
             options,
         };
         let agent = runtime.make_agent(session_id, parts.route, parts.provider);
@@ -278,7 +365,8 @@ impl Runtime {
         agent
     }
 
-    /// Replace the conversation (keeping the model, the mode and the reasoning effort).
+    /// Replace the conversation (keeping the model, the mode and the reasoning effort). The
+    /// caller holds it.
     pub(crate) fn replace_agent(&self, session_id: Option<String>) -> Arc<Agent> {
         let old = self.agent();
         // Background subagents of the old conversation would report into a session that is gone.
@@ -335,8 +423,9 @@ impl Runtime {
     pub fn platform(&self) -> String {
         self.options.platform.clone()
     }
+    /// Whether a turn runs.
     pub fn is_busy(&self) -> bool {
-        self.agent().is_busy()
+        self.turn.lock().unwrap().is_some()
     }
     /// Whether nothing is asked (bypass mode, from the start flag).
     pub fn yolo(&self) -> bool {
@@ -351,28 +440,13 @@ impl Runtime {
         self.mode.bypass_allowed()
     }
     /// Switch to `mode`. Bypass is refused unless the session started with the bypass flag.
-    /// A running turn is told about the change.
+    /// A running turn tells the model about the change before its next call.
     pub fn set_mode(&self, mode: PermissionMode) -> Result<PermissionMode, String> {
-        let before = self.mode();
-        if !self.mode.set(mode) {
-            return Err(BYPASS_NEEDS_FLAG.to_string());
-        }
-        self.tell_turn_about_mode(before, mode);
-        Ok(mode)
+        if self.mode.set(mode) { Ok(mode) } else { Err(BYPASS_NEEDS_FLAG.to_string()) }
     }
     /// Step to the next mode (Shift+Tab) and return it.
     pub fn cycle_mode(&self) -> PermissionMode {
-        let before = self.mode();
-        let after = self.mode.cycle();
-        self.tell_turn_about_mode(before, after);
-        after
-    }
-    fn tell_turn_about_mode(&self, before: PermissionMode, after: PermissionMode) {
-        let agent = self.agent();
-        if before == after || !agent.is_busy() {
-            return;
-        }
-        agent.queue_note(&mode_change_note(after));
+        self.mode.cycle()
     }
     /// How much tool progress the surface should show (`display.tool_progress`, or `/verbose`).
     pub fn tool_progress(&self) -> String {
@@ -383,35 +457,41 @@ impl Runtime {
         if level.is_empty() { "all".into() } else { level }
     }
 
+    /// Take the next turn now, to run it in a moment: from here on an [`interrupt`](Self::interrupt)
+    /// finds it. Fails while one runs.
+    pub fn begin_turn(self: &Arc<Self>) -> anyhow::Result<Turn> {
+        let mut turn = self.turn.lock().unwrap();
+        anyhow::ensure!(turn.is_none(), "a turn is already running for this session; interrupt it or wait");
+        let control = TurnControl::new();
+        *turn = Some(control.clone());
+        Ok(Turn { runtime: self.clone(), control })
+    }
+
     /// Run one user turn to completion, streaming events to `events`.
     /// Errors only for misuse (already busy); model/tool failures come back in `TurnOutcome.error`.
-    pub async fn run_turn(&self, input: String, events: EventSink) -> anyhow::Result<TurnOutcome> {
-        let report = self.run_turn_report(input, events).await?;
-        Ok(TurnOutcome {
-            final_text: report.final_text,
-            interrupted: report.interrupted,
-            error: report.error,
-            usage: report.usage,
-            iterations: report.iterations,
-        })
+    pub async fn run_turn(self: &Arc<Self>, input: String, events: EventSink) -> anyhow::Result<TurnOutcome> {
+        Ok(self.run_turn_report(input, events).await?.into())
     }
 
     /// `run_turn` with the full report (whether the turn completed, why it ended). While a
     /// `/goal` is set, the turn goes on until the goal is met, needs the user, runs out of budget
     /// or is stopped; the report then sums every turn and carries the last answer.
-    pub async fn run_turn_report(&self, input: String, events: EventSink) -> anyhow::Result<TurnReport> {
-        let agent = self.agent();
-        if !agent.try_begin_turn() {
-            anyhow::bail!("a turn is already running for this session; interrupt it or wait");
-        }
-        struct EndTurn(Arc<Agent>);
-        impl Drop for EndTurn {
-            fn drop(&mut self) {
-                self.0.end_turn();
-            }
-        }
-        let guard = EndTurn(agent.clone());
-        self.goal_stop.store(false, Ordering::SeqCst);
+    pub async fn run_turn_report(
+        self: &Arc<Self>,
+        input: String,
+        events: EventSink,
+    ) -> anyhow::Result<TurnReport> {
+        Ok(self.begin_turn()?.run(input, events).await)
+    }
+
+    /// The work of a turn, which has the conversation to itself.
+    async fn work(
+        &self,
+        agent: &Arc<Agent>,
+        input: String,
+        events: &EventSink,
+        turn: &Arc<TurnControl>,
+    ) -> TurnReport {
         let target = {
             let mut goal = self.goal.lock().unwrap();
             goal.as_mut().map(|g| {
@@ -425,18 +505,17 @@ impl Runtime {
         let prepared = if files.is_empty() {
             crate::ocr::Prepared::default()
         } else {
-            let cancel = agent.preparation_cancel();
-            crate::ocr::prepare(&agent, files, &events, &cancel).await
+            crate::ocr::prepare(agent, files, events, turn.cancel()).await
         };
+        let mut message = Message::user(crate::messages::append_text(&input, &prepared.text));
         if prepared.interrupted {
-            drop(guard);
-            let mut report =
-                TurnReport { interrupted: true, exit_reason: "interrupted".into(), ..Default::default() };
+            // The model has not seen the message, but the user has sent it.
+            agent.append_closed(message);
+            let mut report = TurnReport::interrupted();
             prepared.spent.add_to(&mut report);
-            return Ok(report);
+            return report;
         }
         let images = prepared.parts;
-        let mut message = Message::user(crate::messages::append_text(&input, &prepared.text));
         if let Some(target) = &target {
             let note = crate::memory::wrap_mode_context(&goal::goal_note(target));
             message.content = Some(crate::messages::append_text(message.text(), &note));
@@ -446,24 +525,69 @@ impl Runtime {
             parts.extend(images);
             message.parts = Some(parts);
         }
-        let before = agent.message_count();
-        let mut report = agent.run_turn(message, events.clone()).await;
+        let mut report = agent.run_turn(message, events.clone(), turn.clone()).await;
         prepared.spent.add_to(&mut report);
-        let report = match target {
-            Some(_) => self.drive_goal(&agent, report, before, &events).await,
+        match target {
+            Some(_) => self.drive_goal(agent, report, events, turn).await,
             None => report,
-        };
-        drop(guard);
-        Ok(report)
+        }
     }
+
+    /// Tell the running turn something from the user, which the model reads before its next
+    /// call. `false` when no turn runs or it is being stopped: send it as a message then.
+    pub fn steer(&self, text: &str) -> bool {
+        let turn = self.turn.lock().unwrap();
+        match turn.as_ref() {
+            Some(turn) if !turn.cancel().is_cancelled() => {
+                turn.steer(text);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // ── between turns ────────────────────────────────────────────────────────────────────
+
+    /// The conversation, for a command that changes it. It does not wait for a turn (`None`
+    /// at once), only a moment for another command.
+    pub(crate) async fn hold_conversation(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if self.is_busy() {
+            return None;
+        }
+        tokio::time::timeout(COMMAND_WAIT, self.conversation.lock()).await.ok()
+    }
+
+    /// Summarise older turns to free context. `Busy` while something else has the conversation.
+    pub async fn compress(&self, focus: Option<&str>) -> Compression {
+        let Ok(_held) = self.conversation.try_lock() else { return Compression::Busy };
+        self.agent().compress_now(focus, "manual", &CancellationToken::new()).await
+    }
+
+    /// Add a message only while nothing else works on the conversation (`false` otherwise):
+    /// during a turn it would land in the middle of it. For a conversation the agent starts
+    /// itself.
+    pub fn append_between_turns(&self, message: Message) -> bool {
+        let Ok(_held) = self.conversation.try_lock() else { return false };
+        self.agent().append_closed(message);
+        true
+    }
+
+    /// Take back an assistant message added between turns that could not be delivered: only
+    /// when it is still the last message and no turn runs.
+    pub fn retract_last_assistant(&self, content: &str) -> bool {
+        let Ok(_held) = self.conversation.try_lock() else { return false };
+        self.agent().retract_last_assistant(content)
+    }
+
+    // ── goals ────────────────────────────────────────────────────────────────────────────
 
     /// The goal loop: check the turn that just ran, and run the next one until the goal ends.
     async fn drive_goal(
         &self,
         agent: &Arc<Agent>,
         first: TurnReport,
-        mut before: usize,
         events: &EventSink,
+        turn: &Arc<TurnControl>,
     ) -> TurnReport {
         let limits = GoalLimits::from_config(&self.config());
         let mut total = first.clone();
@@ -480,7 +604,8 @@ impl Runtime {
                 goal.usage.add(&last.usage);
                 (goal.target.clone(), goal.steps, goal.usage.total_tokens())
             };
-            if last.interrupted || self.goal_stop.load(Ordering::SeqCst) {
+            if last.interrupted || turn.cancel().is_cancelled() {
+                total.interrupted = true;
                 self.end_goal();
                 say(format!("Goal stopped after {steps} turn{}.", plural(steps)));
                 return total;
@@ -490,11 +615,9 @@ impl Runtime {
                 say(format!("Goal stopped: the turn failed ({}).", crate::messages::clip(error, 200)));
                 return total;
             }
-            let new_messages = agent.messages().get(before..).map(<[Message]>::to_vec).unwrap_or_default();
-            let work = goal::work_summary(&new_messages);
-            let cancel = agent.cancel_token();
-            let verdict = goal::check(agent, &target, &work, &last.final_text, &cancel).await;
-            if self.goal_stop.load(Ordering::SeqCst) || cancel.is_cancelled() {
+            let work = goal::work_summary(&last.calls);
+            let verdict = goal::check(agent, &target, &work, &last.final_text, turn.cancel()).await;
+            if turn.cancel().is_cancelled() {
                 self.end_goal();
                 total.interrupted = true;
                 say(format!("Goal stopped after {steps} turn{}.", plural(steps)));
@@ -555,9 +678,9 @@ impl Runtime {
                 return total;
             }
             say(format!("Goal turn {steps} of {}: still missing {}", limits.max_turns, reason(&missing)));
-            before = agent.message_count();
             let note = goal::continue_message(&target, &missing, steps, limits.max_turns);
-            last = agent.run_turn(crate::messages::internal_user_message(note), events.clone()).await;
+            let message = crate::messages::internal_user_message(note);
+            last = agent.run_turn(message, events.clone(), turn.clone()).await;
             total.final_text = last.final_text.clone();
             total.completed = last.completed;
             total.interrupted = last.interrupted;
@@ -569,6 +692,7 @@ impl Runtime {
             }
             total.iterations += last.iterations;
             total.api_calls += last.api_calls;
+            total.calls.extend(last.calls.iter().cloned());
         }
     }
 
@@ -587,13 +711,32 @@ impl Runtime {
         self.goal.lock().unwrap().take()
     }
 
-    /// Interrupt the running turn (no-op when idle).
+    /// Stop the running turn, and the background subagents of its conversation (no-op when
+    /// idle).
     pub fn interrupt(&self) {
-        let agent = self.agent();
-        if agent.is_busy() {
-            self.goal_stop.store(true, Ordering::SeqCst);
-            agent.interrupt();
+        let turn = self.turn.lock().unwrap();
+        if let Some(turn) = turn.as_ref() {
+            turn.cancel().cancel();
+            self.agent().stop_background();
         }
+    }
+
+    /// Do `work`, a turn of this runtime; `stop` interrupts it.
+    pub async fn stopped_by<T>(&self, stop: &CancellationToken, work: impl Future<Output = T>) -> T {
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            done = &mut work => return done,
+            _ = stop.cancelled() => self.interrupt(),
+        }
+        work.await
+    }
+
+    /// Stop the turn that runs, if one does, and wait until it has stored how far it came. False
+    /// when it does not end.
+    pub async fn stop_turn(&self) -> bool {
+        self.interrupt();
+        crate::turn::wait_until(crate::queue::TURN_END, || !self.is_busy()).await
     }
 
     /// Run a slash command line ("/model gpt-4o"). Commands not `busy_allowed` refuse while busy
@@ -672,20 +815,20 @@ impl Runtime {
         };
         let config = self.config();
         let max_count = config.get_u64("attachments.max_images").filter(|v| *v > 0).unwrap_or(8) as usize;
-        let max_bytes = config.get_u64("attachments.max_bytes").filter(|v| *v > 0).unwrap_or(5_000_000);
+        let limits = config.attachment_limits();
         let mut pending = self.pending_images.lock().unwrap();
         if pending.len() >= max_count {
             anyhow::bail!("at most {max_count} files per message");
         }
         let file = if crate::ocr::pdf::looks_like_pdf(&full) {
-            let limit = config.get_u64("attachments.max_pdf_bytes").filter(|v| *v > 0).unwrap_or(20_000_000);
+            let limit = limits.pdf_bytes;
             let size = std::fs::metadata(&full)?.len();
             if size > limit {
                 anyhow::bail!("{} is {size} bytes; the limit for a PDF is {limit}", full.display());
             }
             crate::ocr::PendingFile { path: full.clone(), kind: crate::ocr::FileKind::Pdf, part: None }
         } else {
-            let part = load_image_part(&full, max_bytes)?;
+            let part = load_image_part(&full, limits.bytes)?;
             crate::ocr::PendingFile {
                 path: full.clone(),
                 kind: crate::ocr::FileKind::Image,
@@ -821,22 +964,4 @@ fn start_mode(options: &RuntimeOptions, config: &Config) -> ModeCell {
         PermissionMode::from_setting(setting)
     });
     ModeCell::new(mode, false)
-}
-
-/// The note a running turn gets when the user switches mode mid-turn.
-pub fn mode_change_note(mode: PermissionMode) -> String {
-    let what = match mode {
-        PermissionMode::Plan => crate::agent::PLAN_MODE_NOTE,
-        PermissionMode::Normal => {
-            "The user switched to normal mode: changes are allowed again; risky ones are asked about."
-        }
-        PermissionMode::AcceptEdits => {
-            "The user switched to accept-edits mode: file edits in the workspace go ahead without asking."
-        }
-        PermissionMode::Auto => {
-            "The user switched to auto mode: a reviewer decides on risky actions instead of asking the user."
-        }
-        PermissionMode::Bypass => "The user switched to bypass mode: nothing is asked.",
-    };
-    format!("[{what}]")
 }

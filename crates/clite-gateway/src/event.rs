@@ -1,5 +1,7 @@
 //! What a platform hands the gateway, and what the gateway hands back (port of `event.py`).
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -62,12 +64,15 @@ pub struct Attachment {
 }
 
 /// One inbound message.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageEvent {
     pub text: String,
     pub source: SessionSource,
+    #[serde(default)]
     pub message_id: String,
+    #[serde(default)]
     pub reply_to: Option<String>,
+    #[serde(default)]
     pub attachments: Vec<Attachment>,
 }
 
@@ -103,14 +108,21 @@ pub struct SendResult {
     pub success: bool,
     pub message_id: Option<String>,
     pub error: Option<String>,
+    /// Nothing was delivered, and trying again after this long may work: the platform asked to
+    /// wait, or could not be reached.
+    pub retry_after: Option<Duration>,
 }
 
 impl SendResult {
     pub fn ok(message_id: impl Into<String>) -> Self {
-        SendResult { success: true, message_id: Some(message_id.into()), error: None }
+        SendResult { success: true, message_id: Some(message_id.into()), ..SendResult::default() }
     }
     pub fn failed(error: impl Into<String>) -> Self {
-        SendResult { success: false, message_id: None, error: Some(error.into()) }
+        SendResult { error: Some(error.into()), ..SendResult::default() }
+    }
+    /// See [`SendResult::retry_after`].
+    pub fn later(error: impl Into<String>, wait: Duration) -> Self {
+        SendResult { retry_after: Some(wait), ..SendResult::failed(error) }
     }
 }
 

@@ -45,7 +45,7 @@ async fn delegation_depth_limit() {
     let h = harness();
     let provider = Scripted::named("test", vec![], Some("unused"));
     let agent = h.agent(QUIET, provider.clone(), vec![]);
-    let child = agent.spawn_child(route("test"), provider, h.tools(), 5, agent.cancel_token());
+    let child = agent.spawn_child(route("test"), provider, h.tools(), 5);
     assert_eq!(child.depth, 1);
     let delegator = AgentDelegator { parent: Arc::downgrade(&child) };
     let ctx = ToolContext::for_test(h.paths.home.clone(), h.paths.clone());
@@ -61,11 +61,11 @@ async fn interrupting_the_parent_cancels_the_child() {
     let agent = h.agent(QUIET, provider, vec![]);
     let delegator = AgentDelegator { parent: Arc::downgrade(&agent) };
     let mut ctx = ToolContext::for_test(h.paths.home.clone(), h.paths.clone());
-    ctx.cancel = agent.cancel_token();
-    let a2 = agent.clone();
+    let cancel = CancellationToken::new();
+    ctx.cancel = cancel.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        a2.interrupt();
+        cancel.cancel();
     });
     let result = tokio::time::timeout(
         Duration::from_secs(5),
@@ -147,7 +147,7 @@ async fn interrupting_the_parent_stops_background_subagents() {
     let ctx = ToolContext::for_test(h.paths.home.clone(), h.paths.clone());
     delegator.delegate_background(0, "hang".into(), "".into(), vec![], &ctx).unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    agent.interrupt();
+    agent.stop_background();
     agent.wait_for_background(Duration::from_secs(5)).await;
     assert_eq!(agent.background_running(), 0);
     let notes = agent.pending_notes();
@@ -156,11 +156,25 @@ async fn interrupting_the_parent_stops_background_subagents() {
 }
 
 #[tokio::test]
+async fn a_turn_that_is_being_stopped_starts_no_background_subagent() {
+    let h = harness();
+    let agent = h.agent(QUIET, Scripted::new(vec![Step::Hang]), vec![]);
+    let delegator = AgentDelegator { parent: Arc::downgrade(&agent) };
+    let ctx = ToolContext::for_test(h.paths.home.clone(), h.paths.clone());
+    // Stopped before the subagent is on the list of what the stop reaches.
+    ctx.cancel.cancel();
+    agent.stop_background();
+    delegator.delegate_background(0, "hang".into(), "".into(), vec![], &ctx).unwrap();
+    agent.wait_for_background(Duration::from_secs(5)).await;
+    assert_eq!(agent.background_running(), 0, "it ran on");
+}
+
+#[tokio::test]
 async fn background_delegation_respects_the_depth_limit() {
     let h = harness();
     let provider = Scripted::named("test", vec![], Some("unused"));
     let agent = h.agent(QUIET, provider.clone(), vec![]);
-    let child = agent.spawn_child(route("test"), provider, h.tools(), 5, agent.cancel_token());
+    let child = agent.spawn_child(route("test"), provider, h.tools(), 5);
     let delegator = AgentDelegator { parent: Arc::downgrade(&child) };
     let ctx = ToolContext::for_test(h.paths.home.clone(), h.paths.clone());
     let err = delegator.delegate_background(0, "deeper".into(), "".into(), vec![], &ctx).unwrap_err();

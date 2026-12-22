@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use clite_core::{Message, PermissionMode, Role};
 use clite_state::MemoryTarget;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use crate::agent::Compression;
 use crate::messages::{clip, is_internal, user_visible_text};
@@ -174,13 +175,30 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
         }
         return err(format!("Unknown command: /{name}. Type /help to list commands."));
     };
-    if rt.is_busy() && !command.busy_allowed {
-        return err(format!(
+    let args = args.as_str();
+    let busy = || {
+        err(format!(
             "/{} can't run while the agent is working. Wait for the turn to finish, or /stop it first.",
             command.name
-        ));
+        ))
+    };
+    if rt.is_busy() && !command.busy_allowed {
+        return busy();
     }
-    let args = args.as_str();
+    let mut _conversation = None;
+    if changes_conversation(command.name, args) {
+        _conversation = rt.hold_conversation().await;
+        if _conversation.is_none() {
+            return if rt.is_busy() {
+                busy()
+            } else {
+                err(format!(
+                    "/{} has to wait: another command is still working on this conversation.",
+                    command.name
+                ))
+            };
+        }
+    }
     match command.name {
         "new" => handle_new(rt),
         "image" => handle_image(rt, args),
@@ -191,8 +209,8 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
         "sessions" => handle_sessions(rt, args),
         "resume" => handle_resume(rt, args),
         "branch" => handle_branch(rt, args),
-        "queue" => handle_queue(rt, args, false),
-        "steer" => handle_queue(rt, args, true),
+        "queue" => handle_queue(rt, args),
+        "steer" => handle_steer(rt, args),
         "export" => handle_export(rt, args),
         "pin" => handle_flag(rt, true),
         "archive" => handle_flag(rt, false),
@@ -227,6 +245,17 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
         "debug" => handle_debug(rt),
         "yolo" => err(crate::runtime::BYPASS_NEEDS_FLAG),
         other => err(format!("Unknown command: /{other}. Type /help to list commands.")),
+    }
+}
+
+/// Whether a command changes the conversation (or what it runs on), so that neither a turn nor
+/// another such command may work on it meanwhile.
+fn changes_conversation(name: &str, args: &str) -> bool {
+    match name {
+        "new" | "retry" | "undo" | "branch" | "pin" | "archive" | "compress" | "rollback" | "reload" => true,
+        // Without an argument they only show something.
+        "title" | "resume" | "model" | "reasoning" => !args.trim().is_empty(),
+        _ => false,
     }
 }
 
@@ -436,17 +465,26 @@ fn handle_branch(rt: &Runtime, args: &str) -> SlashResult {
     }
 }
 
-fn handle_queue(rt: &Runtime, args: &str, steer: bool) -> SlashResult {
+const NOTHING_RUNS: &str = "Nothing is running. Send it as a normal message instead.";
+
+fn handle_steer(rt: &Runtime, args: &str) -> SlashResult {
     let text = args.trim();
     if text.is_empty() {
-        return ok(if steer {
-            "Usage: /steer <guidance for the running turn>"
-        } else {
-            "Usage: /queue <message>. It runs after the current turn finishes."
-        });
+        return ok("Usage: /steer <guidance for the running turn>");
+    }
+    if !rt.steer(text) {
+        return ok(NOTHING_RUNS);
+    }
+    ok(format!("Added: {}. The agent reads it before its next step.", clip(text, 80)))
+}
+
+fn handle_queue(rt: &Runtime, args: &str) -> SlashResult {
+    let text = args.trim();
+    if text.is_empty() {
+        return ok("Usage: /queue <message>. It runs after the current turn finishes.");
     }
     if !rt.is_busy() {
-        return ok("Nothing is running. Send it as a normal message instead.");
+        return ok(NOTHING_RUNS);
     }
     with_action(
         format!("Queued: {}. It runs after the current turn.", clip(text, 80)),
@@ -579,12 +617,14 @@ async fn handle_compress(rt: &Runtime, args: &str) -> SlashResult {
     let agent = rt.agent();
     let before = agent.message_count();
     let focus = Some(args.trim()).filter(|f| !f.is_empty());
-    match agent.compress_between_turns(focus).await {
-        Compression::Busy => err("A turn or another compression is running; /compress once it has finished."),
+    // `dispatch` holds the conversation.
+    match agent.compress_now(focus, "manual", &CancellationToken::new()).await {
         Compression::Nothing => {
             ok("Nothing to compress yet: the conversation fits within the protected head and tail.")
         }
-        Compression::Conflict => err("The conversation changed while compressing; nothing was changed."),
+        Compression::Conflict | Compression::Busy => {
+            err("The conversation changed while compressing; nothing was changed.")
+        }
         Compression::Changed { after, .. } => ok(format!("Compressed: {before} messages -> {after}.")),
     }
 }
@@ -1111,7 +1151,7 @@ fn status_info(rt: &Runtime) -> Value {
         "model": route.model,
         "provider": route.provider,
         "cwd": rt.cwd().display().to_string(),
-        "busy": agent.is_busy(),
+        "busy": rt.is_busy(),
         "mode": rt.mode().as_str(),
         "message_count": agent.message_count(),
         "tools": tools,

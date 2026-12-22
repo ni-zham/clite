@@ -51,7 +51,14 @@ const INTERNAL_PREFIXES: &[&str] = &[
     BUDGET_PREFIX,
     BACKGROUND_PREFIX,
     crate::goal::GOAL_PREFIX,
+    "[Plan mode is on.",
+    "[The user switched to ",
 ];
+
+/// What the user added while a turn ran, as the model reads it.
+pub fn steer_note(text: &str) -> String {
+    format!("{STEER_PREFIX}{text}]")
+}
 
 pub fn internal_user_message(text: impl Into<String>) -> Message {
     Message::user(text)

@@ -1,57 +1,50 @@
-//! A runtime session whose events become JSON-RPC events (port of `rpc/session.py`), with the
-//! turn queue and busy policy of `runtime/session.py`'s `TurnQueue`.
+//! A runtime session whose events become JSON-RPC events (port of `rpc/session.py`).
 
-use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio_util::sync::CancellationToken;
 
-use clite_agent::messages::{STEER_PREFIX, is_internal, is_summary, user_visible_text};
+use clite_agent::messages::{is_internal, is_summary, user_visible_text};
 use clite_agent::presentation::{result_failed, tool_diffs, tool_preview, tool_summary};
-use clite_agent::{Runtime, SlashAction, TurnReport};
+use clite_agent::{Begun, BusyMode, Line, Next, Runtime, SlashAction, TURN_END, TurnQueue, TurnReport};
+use clite_core::events::with_events;
 use clite_core::{
     AgentEvent, ApprovalChoice, ApprovalRequest, Approver, ClarifyChoice, EventSink, Role, StatusKind,
     SubagentEvent,
 };
 
-use crate::hub::Hub;
+use crate::hub::{Hub, To};
+use crate::peer::Asked;
 use crate::protocol::{RpcError, SUBAGENT_EVENTS};
+use crate::replay::EventLog;
 use crate::server::RpcServer;
 
 const RESULT_PREVIEW_CHARS: usize = 400;
 const PREVIEW_WIDTH: usize = 120;
 const TURN_TEXT_CHARS: usize = 2000;
 
-/// What `prompt.submit` did with a line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What `prompt.submit` did with a line; the turn's id with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Submitted {
-    Started,
-    Queued,
+    Started(String),
+    Queued(String),
     Steered,
     Rejected,
 }
 
-/// What a line that arrives during a turn does (`display.busy_input_mode`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BusyMode {
-    Interrupt,
-    Queue,
-    Steer,
-    Reject,
-}
-
-impl BusyMode {
-    pub fn parse(text: &str) -> Option<Self> {
-        Some(match text.trim().to_ascii_lowercase().as_str() {
-            "interrupt" => BusyMode::Interrupt,
-            "queue" => BusyMode::Queue,
-            "steer" => BusyMode::Steer,
-            "reject" => BusyMode::Reject,
-            _ => return None,
-        })
+impl Submitted {
+    /// The id of the turn the line became, if it became one.
+    pub fn turn_id(&self) -> &str {
+        match self {
+            Submitted::Started(id) | Submitted::Queued(id) => id,
+            Submitted::Steered | Submitted::Rejected => "",
+        }
     }
 }
 
@@ -63,14 +56,19 @@ struct Turn {
     enqueued_at: f64,
 }
 
-#[derive(Default)]
-struct Queue {
-    turns: VecDeque<Turn>,
-    /// Ids announced as "enqueued": only these get a "started".
-    waiting: HashSet<String>,
-    /// A turn was taken off the queue and has not announced its end yet.
-    running: bool,
-    worker: bool,
+impl Turn {
+    fn new(text: &str, attachments: Vec<String>) -> Turn {
+        Turn { id: short_id(), text: text.to_string(), attachments, enqueued_at: now() }
+    }
+}
+
+impl Line for Turn {
+    fn text(&self) -> &str {
+        &self.text
+    }
+    fn is_plain(&self) -> bool {
+        self.attachments.is_empty()
+    }
 }
 
 /// What ties a session to the connection it answers on. A session outlives its connection
@@ -78,12 +76,21 @@ struct Queue {
 pub struct Link {
     hub: Arc<Hub>,
     server: Mutex<Weak<RpcServer>>,
+    /// The session got another connection.
+    moved: Notify,
+    closed: CancellationToken,
     id: OnceLock<String>,
 }
 
 impl Link {
     fn new(hub: Arc<Hub>, server: &Arc<RpcServer>) -> Arc<Self> {
-        Arc::new(Link { hub, server: Mutex::new(Arc::downgrade(server)), id: OnceLock::new() })
+        Arc::new(Link {
+            hub,
+            server: Mutex::new(Arc::downgrade(server)),
+            moved: Notify::new(),
+            closed: CancellationToken::new(),
+            id: OnceLock::new(),
+        })
     }
     fn id(&self) -> &str {
         self.id.get().map(String::as_str).unwrap_or("")
@@ -91,10 +98,47 @@ impl Link {
     fn server(&self) -> Option<Arc<RpcServer>> {
         self.server.lock().unwrap().upgrade().filter(|s| !s.is_closed())
     }
+
     pub fn emit(&self, event_type: &str, payload: Value) {
-        match self.server() {
-            Some(server) => server.emit(event_type, self.id(), payload),
-            None => self.hub.emit(None, event_type, self.id(), payload),
+        let to = || match self.server() {
+            _ if self.closed.is_cancelled() => To::Nobody,
+            Some(server) => server.to(),
+            None => To::Log,
+        };
+        self.hub.emit(to, event_type, self.id(), payload);
+    }
+
+    /// The connection of the session, once it has one. `None` when the session is closed.
+    async fn connected(&self) -> Option<Arc<RpcServer>> {
+        loop {
+            let moved = self.moved.notified();
+            tokio::pin!(moved);
+            moved.as_mut().enable(); // before the look, so that no move is missed
+            if self.closed.is_cancelled() {
+                return None;
+            }
+            if let Some(server) = self.server() {
+                return Some(server);
+            }
+            tokio::select! {
+                _ = &mut moved => {}
+                _ = self.closed.cancelled() => {}
+            }
+        }
+    }
+
+    /// Ask the client and wait for its reply, at most `timeout`. A client that goes away and
+    /// comes back in that time is asked again.
+    async fn ask(&self, name: &str, params: Value, timeout: Duration) -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let server = tokio::time::timeout_at(deadline, self.connected()).await.ok()??;
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match server.request_client(self.id(), name, &params, left).await {
+                Asked::Answered(answer) => return answer,
+                // A connection that is closing says so in a moment.
+                Asked::Gone => tokio::task::yield_now().await,
+            }
         }
     }
 }
@@ -107,12 +151,11 @@ struct RpcApprover {
 #[async_trait]
 impl Approver for RpcApprover {
     async fn approve(&self, request: ApprovalRequest) -> ApprovalChoice {
-        let Some(server) = self.link.server() else { return ApprovalChoice::Deny };
-        let timeout = server
-            .config()
+        let config = self.link.hub.factory.config();
+        let timeout = config
             .get_f64("approvals.timeout")
             .filter(|t| *t > 0.0)
-            .map(Duration::from_secs_f64)
+            .map(clite_core::seconds)
             .unwrap_or(crate::protocol::SERVER_REQUEST_TIMEOUT);
         let choices: Vec<&str> = request.choices.iter().map(ApprovalChoice::as_str).collect();
         let params = json!({
@@ -122,7 +165,7 @@ impl Approver for RpcApprover {
             "pattern_keys": request.pattern_keys,
             "choices": choices,
         });
-        let reply = server.request_client("approval.request", params, timeout).await;
+        let reply = self.link.ask("approval.request", params, timeout).await;
         reply
             .and_then(|r| r["choice"].as_str().and_then(ApprovalChoice::parse))
             .filter(|c| request.choices.contains(c))
@@ -130,12 +173,10 @@ impl Approver for RpcApprover {
     }
 
     async fn clarify(&self, question: String, choices: Vec<ClarifyChoice>) -> Option<String> {
-        let server = self.link.server()?;
         // The contract carries labels only; a client shows no descriptions.
         let choices = ClarifyChoice::labels(&choices);
         let params = json!({"session_id": self.link.id(), "question": question, "choices": choices});
-        let reply =
-            server.request_client("clarify.request", params, crate::protocol::SERVER_REQUEST_TIMEOUT).await?;
+        let reply = self.link.ask("clarify.request", params, crate::protocol::SERVER_REQUEST_TIMEOUT).await?;
         reply["answer"].as_str().map(str::to_string).filter(|a| !a.is_empty())
     }
 }
@@ -144,8 +185,12 @@ pub struct RpcSession {
     pub id: String,
     pub runtime: Arc<Runtime>,
     link: Arc<Link>,
-    queue: Mutex<Queue>,
-    closed: AtomicBool,
+    queue: TurnQueue<Turn>,
+    /// Held while the queue changes and the change is told, so that clients hear of the
+    /// changes in the order they happened.
+    order: Mutex<()>,
+    closing: AtomicBool,
+    released: CancellationToken,
     me: Weak<RpcSession>,
 }
 
@@ -171,30 +216,51 @@ impl RpcSession {
         link.id.set(id.clone()).ok();
         Ok(Arc::new_cyclic(|me| RpcSession {
             id,
+            queue: TurnQueue::new(runtime.clone()),
             runtime,
             link,
-            queue: Mutex::new(Queue::default()),
-            closed: AtomicBool::new(false),
+            order: Mutex::new(()),
+            closing: AtomicBool::new(false),
+            released: CancellationToken::new(),
             me: me.clone(),
         }))
     }
 
-    pub(crate) fn rebind(&self, server: &Arc<RpcServer>) {
+    /// Serve the session on `server` from now on. `log` is the hub's: while it is locked, no
+    /// event is sent and no other connection takes the session. False when the session has
+    /// just been closed, because its client was away for too long.
+    pub(crate) fn move_to(self: &Arc<Self>, server: &Arc<RpcServer>, log: &mut EventLog) -> bool {
+        match self.link.server() {
+            Some(old) if Arc::ptr_eq(&old, server) => return !self.is_closed(),
+            Some(old) => {
+                old.release_session(&self.id);
+                let told = json!({"message": "This conversation was opened in another window.", "code": 0});
+                old.write_event(log.number("error", &self.id, told));
+            }
+            None if self.link.hub.detached.adopt(&self.id).is_none() => return false,
+            None => {}
+        }
         *self.link.server.lock().unwrap() = Arc::downgrade(server);
+        server.add_session(self.clone());
+        self.link.moved.notify_waiters();
+        true
     }
 
     fn emit(&self, event_type: &str, payload: Value) {
         self.link.emit(event_type, payload);
     }
 
+    fn order(&self) -> MutexGuard<'_, ()> {
+        self.order.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// A turn is running or waiting.
     pub fn busy(&self) -> bool {
-        let q = self.queue.lock().unwrap();
-        self.runtime.is_busy() || q.running || !q.turns.is_empty()
+        self.queue.busy()
     }
 
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
+        self.link.closed.is_cancelled()
     }
 
     // ── state ────────────────────────────────────────────────────────────────────────────
@@ -275,13 +341,9 @@ impl RpcSession {
     }
 
     pub fn queue_snapshot(&self) -> Value {
-        let q = self.queue.lock().unwrap();
-        let items: Vec<Value> = q
-            .turns
-            .iter()
-            .map(|t| json!({"turn_id": t.id, "text": t.text, "enqueued_at": t.enqueued_at}))
-            .collect();
-        json!({"items": items})
+        let waiting = self.queue.waiting();
+        let item = |t: &Turn| json!({"turn_id": t.id, "text": t.text, "enqueued_at": t.enqueued_at});
+        json!({"items": waiting.iter().map(item).collect::<Vec<_>>()})
     }
 
     fn note_queue(&self, event: &str, turn: Option<&Turn>) {
@@ -297,13 +359,8 @@ impl RpcSession {
     }
 
     pub fn queue_remove(&self, turn_id: &str) -> bool {
-        let removed = {
-            let mut q = self.queue.lock().unwrap();
-            let at = q.turns.iter().position(|t| t.id == turn_id);
-            at.and_then(|i| q.turns.remove(i)).inspect(|t| {
-                q.waiting.remove(&t.id);
-            })
-        };
+        let _order = self.order();
+        let removed = self.queue.remove(|t| t.id == turn_id);
         if let Some(turn) = &removed {
             self.note_queue("removed", Some(turn));
         }
@@ -311,137 +368,90 @@ impl RpcSession {
     }
 
     pub fn queue_clear(&self) {
-        {
-            let mut q = self.queue.lock().unwrap();
-            q.turns.clear();
-            q.waiting.clear();
-        }
+        let _order = self.order();
+        self.queue.clear();
         self.note_queue("clear", None);
     }
 
     // ── turns ────────────────────────────────────────────────────────────────────────────
 
-    /// Guide the running turn: the note reaches the model after the next tool results.
+    /// Tell the running turn something: the model reads it before its next step. With no turn
+    /// to tell it to, it is a message like any other.
     pub fn steer(&self, text: &str) {
         let text = text.trim();
         if !text.is_empty() {
-            self.runtime.agent().queue_note(&format!("{STEER_PREFIX}{text}]"));
+            self.submit(text, Some(BusyMode::Steer), Vec::new());
         }
     }
 
     pub fn interrupt(&self) {
-        self.runtime.interrupt();
+        self.queue.interrupt();
     }
 
     /// Start, queue, steer or reject a line, by `mode` (default `display.busy_input_mode`).
-    pub fn submit(
-        &self,
-        text: &str,
-        mode: Option<BusyMode>,
-        attachments: Vec<String>,
-    ) -> (Submitted, String) {
-        let mode = mode.unwrap_or_else(|| {
-            BusyMode::parse(&self.runtime.config().get_str("display.busy_input_mode"))
-                .unwrap_or(BusyMode::Queue)
-        });
-        let turn = Turn { id: short_id(), text: text.to_string(), attachments, enqueued_at: now() };
-        let id = turn.id.clone();
-        let mut start_worker = false;
-        let outcome = {
-            let mut q = self.queue.lock().unwrap();
-            if self.runtime.is_busy() || q.running || !q.turns.is_empty() {
-                match mode {
-                    BusyMode::Steer => {
-                        drop(q);
-                        self.steer(text);
-                        return (Submitted::Steered, String::new());
-                    }
-                    BusyMode::Reject => return (Submitted::Rejected, String::new()),
-                    BusyMode::Queue | BusyMode::Interrupt => {
-                        q.waiting.insert(turn.id.clone());
-                        q.turns.push_back(turn.clone());
-                        Submitted::Queued
-                    }
+    pub fn submit(&self, text: &str, mode: Option<BusyMode>, attachments: Vec<String>) -> Submitted {
+        let mode = mode.unwrap_or_else(|| BusyMode::from_config(&self.runtime.config()));
+        let turn = Turn::new(text, attachments);
+        let _order = self.order();
+        match self.queue.submit(turn.clone(), mode) {
+            clite_agent::Submitted::Started(next) => {
+                if let Some(me) = self.me.upgrade() {
+                    tokio::spawn(me.work(next));
                 }
-            } else {
-                q.turns.push_back(turn.clone());
-                if !q.worker {
-                    q.worker = true;
-                    start_worker = true;
-                }
-                Submitted::Started
+                Submitted::Started(turn.id)
             }
-        };
-        if outcome == Submitted::Queued {
-            self.note_queue("enqueued", Some(&turn));
-            if mode == BusyMode::Interrupt {
-                self.runtime.interrupt();
+            clite_agent::Submitted::Queued { .. } => {
+                self.note_queue("enqueued", Some(&turn));
+                Submitted::Queued(turn.id)
             }
+            clite_agent::Submitted::Steered => Submitted::Steered,
+            clite_agent::Submitted::Rejected(_) => Submitted::Rejected,
         }
-        if start_worker && let Some(me) = self.me.upgrade() {
-            tokio::spawn(me.drain());
-        }
-        (outcome, id)
     }
 
-    async fn drain(self: Arc<Self>) {
+    /// Runs the turns, from `next` until none waits.
+    async fn work(self: Arc<Self>, mut next: Next<Turn>) {
         loop {
-            let (turn, started) = {
-                let mut q = self.queue.lock().unwrap();
-                q.running = false;
-                if self.is_closed() {
-                    q.turns.clear();
-                }
-                let Some(turn) = q.turns.pop_front() else {
-                    q.worker = false;
-                    return;
-                };
-                q.running = true;
-                let started = q.waiting.remove(&turn.id);
-                (turn, started)
-            };
-            if started {
-                self.note_queue("started", Some(&turn));
-            }
-            self.run_turn(turn).await;
+            let Next { line, turn } = next;
+            let (complete, unread) = self.run_turn(line, turn).await;
+            self.emit_info();
+            // The session is free before the end of the turn is told: whoever answers to that
+            // must not find it busy.
+            let _order = self.order();
+            let unread: Vec<Turn> = unread.iter().map(|text| Turn::new(text, Vec::new())).collect();
+            let added = unread.clone();
+            let following = self.queue.finish(unread);
+            self.emit("turn.complete", complete);
+            added.iter().for_each(|turn| self.note_queue("enqueued", Some(turn)));
+            let Some(following) = following else { return };
+            self.note_queue("started", Some(&following.line));
+            next = following;
         }
     }
 
-    fn turn_finished(&self) {
-        self.queue.lock().unwrap().running = false;
-    }
-
-    async fn run_turn(&self, turn: Turn) {
-        self.emit("turn.start", json!({"turn_id": turn.id, "text": clip_chars(&turn.text, TURN_TEXT_CHARS)}));
+    /// Run one turn. Returns its `turn.complete`, and what the user added that it did not read.
+    async fn run_turn(&self, line: Turn, turn: Begun) -> (Value, Vec<String>) {
+        self.emit("turn.start", json!({"turn_id": line.id, "text": clip_chars(&line.text, TURN_TEXT_CHARS)}));
         let started = Instant::now();
-        for path in &turn.attachments {
+        for path in &line.attachments {
             if let Err(e) = self.runtime.queue_image(path) {
                 self.emit("error", json!({"message": format!("{e:#}"), "code": 0}));
             }
         }
-        let (sink, mut rx) = EventSink::channel();
-        let run = self.runtime.run_turn_report(turn.text.clone(), sink);
-        tokio::pin!(run);
-        let result = loop {
-            tokio::select! {
-                biased;
-                Some(event) = rx.recv() => self.forward(event),
-                result = &mut run => {
-                    while let Ok(event) = rx.try_recv() {
-                        self.forward(event);
-                    }
-                    break result;
-                }
-            }
-        };
+        let (sink, mut events) = EventSink::channel();
+        let result = with_events(turn.run(line.text, sink), &mut events, |e| self.forward(e)).await;
+        self.forward_later(events);
         let seconds = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
-        let payload = match result {
-            Ok(report) => turn_complete(&turn.id, &report, seconds),
+        match result {
+            Ok(mut report) => {
+                let unread = std::mem::take(&mut report.unread);
+                (turn_complete(&line.id, &report, seconds), unread)
+            }
             Err(e) => {
                 let message = format!("{e:#}");
                 self.emit("error", json!({"message": message, "code": 0}));
-                json!({
-                    "turn_id": turn.id,
+                let failed = json!({
+                    "turn_id": line.id,
                     "final_response": "",
                     "completed": false,
                     "interrupted": false,
@@ -452,13 +462,27 @@ impl RpcSession {
                     "usage": usage_totals(&Default::default()),
                     "cost_usd": Value::Null,
                     "estimated_cost_usd": Value::Null,
-                })
+                });
+                (failed, Vec::new())
             }
-        };
-        self.emit_info();
-        // A command sent in reply to turn.complete must not find the session busy.
-        self.turn_finished();
-        self.emit("turn.complete", payload);
+        }
+    }
+
+    /// The title is made after the turn, and a subagent in the background goes on after it:
+    /// they are told too, for as long as somebody may send them.
+    fn forward_later(&self, mut events: UnboundedReceiver<AgentEvent>) {
+        let session = self.me.clone();
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                let Some(session) = session.upgrade().filter(|s| !s.is_closed()) else { return };
+                if matches!(
+                    event,
+                    AgentEvent::Status { kind: StatusKind::Title, .. } | AgentEvent::Subagent { .. }
+                ) {
+                    session.forward(event);
+                }
+            }
+        });
     }
 
     fn forward(&self, event: AgentEvent) {
@@ -560,12 +584,12 @@ impl RpcSession {
         let data = if result.data.is_null() { json!({}) } else { result.data.clone() };
         let (text, action, turn_id) = match result.action {
             Some(SlashAction::Submit(prompt)) => {
-                let (_, turn_id) = self.submit(&prompt, Some(BusyMode::Queue), Vec::new());
-                (String::new(), json!("submit"), turn_id)
+                let turn = self.submit(&prompt, Some(BusyMode::Queue), Vec::new());
+                (String::new(), json!("submit"), turn.turn_id().to_string())
             }
             Some(SlashAction::Queue(prompt)) => {
-                let (_, turn_id) = self.submit(&prompt, Some(BusyMode::Queue), Vec::new());
-                (result.text, json!("queue"), turn_id)
+                let turn = self.submit(&prompt, Some(BusyMode::Queue), Vec::new());
+                (result.text, json!("queue"), turn.turn_id().to_string())
             }
             Some(SlashAction::Stop) => {
                 self.interrupt();
@@ -586,18 +610,27 @@ impl RpcSession {
 
     /// Stop everything: drop the queue, interrupt the turn, refuse new work.
     pub fn close(&self) {
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return;
+        let Some(me) = self.me.upgrade() else { return };
+        if !self.closing.swap(true, Ordering::SeqCst) {
+            self.link.closed.cancel();
+            self.queue.close();
+            tokio::spawn(me.release());
         }
-        {
-            let mut q = self.queue.lock().unwrap();
-            q.turns.clear();
-            q.waiting.clear();
-        }
-        self.runtime.interrupt();
-        // Release the session's container or remote connections (docker rm, ssh -O exit).
+    }
+
+    /// Release the session's container or remote connections (docker rm, ssh -O exit) once its
+    /// turn has ended: the command that was stopped may still use them.
+    async fn release(self: Arc<Self>) {
+        self.queue.ended(TURN_END).await;
         let session_id = self.runtime.session_id();
-        std::thread::spawn(move || clite_tools::environments::cleanup_environment(&session_id));
+        let clean = move || clite_tools::environments::cleanup_environment(&session_id);
+        let _ = tokio::task::spawn_blocking(clean).await;
+        self.released.cancel();
+    }
+
+    /// Wait until a closed session has let go of everything.
+    pub async fn released(&self) {
+        self.released.cancelled().await;
     }
 }
 

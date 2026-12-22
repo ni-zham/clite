@@ -351,7 +351,7 @@ async fn interrupting_while_the_files_are_read_ends_the_turn() {
     let outcome = tokio::time::timeout(Duration::from_secs(5), turn).await.expect("stops").unwrap();
     assert!(outcome.interrupted);
     assert!(provider.main_requests().is_empty(), "the main model was not asked");
-    assert!(!rt.agent().is_busy());
+    assert!(!rt.is_busy());
 }
 
 // ── what reading costs ───────────────────────────────────────────────────────────────────
@@ -486,11 +486,16 @@ async fn reading_that_was_interrupted_still_counts_what_it_spent() {
     assert_eq!((tokens(report.usage), report.api_calls), ((1000, 50), 1));
     assert_cost(report.cost_usd, OCR_COST);
     assert_cost(rt.cost_usd(), OCR_COST);
-    // Nothing was said, so there is no session to list or resume yet.
-    assert!(h.store.get_session(&rt.session_id()).unwrap().is_none());
+    // What the user sent is kept, with where the files are.
+    let sent = rt.agent().messages();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].text().starts_with("baca\n\n") && sent[0].text().contains("b.png"), "{}", sent[0].text());
+    assert_eq!(rt.history()[0].text(), "baca");
+    assert!(std::fs::read_dir(h.paths.home.join("cache/ocr-pages")).unwrap().next().is_none());
 
-    // The next message starts it, with what was spent before.
+    // The next message goes on from there, with what was spent before.
     rt.run_turn("tidak jadi".into(), EventSink::none()).await.unwrap();
+    assert!(provider.main_requests()[0].messages.iter().any(|m| m.text().starts_with("baca")));
     let (kept, calls, cost) = stored(&h, &rt.session_id());
     assert_eq!((kept, calls), ((1100, 60), 2));
     assert_cost(cost, OCR_COST + MAIN_COST);

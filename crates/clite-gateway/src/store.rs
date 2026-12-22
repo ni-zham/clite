@@ -1,14 +1,16 @@
 //! The gateway's small JSON files under `<home>/gateway/` (ports of `session.py`,
 //! `pairing.py` and `runtime/home_channel.py`): which stored session each chat continues,
-//! each platform's home channel, and who was paired in. Every change happens under a file
-//! lock, so `clite-rust gateway pair approve` in another process cannot lose a write.
+//! each platform's home channel, who was paired in, and the messages kept for the next start.
+//! Every change happens under a file lock, so `clite-rust gateway pair approve` in another
+//! process cannot lose a write.
 
 use std::path::{Path, PathBuf};
 
 use clite_core::Config;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 
-use crate::event::{ChatType, SessionSource};
+use crate::event::{ChatType, MessageEvent, SessionSource};
 
 fn now() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
@@ -23,13 +25,21 @@ fn read_object(path: &Path) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-/// Change the file's object under its lock, saving when `change` says so. `failed` is the
+/// Change what the file holds under its lock, saving when `change` says so. `failed` is the
 /// answer when it could not be read or written: what was not stored did not happen.
-fn update<R>(path: &Path, failed: R, change: impl FnOnce(&mut Map<String, Value>) -> (R, bool)) -> R {
+fn update_file<T, R>(path: &Path, failed: R, change: impl FnOnce(&mut T) -> (R, bool)) -> R
+where
+    T: DeserializeOwned + Serialize + Default,
+{
     clite_core::io::update_json(path, &path.with_extension("lock"), change).unwrap_or_else(|e| {
         tracing::warn!("gateway: could not change {}: {e}", path.display());
         failed
     })
+}
+
+/// [`update_file`] for a file with one object.
+fn update<R>(path: &Path, failed: R, change: impl FnOnce(&mut Map<String, Value>) -> (R, bool)) -> R {
+    update_file(path, failed, change)
 }
 
 // ── session keys ─────────────────────────────────────────────────────────────────────────
@@ -91,6 +101,62 @@ impl SessionMap {
     }
     pub fn reset(&self, key: &str) {
         update(&self.path, (), |data| ((), data.remove(key).is_some()))
+    }
+}
+
+// ── messages for the next start ──────────────────────────────────────────────────────────
+
+/// How long a message is kept. The platforms keep what they cannot deliver about as long.
+const KEPT_SECONDS: f64 = 86_400.0;
+
+/// Messages one gateway leaves to the next that starts on its home.
+#[derive(Debug, Clone)]
+pub struct HeldMessages {
+    pub path: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Held {
+    at: f64,
+    #[serde(flatten)]
+    event: MessageEvent,
+}
+
+impl HeldMessages {
+    /// Those it could not answer any more, in `<home>/gateway/held.json`.
+    pub fn new(home: &Path) -> Self {
+        HeldMessages { path: home.join("gateway").join("held.json") }
+    }
+    /// The `/restart` messages, in `<home>/gateway/restart.json`: whoever sent one is told when
+    /// the gateway is back.
+    pub fn restarts(home: &Path) -> Self {
+        HeldMessages { path: home.join("gateway").join("restart.json") }
+    }
+
+    /// Keep `events`, after those kept before.
+    pub fn add(&self, events: Vec<MessageEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let at = now();
+        update_file(&self.path, (), |held: &mut Vec<Held>| {
+            held.extend(events.into_iter().map(|event| Held { at, event }));
+            ((), true)
+        })
+    }
+
+    /// Take out the messages of these platforms, in order. The others stay.
+    pub fn take(&self, platforms: &[String]) -> Vec<MessageEvent> {
+        if !self.path.exists() {
+            return Vec::new();
+        }
+        let now = now();
+        update_file(&self.path, Vec::new(), |held: &mut Vec<Held>| {
+            let kept = std::mem::take(held).into_iter().filter(|h| now - h.at < KEPT_SECONDS);
+            let (due, others) = kept.partition(|h| platforms.contains(&h.event.source.platform));
+            *held = others;
+            (Vec::from_iter(due).into_iter().map(|h: Held| h.event).collect(), true)
+        })
     }
 }
 
@@ -329,5 +395,36 @@ impl PairingStore {
             }
         }
         (Value::Object(pending), data.get("approved").cloned().unwrap_or(json!({})))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_messages_come_back_once_and_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = HeldMessages::new(dir.path());
+        let from = |platform: &str, text: &str| MessageEvent {
+            text: text.into(),
+            source: SessionSource { platform: platform.into(), ..SessionSource::default() },
+            ..MessageEvent::default()
+        };
+        assert!(held.take(&["a".into()]).is_empty());
+        held.add(vec![from("a", "one"), from("b", "elsewhere")]);
+        held.add(vec![from("a", "two")]);
+        held.add(Vec::new());
+        assert_eq!(held.take(&["a".into()]), [from("a", "one"), from("a", "two")]);
+        assert!(held.take(&["a".into()]).is_empty());
+        assert_eq!(held.take(&["a".into(), "b".into()]), [from("b", "elsewhere")]);
+
+        // A day later nobody waits for the answer any more.
+        held.add(vec![from("a", "old")]);
+        let text = std::fs::read_to_string(&held.path).unwrap();
+        let mut entries: Vec<Value> = serde_json::from_str(&text).unwrap();
+        entries[0]["at"] = json!(now() - KEPT_SECONDS - 1.0);
+        std::fs::write(&held.path, serde_json::to_string(&entries).unwrap()).unwrap();
+        assert!(held.take(&["a".into()]).is_empty());
     }
 }

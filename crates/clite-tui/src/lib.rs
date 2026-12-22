@@ -16,6 +16,7 @@ pub mod selection;
 pub mod text;
 pub mod theme;
 
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -63,7 +64,11 @@ pub async fn run(mut options: RuntimeOptions) -> anyhow::Result<i32> {
         let id = runtime.session_id();
         let title = runtime.title();
         let named = if title.is_empty() { String::new() } else { format!(" ({title})") };
-        println!("Session {id}{named} saved. Resume it with: clite-rust --resume {id}");
+        // The terminal may be gone by now.
+        let _ = writeln!(
+            std::io::stdout(),
+            "Session {id}{named} saved. Resume it with: clite-rust --resume {id}"
+        );
     }
     Ok(code)
 }

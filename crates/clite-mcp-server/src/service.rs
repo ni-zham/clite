@@ -266,7 +266,7 @@ impl McpService {
     /// sessions and their workers are gone.
     pub async fn shutdown(&self) {
         self.interrupt_for(end_reason::SHUTDOWN);
-        let bound = Duration::from_secs_f64(self.settings.cancel_grace * 3.0 + 1.0);
+        let bound = clite_core::seconds(self.settings.cancel_grace * 3.0 + 1.0);
         let _ = tokio::time::timeout(bound, async {
             while !self.idle() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -360,7 +360,7 @@ impl McpService {
         let turn = match self.worker() {
             Some(command) => crate::process::isolated_turn(self, &command, prompt, session_id, control).await,
             None => {
-                let timeout = Duration::from_secs_f64(self.settings.timeout);
+                let timeout = clite_core::seconds(self.settings.timeout);
                 let started = |_: &str, tools: Vec<String>| self.capture_tools(tools);
                 self.run_in_process(prompt, session_id, control, Some(timeout), Some(&started)).await
             }
@@ -410,21 +410,14 @@ impl McpService {
             tools.sort();
             started(&session_id, tools);
         }
-        let watcher = {
-            let (cancel, rt) = (control.cancel.clone(), rt.clone());
-            tokio::spawn(async move {
-                cancel.cancelled().await;
-                rt.interrupt();
-            })
-        };
-        let grace = Duration::from_secs_f64(self.settings.cancel_grace);
-        let turn = rt.run_turn_report(prompt, EventSink::none());
+        let grace = clite_core::seconds(self.settings.cancel_grace);
+        let turn = rt.begin_turn().map_err(|e| ChatError::Failed(format!("{e:#}")))?;
+        let turn = rt.stopped_by(&control.cancel, turn.run(prompt, EventSink::none()));
         tokio::pin!(turn);
         let outcome = match timeout {
-            None => turn.await.map_err(|e| ChatError::Failed(format!("{e:#}"))),
+            None => Ok(turn.await),
             Some(limit) => match tokio::time::timeout(limit, &mut turn).await {
-                Ok(Ok(report)) => Ok(report),
-                Ok(Err(e)) => Err(ChatError::Failed(format!("{e:#}"))),
+                Ok(report) => Ok(report),
                 Err(_) => {
                     rt.interrupt();
                     if tokio::time::timeout(grace, &mut turn).await.is_err() {
@@ -434,7 +427,6 @@ impl McpService {
                 }
             },
         };
-        watcher.abort();
         let reason = match (&outcome, control.reason()) {
             (Err(ChatError::Timeout), _) => end_reason::TIMEOUT,
             (_, Some(stopped)) => stopped,

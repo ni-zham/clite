@@ -41,6 +41,7 @@ use subtle::ConstantTimeEq;
 use crate::event::{
     Attachment, CallbackEvent, ChatType, Inbound, Keyboard, MessageEvent, SendResult, SessionSource,
 };
+use crate::http::CallFailed;
 use crate::platform::{Inbox, Platform, SendOptions, allowed_users_of};
 
 pub const ACCESS_TOKEN_ENV: &str = "WHATSAPP_ACCESS_TOKEN";
@@ -285,7 +286,7 @@ impl WhatsAppAdapter {
             .get("request_timeout")
             .and_then(Value::as_f64)
             .filter(|t| *t > 0.0)
-            .map(Duration::from_secs_f64)
+            .map(clite_core::seconds)
             .unwrap_or(Duration::from_secs(30));
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
@@ -326,9 +327,11 @@ impl WhatsAppAdapter {
         &self,
         what: &str,
         response: Result<reqwest::Response, reqwest::Error>,
-    ) -> Result<Value, String> {
-        let response = response
-            .map_err(|e| format!("WhatsApp {what} failed: {}", self.scrub(&e.without_url().to_string())))?;
+    ) -> Result<Value, CallFailed> {
+        let response = response.map_err(|e| {
+            let e = e.without_url();
+            CallFailed::network(&e, format!("WhatsApp {what} failed: {}", self.scrub(&e.to_string())))
+        })?;
         let status = response.status();
         let body: Value = response.json().await.unwrap_or(Value::Null);
         if status.is_success() && body.get("error").is_none() {
@@ -339,7 +342,7 @@ impl WhatsAppAdapter {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-        Err(format!("WhatsApp {what} failed: {}", self.scrub(&detail)))
+        Err(format!("WhatsApp {what} failed: {}", self.scrub(&detail)).into())
     }
 
     /// Send one message object (`to`, `messaging_product` and the reply context are added).
@@ -363,14 +366,13 @@ impl WhatsAppAdapter {
             .await;
         match self.read("send", response).await {
             Ok(body) => SendResult::ok(text_of(body.pointer("/messages/0/id"))),
-            Err(e) => SendResult::failed(e),
+            Err(e) => e.into(),
         }
     }
 
-    async fn deliver(&self, inbound: Inbound) {
-        if let Some(inbox) = self.inbox.lock().unwrap().as_ref() {
-            let _ = inbox.send(inbound);
-        }
+    /// Hand `inbound` to the runner. False when there is none (any more).
+    fn deliver(&self, inbound: Inbound) -> bool {
+        self.inbox.lock().unwrap().as_ref().is_some_and(|inbox| inbox.send(inbound).is_ok())
     }
 
     /// The messages of a webhook body, each with the number it was sent to and the senders'
@@ -605,7 +607,7 @@ impl Platform for WhatsAppAdapter {
             .await;
         let media_id = match self.read("upload", response).await {
             Ok(body) => text_of(body.get("id")),
-            Err(e) => return SendResult::failed(e),
+            Err(e) => return e.into(),
         };
         if media_id.is_empty() {
             return SendResult::failed("WhatsApp upload returned no media id");
@@ -669,12 +671,17 @@ impl Platform for WhatsAppAdapter {
         if payload.get("object").and_then(Value::as_str) != Some("whatsapp_business_account") {
             return (400, false);
         }
+        // With nobody to take the messages Meta keeps them and delivers them again.
+        if self.inbox.lock().unwrap().is_none() {
+            return (503, false);
+        }
+        let mut taken = true;
         for (phone_number_id, names, message) in Self::messages(&payload) {
             if let Some(inbound) = self.to_inbound(&phone_number_id, &names, &message) {
-                self.deliver(inbound).await;
+                taken &= self.deliver(inbound);
             }
         }
-        (200, true)
+        if taken { (200, true) } else { (503, false) }
     }
 
     /// Meta's subscription check: the challenge comes back only for this adapter's verify

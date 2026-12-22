@@ -11,16 +11,18 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
+use clite_agent::BusyMode;
 use clite_agent::agent::Compression;
 use clite_agent::settings::{set_config_value, set_config_values};
 use clite_core::{Config, Paths};
 use clite_state::{ListFilter, MemoryStore, MemoryTarget, SessionDb};
 
-use crate::hub::SessionSpec;
+use crate::hub::{Hub, SessionSpec};
 use crate::protocol::{NOT_CONFIGURED, PROTOCOL_VERSION, RpcError, invalid_params};
+use crate::replay::EventLog;
 use crate::secrets;
-use crate::server::RpcServer;
-use crate::session::{BusyMode, RpcSession, Submitted};
+use crate::server::{Reply, RpcServer};
+use crate::session::{RpcSession, Submitted};
 
 type Outcome = Result<Value, RpcError>;
 
@@ -42,7 +44,12 @@ struct StoredRef {
     stored_session_id: String,
 }
 
-pub async fn dispatch(server: &Arc<RpcServer>, method: &str, params: Value) -> Outcome {
+pub(crate) async fn dispatch(
+    server: &Arc<RpcServer>,
+    method: &str,
+    params: Value,
+    reply: &mut Reply,
+) -> Outcome {
     if !params.is_object() {
         return Err(RpcError::new(crate::protocol::INVALID_PARAMS, format!("invalid params for {method}"))
             .with_data(json!([{"field": "", "problem": "params must be an object"}])));
@@ -51,7 +58,7 @@ pub async fn dispatch(server: &Arc<RpcServer>, method: &str, params: Value) -> O
         "ping" => Ok(json!({"pong": true, "version": env!("CARGO_PKG_VERSION")})),
         "system.info" => system_info(server),
         "profiles.list" => profiles_list(server),
-        "session.create" => session_create(server, params).await,
+        "session.create" => session_create(server, params, reply).await,
         "session.info" => Ok(session(server, method, params)?.info()),
         "session.list" => session_list(server, params),
         "session.history" => Ok(session(server, method, params)?.history()),
@@ -61,7 +68,7 @@ pub async fn dispatch(server: &Arc<RpcServer>, method: &str, params: Value) -> O
             server.remove_session(&r.session_id);
             ok()
         }
-        "session.attach" => session_attach(server, params),
+        "session.attach" => session_attach(server, params, reply),
         "session.interrupt" => {
             session(server, method, params)?.interrupt();
             ok()
@@ -77,7 +84,7 @@ pub async fn dispatch(server: &Arc<RpcServer>, method: &str, params: Value) -> O
             ok()
         }
         "session.title" => session_title(server, params),
-        "session.delete" => session_delete(server, params),
+        "session.delete" => session_delete(server, params).await,
         "session.rename" => session_rename(server, params),
         "session.search" => session_search(server, params),
         "session.pin" | "session.archive" => session_flag(server, method, params),
@@ -332,7 +339,7 @@ fn profiles_list(server: &RpcServer) -> Outcome {
 
 // ── sessions ─────────────────────────────────────────────────────────────────────────────
 
-async fn session_create(server: &Arc<RpcServer>, params: Value) -> Outcome {
+async fn session_create(server: &Arc<RpcServer>, params: Value, reply: &mut Reply) -> Outcome {
     #[derive(Deserialize, Default)]
     #[serde(default)]
     struct P {
@@ -354,6 +361,25 @@ async fn session_create(server: &Arc<RpcServer>, params: Value) -> Outcome {
         resume: p.resume.filter(|m| !m.is_empty()),
         platform: p.platform.filter(|m| !m.is_empty()).unwrap_or_else(|| server.platform.clone()),
     };
+    // Two agents on one conversation would write over each other, so one that is still open here
+    // is not started again: its client did not come back to it but starts over (an app that was
+    // restarted), or it is opened in another window.
+    let as_it_is = spec.cwd.is_none()
+        && spec.model.is_none()
+        && spec.provider.is_none()
+        && spec.toolsets.is_none()
+        && !spec.yolo;
+    let hub = server.hub().clone();
+    let stored = spec.resume.as_deref().and_then(|needle| db(server).ok()?.resolve_session(needle).ok()?);
+    if let Some(stored) = stored {
+        if as_it_is {
+            let mut log = hub.log.lock().unwrap();
+            if let Some(open) = take_over(server, &stored, &mut log) {
+                return Ok(reply.now(server, open.info()));
+            }
+        }
+        give_way(&hub, &stored).await?;
+    }
     let session = RpcSession::create(server, spec).await.map_err(|e| {
         let text = format!("{e:#}");
         // A missing key or model is a setup step for the client, not a failure.
@@ -363,8 +389,33 @@ async fn session_create(server: &Arc<RpcServer>, params: Value) -> Outcome {
             RpcError::failed(text)
         }
     })?;
+    // Asked for twice at the same time, the first one made is the one.
+    let mut log = hub.log.lock().unwrap();
+    if let Some(open) = take_over(server, &session.runtime.session_id(), &mut log) {
+        return Ok(reply.now(server, open.info()));
+    }
+    hub.register(&session);
     server.add_session(session.clone());
-    Ok(session.info())
+    Ok(reply.now(server, session.info()))
+}
+
+/// The session that is open for the conversation `stored`, served on this connection from now
+/// on, with the turn that may run in it.
+fn take_over(server: &Arc<RpcServer>, stored: &str, log: &mut EventLog) -> Option<Arc<RpcSession>> {
+    let open = server.hub().serving(stored)?;
+    open.move_to(server, log).then_some(open)
+}
+
+/// Make sure that nothing works on the conversation `stored`: a session that only waits for a
+/// client that has left is closed, and one that was closed may end its turn first.
+async fn give_way(hub: &Hub, stored: &str) -> Result<(), RpcError> {
+    if let Some(open) = hub.serving(stored)
+        && !hub.detached.close_idle(&open.id)
+    {
+        return Err(RpcError::failed("that session is open; close it or start a new one first"));
+    }
+    hub.ended(stored).await;
+    Ok(())
 }
 
 fn session_list(server: &RpcServer, params: Value) -> Outcome {
@@ -410,7 +461,7 @@ fn session_list(server: &RpcServer, params: Value) -> Outcome {
     Ok(json!({"sessions": sessions}))
 }
 
-fn session_attach(server: &Arc<RpcServer>, params: Value) -> Outcome {
+fn session_attach(server: &Arc<RpcServer>, params: Value, reply: &mut Reply) -> Outcome {
     #[derive(Deserialize)]
     struct P {
         session_id: String,
@@ -418,21 +469,25 @@ fn session_attach(server: &Arc<RpcServer>, params: Value) -> Outcome {
         last_seq: i64,
     }
     let p: P = parse("session.attach", params)?;
-    let hub = server.hub().clone();
-    // The same critical section `emit` uses: taking the session back and reading what it
-    // missed happen together, so nothing is both delivered live and replayed.
-    let log = hub.log.lock().unwrap();
-    let Some(session) = hub.detached.adopt(&p.session_id) else {
+    // The same critical section `emit` uses: taking the session, reading what the client missed
+    // and telling it happen together. Nothing is both delivered live and replayed, and nothing
+    // new arrives before what was missed.
+    let mut log = server.hub().log.lock().unwrap();
+    let open = server.hub().sessions().into_iter().find(|s| s.id == p.session_id);
+    let Some(session) = open.filter(|s| s.move_to(server, &mut log)) else {
         return Err(RpcError::new(
             crate::protocol::SESSION_NOT_FOUND,
             format!("session {:?} is no longer open; resume the stored session instead", p.session_id),
         ));
     };
     let (events, complete) = log.missed(&p.session_id, p.last_seq.max(0) as u64);
-    let newest = log.last_seq();
-    server.adopt_session(session.clone());
-    drop(log);
-    Ok(json!({"session": session.info(), "events": events, "complete": complete, "last_seq": newest}))
+    let missed = json!({
+        "session": session.info(),
+        "events": events,
+        "complete": complete,
+        "last_seq": log.last_seq(),
+    });
+    Ok(reply.now(server, missed))
 }
 
 fn session_title(server: &RpcServer, params: Value) -> Outcome {
@@ -454,21 +509,15 @@ fn session_title(server: &RpcServer, params: Value) -> Outcome {
     }
 }
 
-fn open_with_stored(server: &RpcServer, stored: &str) -> Option<Arc<RpcSession>> {
-    server.sessions().into_iter().find(|s| s.runtime.session_id() == stored)
-}
-
 fn require_stored(db: &SessionDb, id: &str) -> Result<clite_state::SessionInfo, RpcError> {
     db.get_session(id)
         .map_err(RpcError::from)?
         .ok_or_else(|| RpcError::failed(format!("no stored session {id:?}")))
 }
 
-fn session_delete(server: &RpcServer, params: Value) -> Outcome {
+async fn session_delete(server: &RpcServer, params: Value) -> Outcome {
     let p: StoredRef = parse("session.delete", params)?;
-    if open_with_stored(server, &p.stored_session_id).is_some() {
-        return Err(RpcError::failed("that session is open; close it or start a new one first"));
-    }
+    give_way(server.hub(), &p.stored_session_id).await?;
     if !db(server)?.delete_session(&p.stored_session_id).map_err(RpcError::from)? {
         return Err(RpcError::failed(format!("no stored session {:?}", p.stored_session_id)));
     }
@@ -485,7 +534,7 @@ fn session_rename(server: &RpcServer, params: Value) -> Outcome {
     let db = db(server)?;
     require_stored(&db, &p.stored_session_id)?;
     let mut title = db.set_title_unique(&p.stored_session_id, &p.title).map_err(RpcError::from)?;
-    if let Some(open) = open_with_stored(server, &p.stored_session_id) {
+    if let Some(open) = server.hub().serving(&p.stored_session_id) {
         title = open.runtime.agent().set_title(&title);
         open.emit_info();
     }
@@ -600,14 +649,13 @@ async fn session_compress(server: &RpcServer, params: Value) -> Outcome {
     if session.busy() {
         return Err(RpcError::busy("a turn is running"));
     }
-    let agent = session.runtime.agent();
-    let compressed = match agent.compress_between_turns(p.focus.as_deref().filter(|f| !f.is_empty())).await {
+    let compressed = match session.runtime.compress(p.focus.as_deref().filter(|f| !f.is_empty())).await {
         Compression::Changed { .. } => true,
         Compression::Nothing | Compression::Conflict => false,
         Compression::Busy => return Err(RpcError::busy("a turn is running")),
     };
     session.emit_info();
-    Ok(json!({"compressed": compressed, "message_count": agent.message_count()}))
+    Ok(json!({"compressed": compressed, "message_count": session.runtime.agent().message_count()}))
 }
 
 fn session_usage(server: &RpcServer, params: Value) -> Outcome {
@@ -655,15 +703,12 @@ fn prompt_submit(server: &RpcServer, params: Value) -> Outcome {
             return Err(RpcError::failed(format!("{path} is not a file")));
         }
     }
-    let (outcome, turn_id) = session.submit(&p.text, mode, attachments);
-    Ok(match outcome {
-        Submitted::Rejected => {
-            return Err(RpcError::busy("a turn is running; interrupt it or wait for turn.complete"));
-        }
-        Submitted::Steered => json!({"accepted": true, "turn_id": "", "queued": false}),
-        Submitted::Queued => json!({"accepted": true, "turn_id": turn_id, "queued": true}),
-        Submitted::Started => json!({"accepted": true, "turn_id": turn_id, "queued": false}),
-    })
+    let submitted = session.submit(&p.text, mode, attachments);
+    if submitted == Submitted::Rejected {
+        return Err(RpcError::busy("a turn is running; interrupt it or wait for turn.complete"));
+    }
+    let queued = matches!(submitted, Submitted::Queued(_));
+    Ok(json!({"accepted": true, "turn_id": submitted.turn_id(), "queued": queued}))
 }
 
 /// Every slash command, in the shape of `CommandEntry`.
@@ -1173,14 +1218,15 @@ fn attachment_save(server: &RpcServer, params: Value) -> Outcome {
     let raw = base64::engine::general_purpose::STANDARD
         .decode(p.data.trim())
         .map_err(|_| RpcError::failed("the attachment's bytes are not valid base64"))?;
-    let limit = server.config().get_u64("attachments.max_bytes").unwrap_or(5_000_000) as usize;
-    if raw.len() > limit {
+    let limits = server.config().attachment_limits();
+    let limit = if raw.starts_with(b"%PDF-") { limits.pdf_bytes } else { limits.bytes };
+    if raw.len() as u64 > limit {
         return Err(RpcError::failed(format!("the attachment is {} bytes; the limit is {limit}", raw.len())));
     }
     let name = safe_attachment_name(&p.name);
     let dir = server.hub().factory.paths().home.join("cache").join("attachments");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| RpcError::failed(format!("could not store the attachment: {e}")))?;
+    let failed = |e: std::io::Error| RpcError::failed(format!("could not store the attachment: {e}"));
+    clite_core::io::private_dir(&dir).map_err(failed)?;
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let old = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok());
@@ -1191,13 +1237,18 @@ fn attachment_save(server: &RpcServer, params: Value) -> Outcome {
     }
     let prefix = uuid::Uuid::new_v4().simple().to_string();
     let target = dir.join(format!("{}-{name}", &prefix[..8]));
-    std::fs::write(&target, &raw)
-        .map_err(|e| RpcError::failed(format!("could not store the attachment: {e}")))?;
+    clite_core::io::atomic_write_private(&target, &raw).map_err(failed)?;
     let image = raw.starts_with(b"\x89PNG")
         || raw.starts_with(b"\xff\xd8\xff")
         || raw.starts_with(b"GIF8")
         || (raw.len() > 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP");
     Ok(json!({"path": target.display().to_string(), "name": name, "bytes": raw.len(), "image": image}))
+}
+
+/// The level of a line of the log; `None` for one that goes on with the entry before it.
+fn log_level(line: &str) -> Option<&str> {
+    let level = line.split_whitespace().nth(1)?;
+    ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"].contains(&level).then_some(level)
 }
 
 fn logs_tail(server: &RpcServer, params: Value) -> Outcome {
@@ -1214,24 +1265,34 @@ fn logs_tail(server: &RpcServer, params: Value) -> Outcome {
         }
     }
     let p: P = parse("logs.tail", params)?;
-    let file = if p.source == "errors" { "errors.log" } else { "agent.log" };
-    let path = server.hub().factory.paths().logs_dir().join(file);
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Ok(json!({"path": path.display().to_string(), "lines": [], "truncated": false}));
+    let path = server.hub().factory.paths().log_file();
+    let shows = |level: &str| match p.level.to_lowercase().as_str() {
+        "all" => p.source != "errors" || matches!(level, "WARN" | "ERROR"),
+        "warning" => level == "WARN",
+        one => level.eq_ignore_ascii_case(one),
     };
     let want = p.lines.clamp(1, 2000) as usize;
-    let window = bytes.len().min((want * 400).max(64_000));
-    let text = String::from_utf8_lossy(&bytes[bytes.len() - window..]).to_string();
-    let all: Vec<&str> = text.lines().collect();
-    let mut tail: Vec<&str> = all[all.len().saturating_sub(want)..].to_vec();
-    if p.level != "all" {
-        let wanted = p.level.to_uppercase();
-        tail.retain(|line| line.split_whitespace().nth(2).is_some_and(|l| l.to_uppercase() == wanted));
+    // Of one level the entries can be far apart.
+    let everything = p.source != "errors" && p.level == "all";
+    let window = (want as u64 * 400).max(if everything { 64_000 } else { 2_000_000 });
+    let Ok((bytes, whole)) = clite_core::io::read_tail(&path, window) else {
+        return Ok(json!({"path": path.display().to_string(), "lines": [], "truncated": false}));
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut shown = everything;
+    let mut all: Vec<&str> = Vec::new();
+    // The first line of a part of the file is a part of a line.
+    for line in text.lines().skip(usize::from(!whole)) {
+        shown = log_level(line).map_or(shown, shows);
+        if shown {
+            all.push(line);
+        }
     }
+    let tail = &all[all.len().saturating_sub(want)..];
     let lines: Vec<String> = tail.iter().map(|l| clite_tools::gate::redact(l)).collect();
     Ok(json!({
         "path": path.display().to_string(),
         "lines": lines,
-        "truncated": window < bytes.len() || all.len() > want,
+        "truncated": !whole || all.len() > want,
     }))
 }

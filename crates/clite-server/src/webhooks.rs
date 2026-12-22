@@ -4,6 +4,8 @@
 //! `webhooks.<name>` in the config turns one on; its secret is `CLITE_WEBHOOK_<NAME>_SECRET`
 //! in the home's `.env`. A delivery must carry `X-Clite-Signature: sha256=<hex HMAC of the
 //! body>`. Its payload reaches the agent fenced as untrusted data, after the configured prompt.
+//! `webhooks.<name>.deliver` sends the answer on to a chat (`telegram`, `telegram:<chat id>`),
+//! through the gateway running beside the server.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,6 +21,7 @@ use sha2::Sha256;
 use clite_core::EventSink;
 
 use crate::app::AppState;
+use crate::calls::Call;
 use crate::tokens::same_secret;
 
 pub fn webhook_secret_name(name: &str) -> String {
@@ -118,19 +121,26 @@ pub async fn receive(
     let message = format!(
         "{prompt}\n\n<untrusted_webhook_payload name={quoted}>\n{untrusted}\n</untrusted_webhook_payload>"
     );
-    let deliver = spec.get("deliver").and_then(Value::as_str).unwrap_or("").to_string();
+    let deliver = spec.get("deliver").and_then(Value::as_str).unwrap_or("").trim().to_string();
     tokio::spawn(async move {
-        match crate::openai::run_prompt(&state, message, None, None, EventSink::none()).await {
-            Ok(report) => {
-                if !deliver.is_empty() {
-                    // Sending the answer on needs the messaging gateway, which comes later.
-                    tracing::info!(
-                        "webhook {name}: answered ({} chars); delivery to {deliver} waits for the gateway",
-                        report.final_text.len()
-                    );
-                }
+        // The deliveries of one webhook are worked on in order.
+        let _turn = state.calls.queue(&format!("webhook:{name}")).await;
+        let call = Call { prompt: message, ..Call::default() };
+        let report = match state.calls.start(&state, call, EventSink::none()).finish().await {
+            Ok(report) => report,
+            Err(e) => return tracing::warn!("webhook {name} failed: {e:#}"),
+        };
+        if let Some(error) = &report.error {
+            tracing::warn!("webhook {name} failed: {error}");
+        }
+        if !deliver.is_empty() && !report.final_text.trim().is_empty() {
+            let sent = match clite_core::messaging::active() {
+                Some(gateway) => gateway.deliver_job(&deliver, None, &name, &report.final_text).await,
+                None => Err("no gateway is running in this process (serve --gateway)".into()),
+            };
+            if let Err(e) = sent {
+                tracing::warn!("webhook {name}: the answer did not reach {deliver}: {e}");
             }
-            Err(e) => tracing::warn!("webhook {name} failed: {e:#}"),
         }
     });
     (StatusCode::ACCEPTED, axum::Json(json!({"ok": true}))).into_response()

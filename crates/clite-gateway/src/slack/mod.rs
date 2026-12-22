@@ -18,20 +18,22 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use clite_core::{Config, Paths};
 use futures::{SinkExt, StreamExt};
 use regex::Regex;
 use serde_json::{Value, json};
+use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
 use crate::event::{
     Attachment, CallbackEvent, ChatType, Inbound, Keyboard, MessageEvent, SendResult, SessionSource,
 };
-use crate::platform::{Inbox, Platform, SendOptions, allowed_users_of};
+use crate::http::CallFailed;
+use crate::platform::{Backoff, Inbox, Platform, SendOptions, allowed_users_of};
 use crate::split::{char_count, split_message};
 
 pub const APP_TOKEN_ENV: &str = "SLACK_APP_TOKEN";
@@ -48,6 +50,11 @@ pub const DEFAULT_UPLOAD_LIMIT: u64 = 50 * 1024 * 1024;
 const SEEN_CAPACITY: usize = 2000;
 /// How many sent messages keep their text, so buttons can be hung on them later.
 const SENT_CAPACITY: usize = 200;
+/// How long opening a connection may take.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often a connection is asked whether it is still there. One that says nothing for three
+/// times as long is dead, even when nobody closed it (the network went away, the machine slept).
+const PING_EVERY: Duration = Duration::from_secs(30);
 
 fn text_of(value: Option<&Value>) -> String {
     match value {
@@ -192,6 +199,8 @@ pub struct SlackAdapter {
     seen: Mutex<VecDeque<String>>,
     sent: Mutex<VecDeque<(String, String)>>,
     inbox: Mutex<Option<Inbox>>,
+    /// [`PING_EVERY`], shorter in tests.
+    ping_every: Duration,
     stop: CancellationToken,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -234,6 +243,7 @@ impl SlackAdapter {
             seen: Mutex::new(VecDeque::new()),
             sent: Mutex::new(VecDeque::new()),
             inbox: Mutex::new(None),
+            ping_every: PING_EVERY,
             stop: CancellationToken::new(),
             task: Mutex::new(None),
         }))
@@ -250,7 +260,7 @@ impl SlackAdapter {
     }
 
     /// One Web API call as JSON. A 429 is waited out (Retry-After) up to three times.
-    async fn web(&self, method: &str, payload: &Value, app_token: bool) -> Result<Value, String> {
+    async fn web(&self, method: &str, payload: &Value, app_token: bool) -> Result<Value, CallFailed> {
         let token = if app_token { &self.app_token } else { &self.bot_token };
         for _ in 0..4 {
             let response = self
@@ -261,7 +271,10 @@ impl SlackAdapter {
                 .timeout(Duration::from_secs(30))
                 .send()
                 .await
-                .map_err(|e| format!("Slack network error: {}", self.scrub(&e.without_url().to_string())))?;
+                .map_err(|e| {
+                    let e = e.without_url();
+                    CallFailed::network(&e, format!("Slack network error: {}", self.scrub(&e.to_string())))
+                })?;
             if response.status().as_u16() == 429 {
                 let wait = response
                     .headers()
@@ -270,7 +283,7 @@ impl SlackAdapter {
                     .and_then(|v| v.parse::<f64>().ok())
                     .unwrap_or(1.0)
                     .clamp(0.0, 60.0);
-                tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+                tokio::time::sleep(clite_core::seconds(wait)).await;
                 continue;
             }
             let status = response.status().as_u16();
@@ -283,12 +296,12 @@ impl SlackAdapter {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or(format!("HTTP {status}"));
-            return Err(self.scrub(&format!("Slack {method} failed: {error}")));
+            return Err(self.scrub(&format!("Slack {method} failed: {error}")).into());
         }
-        Err(format!("Slack kept rate-limiting {method}"))
+        Err(format!("Slack kept rate-limiting {method}").into())
     }
 
-    async fn deliver(&self, inbound: Inbound) {
+    fn deliver(&self, inbound: Inbound) {
         if let Some(inbox) = self.inbox.lock().unwrap().as_ref() {
             let _ = inbox.send(inbound);
         }
@@ -412,16 +425,16 @@ impl SlackAdapter {
         })
     }
 
-    async fn on_envelope(&self, envelope: &Value) {
+    fn on_envelope(&self, envelope: &Value) {
         match envelope.get("type").and_then(Value::as_str) {
             Some("events_api") => {
                 if let Some(event) = envelope.pointer("/payload/event").and_then(|e| self.message_event(e)) {
-                    self.deliver(Inbound::Message(event)).await;
+                    self.deliver(Inbound::Message(event));
                 }
             }
             Some("interactive") => {
                 if let Some(event) = envelope.get("payload").and_then(|p| self.callback_event(p)) {
-                    self.deliver(Inbound::Callback(event)).await;
+                    self.deliver(Inbound::Callback(event));
                 }
             }
             _ => {}
@@ -430,25 +443,36 @@ impl SlackAdapter {
 
     /// One Socket Mode connection. `Ok(())` when Slack asked to reconnect or the adapter stops.
     async fn session(&self) -> anyhow::Result<()> {
-        let opened =
-            self.web("apps.connections.open", &json!({}), true).await.map_err(|e| anyhow::anyhow!(e))?;
-        let Some(url) = opened.get("url").and_then(Value::as_str) else {
-            anyhow::bail!("Slack returned no Socket Mode address");
+        let opening = async {
+            let opened = self.web("apps.connections.open", &json!({}), true).await?;
+            let Some(url) = opened.get("url").and_then(Value::as_str) else {
+                anyhow::bail!("Slack returned no Socket Mode address");
+            };
+            match tokio::time::timeout(OPEN_TIMEOUT, tokio_tungstenite::connect_async(url)).await {
+                Ok(connected) => Ok(connected?.0),
+                Err(_) => anyhow::bail!("Slack did not answer"),
+            }
         };
-        let connected = tokio::select! {
-            r = tokio_tungstenite::connect_async(url) => r,
-            _ = self.stop.cancelled() => return Ok(()),
-        };
-        let (socket, _) = connected?;
-        let (mut write, mut read) = socket.split();
+        let Some(socket) = self.stop.run_until_cancelled(opening).await else { return Ok(()) };
+        let (mut write, mut read) = socket?.split();
         tracing::info!("Slack Socket Mode connected");
+        let mut ping = tokio::time::interval(self.ping_every);
+        ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut heard = Instant::now();
         loop {
             tokio::select! {
                 _ = self.stop.cancelled() => {
                     let _ = write.send(Message::Close(None)).await;
                     return Ok(());
                 }
+                _ = ping.tick() => {
+                    if heard.elapsed() > self.ping_every * 3 {
+                        anyhow::bail!("Slack went silent");
+                    }
+                    write.send(Message::Ping(Default::default())).await?;
+                }
                 frame = read.next() => {
+                    heard = Instant::now();
                     let frame = match frame {
                         None => anyhow::bail!("Slack closed the Socket Mode connection"),
                         Some(frame) => frame?,
@@ -463,7 +487,7 @@ impl SlackAdapter {
                             if envelope.get("type").and_then(Value::as_str) == Some("disconnect") {
                                 return Ok(());
                             }
-                            self.on_envelope(&envelope).await;
+                            self.on_envelope(&envelope);
                         }
                         Message::Ping(data) => write.send(Message::Pong(data)).await?,
                         Message::Close(_) => anyhow::bail!("Slack closed the Socket Mode connection"),
@@ -475,21 +499,18 @@ impl SlackAdapter {
     }
 
     async fn run(self: Arc<Self>) {
-        let mut backoff = 1.0f64;
-        while !self.stop.is_cancelled() {
-            match self.session().await {
-                Ok(()) => backoff = 1.0,
-                Err(e) => {
-                    tracing::warn!(
-                        "Slack Socket Mode connection dropped ({}), reconnecting in {backoff:.0}s",
-                        self.scrub(&e.to_string())
-                    );
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs_f64(backoff)) => {}
-                        _ = self.stop.cancelled() => break,
-                    }
-                    backoff = (backoff * 2.0).min(60.0);
-                }
+        let mut backoff = Backoff::default();
+        loop {
+            let began = Instant::now();
+            let why = match self.session().await {
+                _ if self.stop.is_cancelled() => return,
+                Ok(()) => "Slack asked for a new one".to_string(),
+                Err(e) => self.scrub(&e.to_string()),
+            };
+            let wait = backoff.after(began.elapsed());
+            tracing::warn!("the Slack connection ended ({why}); connecting again in {wait:?}");
+            if self.stop.run_until_cancelled(tokio::time::sleep(wait)).await.is_none() {
+                return;
             }
         }
     }
@@ -583,7 +604,9 @@ impl Platform for SlackAdapter {
                     sent = text_of(body.get("ts"));
                     self.remember_sent(&sent, chunk);
                 }
-                Err(e) => return SendResult::failed(e),
+                // Some of it is there: sending it all again would repeat that.
+                Err(e) if index > 0 => return SendResult::failed(e.why),
+                Err(e) => return e.into(),
             }
         }
         SendResult::ok(sent)
@@ -705,7 +728,7 @@ impl Platform for SlackAdapter {
         }
         match self.web("files.completeUploadExternal", &payload, false).await {
             Ok(_) => SendResult::ok(file_id.to_string()),
-            Err(e) => SendResult::failed(e),
+            Err(e) => e.into(),
         }
     }
 

@@ -347,7 +347,7 @@ pub fn doctor(paths: &Paths, config: Result<&Config, &anyhow::Error>, global: &G
     println!("Home:    {}", paths.home.display());
     println!("Config:  {}", paths.config_file().display());
     println!("State:   {}", paths.state_db().display());
-    println!("Logs:    {}\n", paths.logs_dir().join("clite-rust.log").display());
+    println!("Logs:    {}\n", paths.log_file().display());
 
     let writable = paths.ensure().and_then(|_| {
         let probe = paths.home.join(".doctor-probe");

@@ -82,8 +82,8 @@ pub(crate) async fn isolated_turn(
         });
         (task, rx)
     });
-    let timeout = Duration::from_secs_f64(service.settings.timeout);
-    let grace = Duration::from_secs_f64(service.settings.cancel_grace);
+    let timeout = clite_core::seconds(service.settings.timeout);
+    let grace = clite_core::seconds(service.settings.cancel_grace);
     let (stopped, timed_out) = tokio::select! {
         _ = child.wait() => (false, false),
         _ = control.cancel.cancelled() => (true, false),

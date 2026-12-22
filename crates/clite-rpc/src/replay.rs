@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::session::RpcSession;
 
@@ -66,6 +66,11 @@ impl EventLog {
     pub fn next_seq(&mut self) -> u64 {
         self.seq += 1;
         self.seq
+    }
+
+    /// A new event's `params`, with the next number.
+    pub fn number(&mut self, event_type: &str, session_id: &str, payload: Value) -> Value {
+        json!({"type": event_type, "session_id": session_id, "payload": payload, "seq": self.next_seq()})
     }
 
     fn note_dropped(&mut self, session_id: &str, seq: u64) {
@@ -138,16 +143,11 @@ impl EventLog {
 pub struct DetachedSessions {
     grace: Mutex<Duration>,
     held: Mutex<HashMap<String, (Arc<RpcSession>, Instant)>>,
-    reaper: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl DetachedSessions {
     pub fn new(grace: Duration) -> Arc<Self> {
-        Arc::new(DetachedSessions {
-            grace: Mutex::new(grace),
-            held: Mutex::new(HashMap::new()),
-            reaper: Mutex::new(None),
-        })
+        Arc::new(DetachedSessions { grace: Mutex::new(grace), held: Mutex::new(HashMap::new()) })
     }
 
     pub fn grace(&self) -> Duration {
@@ -165,7 +165,15 @@ impl DetachedSessions {
             return false;
         }
         self.held.lock().unwrap().insert(session.id.clone(), (session, Instant::now() + grace));
-        self.ensure_reaper(grace);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let me = Arc::downgrade(self);
+            runtime.spawn(async move {
+                tokio::time::sleep(grace).await;
+                if let Some(me) = me.upgrade() {
+                    me.reap(Instant::now());
+                }
+            });
+        }
         true
     }
 
@@ -193,6 +201,22 @@ impl DetachedSessions {
         expired.len()
     }
 
+    /// Close a held session that has nothing to do, without waiting for its client. False when
+    /// it is not held here, or at work.
+    pub fn close_idle(&self, session_id: &str) -> bool {
+        let session = {
+            let mut held = self.held.lock().unwrap();
+            if !held.get(session_id).is_some_and(|(s, _)| !s.busy()) {
+                return false;
+            }
+            held.remove(session_id)
+        };
+        if let Some((session, _)) = &session {
+            session.close();
+        }
+        session.is_some()
+    }
+
     pub fn count(&self) -> usize {
         self.held.lock().unwrap().len()
     }
@@ -203,28 +227,5 @@ impl DetachedSessions {
         for session in all {
             session.close();
         }
-        if let Some(task) = self.reaper.lock().unwrap().take() {
-            task.abort();
-        }
-    }
-
-    fn ensure_reaper(self: &Arc<Self>, grace: Duration) {
-        let mut reaper = self.reaper.lock().unwrap();
-        if reaper.as_ref().is_some_and(|t| !t.is_finished()) {
-            return;
-        }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
-        let me = Arc::downgrade(self);
-        let interval = (grace / 4).clamp(Duration::from_millis(500), Duration::from_secs(30));
-        *reaper = Some(handle.spawn(async move {
-            loop {
-                tokio::time::sleep(interval).await;
-                let Some(me) = me.upgrade() else { return };
-                me.reap(Instant::now());
-                if me.count() == 0 {
-                    return;
-                }
-            }
-        }));
     }
 }

@@ -97,7 +97,7 @@ where
     }
     // Input is closed: what runs gets the grace period to answer, then is interrupted and
     // gets it once more to close.
-    let grace = Duration::from_secs_f64(service.settings.cancel_grace);
+    let grace = clite_core::seconds(service.settings.cancel_grace);
     if tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await.is_err() {
         service.interrupt_for(end_reason::CLIENT_CLOSED);
         let _ = tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await;

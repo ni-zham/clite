@@ -132,7 +132,7 @@ where
 /// `clite-rust mcp worker`: serve the request on stdin, answering on stdout.
 pub async fn serve_worker() -> anyhow::Result<()> {
     let wire = wire()?;
-    run(tokio::io::stdin(), wire, terminated()).await
+    run(tokio::io::stdin(), wire, clite_core::process::stop_requested()).await
 }
 
 /// The protocol stream: on Unix a copy of stdout, with stdout itself then pointed at stderr.
@@ -158,27 +158,4 @@ fn wire() -> std::io::Result<std::fs::File> {
 #[cfg(not(unix))]
 fn wire() -> std::io::Result<std::io::Stdout> {
     Ok(std::io::stdout())
-}
-
-/// Resolves when the process is asked to stop (SIGTERM, or Ctrl-C).
-pub async fn terminated() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
-                tokio::select! {
-                    _ = term.recv() => {}
-                    _ = tokio::signal::ctrl_c() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }

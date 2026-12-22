@@ -42,6 +42,25 @@ async fn goal_keeps_working_until_the_checker_says_done() {
 }
 
 #[tokio::test]
+async fn the_checker_sees_the_work_of_a_turn_that_was_compressed() {
+    let h = harness();
+    let provider = Scripted::new(vec![
+        Step::Reply(calls(&[("c1", "write", json!({"tag": "a"}))])),
+        Step::Fail(ProviderError::ContextTooLong("prompt is too long".into())),
+        Step::Reply(text("## Goal\nthe summary")),
+        Step::Reply(text("Done.")),
+        Step::Reply(text("DONE it is written")),
+    ]);
+    let rt = h.runtime(&format!("{SMALL_PROTECT}title:\n  enabled: false\n"), provider.clone());
+    seed(&rt.agent(), 6);
+    rt.slash("/goal write a").await;
+    let outcome = rt.run_turn("write a".into(), EventSink::none()).await.unwrap();
+    assert_eq!(outcome.final_text, "Done.", "{outcome:?}");
+    let check = provider.requests.lock().unwrap()[4].messages[0].text().to_string();
+    assert!(check.contains("- write {\"tag\":\"a\"}"), "{check}");
+}
+
+#[tokio::test]
 async fn goal_waits_on_the_user_and_goes_on_after_the_answer() {
     let h = harness();
     let provider = Scripted::new(vec![

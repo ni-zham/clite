@@ -180,7 +180,7 @@ async fn an_oversized_file_is_refused_with_a_message() {
         }],
         ..MessageEvent::default()
     };
-    h.runner.dispatch(event).await;
+    h.runner.dispatch(event);
     let texts = h.local.wait_for("You said", WAIT).await.unwrap();
     assert!(
         has(&texts, "I could not take that file: document: big.bin (99000000 bytes) is larger than"),
@@ -209,7 +209,7 @@ const DIGITAL_PDF: &[u8] = include_bytes!("../../../clite-agent/tests/fixtures/o
 async fn an_attached_pdf_is_read_before_the_model_sees_the_message() {
     let h = harness().await;
     h.local.add_upload("pdf", DIGITAL_PDF);
-    h.runner.dispatch(pdf_event("faktur.pdf")).await;
+    h.runner.dispatch(pdf_event("faktur.pdf"));
     let texts = h.local.wait_for("INV-2026-0042", WAIT).await.unwrap();
     assert!(has(&texts, "attachment-1-faktur.pdf, page 1 (text in the PDF)"), "{texts:?}");
 }
@@ -218,7 +218,7 @@ async fn an_attached_pdf_is_read_before_the_model_sees_the_message() {
 async fn with_ocr_off_a_pdf_is_left_for_the_file_tools() {
     let h = harness_with("ocr:\n  mode: off\n", LocalAdapter::new(&["alice"])).await;
     h.local.add_upload("pdf", DIGITAL_PDF);
-    h.runner.dispatch(pdf_event("faktur.pdf")).await;
+    h.runner.dispatch(pdf_event("faktur.pdf"));
     let texts = h.local.wait_for("Read it with the file tools", WAIT).await.unwrap();
     assert!(!has(&texts, "INV-2026-0042"), "{texts:?}");
 }

@@ -3,22 +3,26 @@ use super::*;
 #[tokio::test]
 async fn a_message_between_turns_waits_for_no_turn_and_can_be_taken_back() {
     let h = harness();
-    let provider = Scripted::new(vec![]);
-    let agent = h.agent(QUIET, provider, vec![]);
-    assert!(agent.try_begin_turn());
-    assert!(!agent.append_between_turns(Message::assistant("Mau dilanjutkan?")), "a turn is running");
-    assert!(!agent.retract_last_assistant("Mau dilanjutkan?"));
-    agent.end_turn();
-    assert!(agent.messages().is_empty());
+    let rt = h.runtime(QUIET, Scripted::new(vec![Step::Hang]));
+    let (sink, mut rx) = EventSink::channel();
+    let rt2 = rt.clone();
+    let turn = tokio::spawn(async move { rt2.run_turn("hang".into(), sink).await });
+    while !matches!(rx.recv().await, Some(AgentEvent::Delta { .. })) {}
+    assert!(!rt.append_between_turns(Message::assistant("Mau dilanjutkan?")), "a turn is running");
+    assert!(!rt.retract_last_assistant("Mau dilanjutkan?"));
+    rt.interrupt();
+    turn.await.unwrap().unwrap();
 
-    assert!(agent.append_between_turns(Message::assistant("Mau dilanjutkan?")));
+    assert!(!rt.slash("/new").await.is_error);
+    let agent = rt.agent();
+    assert!(rt.append_between_turns(Message::assistant("Mau dilanjutkan?")));
     assert!(agent.session_ready(), "the session is stored before its first turn");
     assert_eq!(agent.messages().last().map(|m| m.text().to_string()).as_deref(), Some("Mau dilanjutkan?"));
-    assert!(!agent.is_busy());
-    assert!(!agent.retract_last_assistant("something else"));
-    assert!(agent.retract_last_assistant("Mau dilanjutkan?"));
+    assert!(!rt.is_busy());
+    assert!(!rt.retract_last_assistant("something else"));
+    assert!(rt.retract_last_assistant("Mau dilanjutkan?"));
     assert!(agent.messages().is_empty());
-    assert!(!agent.retract_last_assistant("Mau dilanjutkan?"), "only once");
+    assert!(!rt.retract_last_assistant("Mau dilanjutkan?"), "only once");
 }
 
 // ── automatic memory consolidation ──────────────────────────────────────────────────────
@@ -61,7 +65,7 @@ async fn a_new_session_and_a_finished_compression_consolidate_memory() {
     let first = wait_for_pass(&h.paths, None).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     seed(&agent, 6);
-    let result = agent.compress_between_turns(None).await;
+    let result = agent.compress_now(None, "manual", &CancellationToken::new()).await;
     assert!(matches!(result, Compression::Changed { .. }), "{result:?}");
     wait_for_pass(&h.paths, Some(&first)).await;
 }
@@ -92,9 +96,8 @@ async fn a_turn_is_written_to_the_durable_journal_before_the_store() {
     let mut setup = h.setup(config(QUIET), source);
     setup.store = Some(journaled.clone());
     let agent = Agent::new(setup, None, route("test"), provider);
-    assert!(agent.try_begin_turn());
-    let report = agent.run_turn(Message::user("say hello to the team"), EventSink::none()).await;
-    agent.end_turn();
+    let report =
+        agent.run_turn(Message::user("say hello to the team"), EventSink::none(), TurnControl::new()).await;
     assert!(report.completed, "{report:?}");
 
     let journal = clite_state::journal::Journal::open(&h.paths.journal_dir(), true).unwrap();

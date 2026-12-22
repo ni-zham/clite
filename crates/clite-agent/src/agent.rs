@@ -12,8 +12,8 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use clite_core::{
@@ -32,6 +32,7 @@ use crate::messages::{self, CUT_OFF_ERROR, internal_user_message, is_internal};
 use crate::prompt::{self, PromptInputs, PromptTiers};
 use crate::store::Store;
 use crate::title;
+use crate::turn::TurnControl;
 
 pub const MAX_EMPTY_RETRIES: u32 = 2;
 pub const MAX_LENGTH_CONTINUATIONS: u32 = 3;
@@ -97,6 +98,18 @@ pub struct TurnReport {
     pub api_calls: u32,
     /// Estimated cost of the turn's priced model calls; None when none was priced.
     pub cost_usd: Option<f64>,
+    /// The tool calls the model made.
+    pub calls: Vec<ToolCall>,
+    /// What the user said to the turn (`Runtime::steer`) when it was already ending: whoever ran
+    /// the turn sends it on as a message of its own.
+    pub unread: Vec<String>,
+}
+
+impl TurnReport {
+    /// A turn that was stopped before the model saw anything.
+    pub fn interrupted() -> TurnReport {
+        TurnReport { interrupted: true, exit_reason: "interrupted".into(), ..Default::default() }
+    }
 }
 
 #[derive(Default)]
@@ -123,7 +136,10 @@ struct AgentState {
     last_prompt_tokens: u64,
     anchor_count: usize,
     compression_count: u32,
+    /// For the next model call (reports of background subagents).
     notes: Vec<String>,
+    /// The mode the model was last told about.
+    told_mode: Option<PermissionMode>,
 }
 
 /// A tool call with its parsed arguments (or why they could not be parsed).
@@ -140,17 +156,15 @@ pub struct Agent {
     tools: Vec<Arc<dyn Tool>>,
     tool_names: HashSet<String>,
     state: Mutex<AgentState>,
-    cancel: Mutex<CancellationToken>,
-    /// A child's turns are cancelled with its parent's.
-    parent_cancel: Option<CancellationToken>,
+    /// Held while the session's row in the store, and what this agent knows of it, change
+    /// together. Taken before `state`.
+    row: Mutex<()>,
     events: Mutex<EventSink>,
     pub session_state: Arc<SessionState>,
     pub memory: Arc<MemoryManager>,
     mode: Mutex<Arc<ModeCell>>,
     reasoning_effort: Mutex<String>,
     max_turns: Option<u32>,
-    running: AtomicBool,
-    compression_lock: tokio::sync::Mutex<()>,
     /// Sees every tool call before and after it runs (an unattended task's effect ledger).
     tool_gate: Mutex<Option<Arc<dyn clite_core::approval::ToolGate>>>,
     iterations_used: AtomicU32,
@@ -172,6 +186,7 @@ struct TurnState {
     interrupted: bool,
     error: Option<String>,
     exit_reason: String,
+    calls: Vec<ToolCall>,
     api_retries: u32,
     compression_attempts: u32,
     empty_retries: u32,
@@ -179,7 +194,16 @@ struct TurnState {
     fallback_index: usize,
     route: Route,
     provider: Arc<dyn Provider>,
+    turn: Arc<TurnControl>,
     cancel: CancellationToken,
+}
+
+impl TurnState {
+    fn stopped(&mut self) -> Flow {
+        self.interrupted = true;
+        self.exit_reason = "interrupted".into();
+        Flow::Break
+    }
 }
 
 enum Flow {
@@ -204,7 +228,7 @@ pub enum Compression {
     Nothing,
     /// The transcript changed under it (undo, another compression): nothing was rewritten.
     Conflict,
-    /// A turn or another compression is running.
+    /// A turn, or something else that changes the conversation, is running.
     Busy,
 }
 
@@ -252,7 +276,7 @@ impl Agent {
         route: Route,
         provider: Arc<dyn Provider>,
     ) -> Arc<Agent> {
-        Self::build(setup, session_id, route, provider, 0, None, None)
+        Self::build(setup, session_id, route, provider, 0, None)
     }
 
     fn build(
@@ -262,7 +286,6 @@ impl Agent {
         provider: Arc<dyn Provider>,
         depth: u32,
         parent_id: Option<String>,
-        parent_cancel: Option<CancellationToken>,
     ) -> Arc<Agent> {
         let session_id = session_id.unwrap_or_else(new_session_id);
         let memory = Arc::new(if depth == 0 && setup.memory.is_some() {
@@ -314,16 +337,13 @@ impl Agent {
                 tools,
                 tool_names,
                 state: Mutex::new(AgentState::default()),
-                cancel: Mutex::new(CancellationToken::new()),
-                parent_cancel,
+                row: Mutex::new(()),
                 events: Mutex::new(EventSink::none()),
                 session_state: Arc::new(SessionState::default()),
                 memory,
                 mode: Mutex::new(Arc::new(ModeCell::default())),
                 reasoning_effort: Mutex::new(reasoning),
                 max_turns,
-                running: AtomicBool::new(false),
-                compression_lock: tokio::sync::Mutex::new(()),
                 tool_gate: Mutex::new(None),
                 iterations_used: AtomicU32::new(0),
                 background: Mutex::new(Vec::new()),
@@ -425,9 +445,6 @@ impl Agent {
     pub fn last_prompt_tokens(&self) -> u64 {
         self.state.lock().unwrap().last_prompt_tokens
     }
-    pub fn is_busy(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
-    }
     /// The permission mode in force (shared with subagents and the UI).
     pub fn mode(&self) -> PermissionMode {
         self.mode.lock().unwrap().get()
@@ -502,46 +519,53 @@ impl Agent {
         self.state.lock().unwrap().system_prompt = Some(built);
     }
 
-    /// Create the session row and build the system prompt, once.
+    fn row(&self) -> MutexGuard<'_, ()> {
+        self.row.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Create the session row and build the system prompt, once. The row exists when this
+    /// returns, whoever made it.
     pub fn ensure_session(&self) {
         self.ensure_prompt();
-        let (first, unstored) = {
-            let mut s = self.state.lock().unwrap();
-            let first = !s.session_ready;
-            s.session_ready = true;
-            (first, std::mem::take(&mut s.unstored))
-        };
-        if first {
-            if let Some(store) = &self.setup.store {
-                let model = self.route().model;
-                if let Err(e) = store.create_session(
-                    &self.session_id,
-                    &self.setup.platform,
-                    &model,
-                    self.parent_id.as_deref(),
-                ) {
-                    tracing::warn!("could not create session {}: {e}", self.session_id);
-                } else if self.depth > 0 {
-                    // A subagent's transcript stays searchable but out of the session list.
-                    if let Err(e) = store.set_hidden(&self.session_id, true) {
-                        tracing::warn!("could not hide subagent session {}: {e}", self.session_id);
-                    }
-                }
+        {
+            let _row = self.row();
+            if self.session_ready() {
+                return;
             }
+            self.create_row();
+            let unstored = {
+                let mut s = self.state.lock().unwrap();
+                s.session_ready = true;
+                std::mem::take(&mut s.unstored)
+            };
             for (usage, cost) in &unstored {
                 self.store_usage(usage, *cost);
             }
-            self.memory.initialize(&self.session_id);
-            crate::ext::fire_detached(
-                &self.setup.paths.home,
-                "on_session_start",
-                vec![
-                    ("session_id", json!(self.session_id)),
-                    ("platform", json!(self.setup.platform)),
-                    ("model", json!(self.route().model)),
-                ],
-            );
-            self.consolidate_memory(crate::consolidation::Trigger::SessionStart);
+        }
+        self.memory.initialize(&self.session_id);
+        crate::ext::fire_detached(
+            &self.setup.paths.home,
+            "on_session_start",
+            vec![
+                ("session_id", json!(self.session_id)),
+                ("platform", json!(self.setup.platform)),
+                ("model", json!(self.route().model)),
+            ],
+        );
+        self.consolidate_memory(crate::consolidation::Trigger::SessionStart);
+    }
+
+    fn create_row(&self) {
+        let Some(store) = &self.setup.store else { return };
+        let model = self.route().model;
+        let parent = self.parent_id.as_deref();
+        if let Err(e) = store.create_session(&self.session_id, &self.setup.platform, &model, parent) {
+            tracing::warn!("could not create session {}: {e}", self.session_id);
+        } else if self.depth > 0 {
+            // A subagent's transcript stays searchable but out of the session list.
+            if let Err(e) = store.set_hidden(&self.session_id, true) {
+                tracing::warn!("could not hide subagent session {}: {e}", self.session_id);
+            }
         }
     }
 
@@ -567,32 +591,23 @@ impl Agent {
         }
     }
 
-    /// Add a message only while no turn runs (`false` otherwise): a message added during a
-    /// turn would land in the middle of it. Used for a conversation the agent starts itself.
-    pub fn append_between_turns(&self, message: Message) -> bool {
-        if !self.try_begin_turn() {
-            return false;
-        }
+    /// Add a message of the agent's own between turns. The caller holds the conversation
+    /// (`Runtime::append_between_turns`): during a turn it would land in the middle of it.
+    pub(crate) fn append_closed(&self, message: Message) {
         self.ensure_session(); // a session that never had a turn is not stored yet
         self.close_open_tool_calls(messages::lost_result());
         self.append_message(message);
-        self.end_turn();
-        true
     }
 
-    /// Take back an assistant message added between turns that could not be delivered: only
-    /// when it is still the last message and no turn runs.
-    pub fn retract_last_assistant(&self, content: &str) -> bool {
-        if !self.try_begin_turn() {
-            return false;
-        }
+    /// Take back an assistant message added between turns that could not be delivered, when it
+    /// is still the last one. The caller holds the conversation.
+    pub(crate) fn retract_last_assistant(&self, content: &str) -> bool {
         let mut messages = self.messages();
         let last = messages.last().is_some_and(|m| m.role == Role::Assistant && m.text() == content);
         if last {
             messages.pop();
             self.replace_messages(messages);
         }
-        self.end_turn();
         last
     }
 
@@ -637,25 +652,43 @@ impl Agent {
     pub fn set_title(&self, title: &str) -> String {
         let title: String = title.trim().chars().take(title::MAX_TITLE_CHARS.max(100)).collect();
         self.ensure_session();
-        self.state.lock().unwrap().title = title.clone();
-        self.state.lock().unwrap().title_requested = true;
-        if let Some(store) = &self.setup.store
-            && let Err(e) = store.set_title(&self.session_id, &title)
+        let _row = self.row();
         {
-            tracing::warn!("could not store the title: {e}");
+            let mut s = self.state.lock().unwrap();
+            s.title = title.clone();
+            s.title_requested = true;
         }
+        self.write_title(&title);
         title
     }
 
-    /// Queue a note for the running turn (delivered after the next tool results).
+    fn write_title(&self, title: &str) {
+        if let Some(store) = &self.setup.store
+            && let Err(e) = store.set_title(&self.session_id, title)
+        {
+            tracing::warn!("could not store the title of {}: {e}", self.session_id);
+        }
+    }
+
+    /// Queue a note for the next model call, of this turn or the next one.
     pub fn queue_note(&self, text: &str) {
         if !text.trim().is_empty() {
             self.state.lock().unwrap().notes.push(text.trim().to_string());
         }
     }
 
-    fn take_notes(&self) -> Vec<String> {
-        std::mem::take(&mut self.state.lock().unwrap().notes)
+    /// What the model has not read yet: finished background work, a switched mode, and what the
+    /// user added.
+    fn take_notes(&self, turn: &TurnControl) -> Vec<String> {
+        let mode = self.mode();
+        let mut s = self.state.lock().unwrap();
+        let mut notes = std::mem::take(&mut s.notes);
+        if self.depth == 0 && s.told_mode.replace(mode).is_some_and(|told| told != mode) {
+            notes.push(format!("[{}]", mode_note(mode)));
+        }
+        drop(s);
+        notes.extend(turn.take_steers().iter().map(|text| messages::steer_note(text)));
+        notes
     }
 
     // ── model ────────────────────────────────────────────────────────────────────────────
@@ -694,24 +727,7 @@ impl Agent {
         compress::estimate_prompt_tokens(&s.messages, &prompt, &tools, s.last_prompt_tokens, s.anchor_count)
     }
 
-    // ── interrupt ────────────────────────────────────────────────────────────────────────
-
-    /// A fresh stop token for the work the runtime does before the turn starts (reading the
-    /// attachments), so `interrupt` reaches it too. The turn itself makes its own.
-    pub(crate) fn preparation_cancel(&self) -> CancellationToken {
-        let cancel = match &self.parent_cancel {
-            Some(parent) => parent.child_token(),
-            None => CancellationToken::new(),
-        };
-        *self.cancel.lock().unwrap() = cancel.clone();
-        cancel
-    }
-
-    /// Stop the running turn, and the background subagents this agent started.
-    pub fn interrupt(&self) {
-        self.cancel.lock().unwrap().cancel();
-        self.stop_background();
-    }
+    // ── background subagents ─────────────────────────────────────────────────────────────
 
     /// Stop the background subagents this agent started (their reports still come back,
     /// marked interrupted).
@@ -721,12 +737,21 @@ impl Agent {
         }
     }
 
-    /// Track a background subagent, so `interrupt` stops it and `wait_for_background` can
-    /// wait for it.
-    pub(crate) fn register_background(&self, token: CancellationToken, task: tokio::task::JoinHandle<()>) {
+    /// Run `work` (a background subagent) on a task that `stop_background` stops and
+    /// `wait_for_background` waits for. `asked_by` is the turn that wants it: one that is being
+    /// stopped starts nothing any more.
+    pub(crate) fn spawn_background(
+        &self,
+        token: CancellationToken,
+        asked_by: &CancellationToken,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
         let mut background = self.background.lock().unwrap();
         background.retain(|(_, task)| !task.is_finished());
-        background.push((token, task));
+        background.push((token.clone(), tokio::spawn(work)));
+        if asked_by.is_cancelled() {
+            token.cancel();
+        }
     }
 
     /// How many background subagents are still running.
@@ -734,11 +759,15 @@ impl Agent {
         self.background.lock().unwrap().iter().filter(|(_, task)| !task.is_finished()).count()
     }
 
-    /// Wait (up to `timeout`) for the background subagents this agent started to finish.
+    /// Wait (up to `timeout`) for the background subagents this agent started to finish. They
+    /// can still be stopped meanwhile.
     pub async fn wait_for_background(&self, timeout: Duration) {
-        let tasks: Vec<tokio::task::JoinHandle<()>> =
-            std::mem::take(&mut *self.background.lock().unwrap()).into_iter().map(|(_, t)| t).collect();
-        let _ = tokio::time::timeout(timeout, futures::future::join_all(tasks)).await;
+        let done = async {
+            while self.background_running() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let _ = tokio::time::timeout(timeout, done).await;
     }
 
     /// Notes queued for the next model call that it has not read yet.
@@ -746,39 +775,20 @@ impl Agent {
         self.state.lock().unwrap().notes.clone()
     }
 
-    pub fn cancel_token(&self) -> CancellationToken {
-        self.cancel.lock().unwrap().clone()
-    }
-
     // ── a turn ───────────────────────────────────────────────────────────────────────────
 
-    /// Run one turn. The caller guarantees one turn at a time (`try_begin_turn`).
-    pub fn try_begin_turn(&self) -> bool {
-        self.running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
-    }
-
-    pub fn end_turn(&self) {
-        self.running.store(false, Ordering::SeqCst);
-    }
-
     /// Run one full turn for `user` (whose text/parts the caller built). Returns how it ended.
-    pub async fn run_turn(&self, user: Message, events: EventSink) -> TurnReport {
-        let report = self.run_turn_inner(user, events).await;
-        // Release the caller's sink so its receiver ends with the turn (a title still being
-        // generated keeps its own clone until it is done).
+    /// The caller sees to it that nothing else changes the conversation meanwhile
+    /// (`Runtime::run_turn_report`); `turn` is how it is stopped and talked to.
+    pub async fn run_turn(&self, user: Message, events: EventSink, turn: Arc<TurnControl>) -> TurnReport {
+        let report = self.run_turn_inner(user, events, turn).await;
+        // Release the caller's sink so its receiver ends with the turn.
         self.set_events(EventSink::none());
         report
     }
 
-    async fn run_turn_inner(&self, user: Message, events: EventSink) -> TurnReport {
-        let cancel = match &self.parent_cancel {
-            Some(parent) => parent.child_token(),
-            None => CancellationToken::new(),
-        };
-        *self.cancel.lock().unwrap() = cancel.clone();
+    async fn run_turn_inner(&self, user: Message, events: EventSink, turn: Arc<TurnControl>) -> TurnReport {
         self.set_events(events);
-        // A /compress started before this turn finishes rewriting history first.
-        drop(self.compression_lock.lock().await);
         self.iterations_used.store(0, Ordering::SeqCst);
         self.ensure_session();
 
@@ -797,8 +807,15 @@ impl Agent {
                 }
             }
         }
-        if self.depth == 0 && self.mode() == PermissionMode::Plan {
-            extra.push(crate::memory::wrap_mode_context(PLAN_MODE_NOTE));
+        if self.depth == 0 {
+            let mode = self.mode();
+            let told = self.state.lock().unwrap().told_mode.replace(mode);
+            if mode == PermissionMode::Plan {
+                extra.push(crate::memory::wrap_mode_context(PLAN_MODE_NOTE));
+            } else if told == Some(PermissionMode::Plan) {
+                // The plan note of an earlier turn is still in the conversation.
+                extra.push(crate::memory::wrap_mode_context(mode_note(mode)));
+            }
         }
         let first_turn = !self.state.lock().unwrap().messages.iter().any(|m| m.role == Role::User);
         extra.extend(
@@ -843,6 +860,7 @@ impl Agent {
             interrupted: false,
             error: None,
             exit_reason: String::new(),
+            calls: Vec::new(),
             api_retries: 0,
             compression_attempts: 0,
             empty_retries: 0,
@@ -850,7 +868,8 @@ impl Agent {
             fallback_index: 0,
             route,
             provider,
-            cancel: cancel.clone(),
+            cancel: turn.cancel().clone(),
+            turn,
         };
 
         loop {
@@ -896,27 +915,29 @@ impl Agent {
 
     async fn begin_iteration(&self, st: &mut TurnState) -> Flow {
         if st.cancel.is_cancelled() {
-            st.interrupted = true;
-            st.exit_reason = "interrupted".into();
-            return Flow::Break;
+            return st.stopped();
         }
-        if let Some(limit) = self.setup.config.get_f64("agent.run_budget_seconds").filter(|v| *v > 0.0)
-            && st.started.elapsed().as_secs_f64() > limit
-        {
-            return self.wrap_up(st, "time budget").await;
-        }
-        if let Some(limit) = self.max_turns.filter(|v| *v > 0)
-            && self.iterations_used.load(Ordering::SeqCst) >= limit
-        {
-            return self.wrap_up(st, "iteration budget").await;
+        if let Some(budget) = self.spent_budget(st) {
+            return self.wrap_up(st, budget).await;
         }
         self.iterations_used.fetch_add(1, Ordering::SeqCst);
         st.iteration += 1;
-        for note in self.take_notes() {
+        for note in self.take_notes(&st.turn) {
             self.append_message(internal_user_message(note));
         }
         self.events().emit(AgentEvent::Step { iteration: st.iteration });
         Flow::Proceed
+    }
+
+    /// The budget of the turn that is used up, if one is.
+    fn spent_budget(&self, st: &TurnState) -> Option<&'static str> {
+        let seconds = self.setup.config.get_f64("agent.run_budget_seconds").filter(|v| *v > 0.0);
+        if seconds.is_some_and(|limit| st.started.elapsed().as_secs_f64() > limit) {
+            return Some("time budget");
+        }
+        let iterations = self.max_turns.filter(|v| *v > 0);
+        let used = self.iterations_used.load(Ordering::SeqCst);
+        iterations.is_some_and(|limit| used >= limit).then_some("iteration budget")
     }
 
     /// The budget is spent: one last call without tools, so the user gets a real status.
@@ -1107,9 +1128,7 @@ impl Agent {
                 }
                 Err(error) => {
                     if matches!(error, ProviderError::Cancelled) || st.cancel.is_cancelled() {
-                        st.interrupted = true;
-                        st.exit_reason = "interrupted".into();
-                        return Flow::Break;
+                        return st.stopped();
                     }
                     tracing::warn!("model call failed: {}", clite_tools::gate::redact(&error.to_string()));
                     let failed = call(vec![
@@ -1127,14 +1146,10 @@ impl Agent {
                     match self.recover(st, &error).await {
                         Recovery::Retry => continue,
                         Recovery::Restart => return Flow::Continue,
+                        Recovery::Fail if st.cancel.is_cancelled() => return st.stopped(),
                         Recovery::Fail => {
-                            if st.cancel.is_cancelled() {
-                                st.interrupted = true;
-                                st.exit_reason = "interrupted".into();
-                            } else {
-                                st.error = Some(user_message_text(&error));
-                                st.exit_reason = "api_error".into();
-                            }
+                            st.error = Some(user_message_text(&error));
+                            st.exit_reason = "api_error".into();
                             return Flow::Break;
                         }
                     }
@@ -1175,7 +1190,7 @@ impl Agent {
                 ),
             );
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs_f64(delay)) => return Recovery::Retry,
+                _ = tokio::time::sleep(clite_core::seconds(delay)) => return Recovery::Retry,
                 _ = st.cancel.cancelled() => return Recovery::Fail,
             }
         }
@@ -1276,17 +1291,16 @@ impl Agent {
                 );
             }
             self.append_and_emit(response.to_assistant_message());
+            st.calls.extend(response.tool_calls.iter().cloned());
             let results = self.run_tool_round(st, &response.tool_calls).await;
             for r in results {
                 self.append_and_emit(r);
             }
-            for notice in self.round_notices() {
-                self.append_message(internal_user_message(notice));
-            }
             if st.cancel.is_cancelled() {
-                st.interrupted = true;
-                st.exit_reason = "interrupted".into();
-                return Flow::Break;
+                return st.stopped(); // what was said meanwhile is kept for the next turn
+            }
+            for notice in self.round_notices(&st.turn) {
+                self.append_message(internal_user_message(notice));
             }
             return Flow::Continue;
         }
@@ -1305,6 +1319,12 @@ impl Agent {
             message.content = Some(text.clone());
         }
         self.append_and_emit(message);
+        if st.turn.steered() && !st.cancel.is_cancelled() && self.spent_budget(st).is_none() {
+            // The user added something while this was being written: that is answered too.
+            st.partial_text.push_str(&text);
+            st.partial_text.push_str("\n\n");
+            return Flow::Continue;
+        }
         st.final_response = Some(format!("{}{}", st.partial_text, text));
         st.completed = true;
         st.exit_reason = "completed".into();
@@ -1313,8 +1333,8 @@ impl Agent {
 
     /// Notes that arrived meanwhile and a warning that the budget is nearly spent follow
     /// the tool results, each as a message of its own.
-    fn round_notices(&self) -> Vec<String> {
-        let mut notices = self.take_notes();
+    fn round_notices(&self, turn: &TurnControl) -> Vec<String> {
+        let mut notices = self.take_notes(turn);
         if let Some(limit) = self.max_turns.filter(|v| *v > 0) {
             let remaining = limit.saturating_sub(self.iterations_used.load(Ordering::SeqCst));
             if remaining <= (limit / 10).max(1) {
@@ -1543,6 +1563,8 @@ impl Agent {
             iterations: st.iteration,
             api_calls: st.api_calls,
             cost_usd: st.cost_usd,
+            calls: st.calls,
+            unread: Vec::new(),
         }
     }
 
@@ -1561,7 +1583,7 @@ impl Agent {
         let user_text = crate::memory::strip_turn_context(user_text);
         let route = self.route();
         if route.api_mode == "mock" || !self.setup.config.get_bool("title.enabled", true) {
-            self.store_title(&title::fallback_title(&user_text));
+            self.title_untitled(&title::fallback_title(&user_text));
             return;
         }
         let Some(agent) = self.weak_self.upgrade() else { return };
@@ -1582,38 +1604,29 @@ impl Agent {
                 Ok(Ok(r)) => title::clean_title(r.content.as_deref().unwrap_or("")),
                 _ => String::new(),
             };
-            let title = if title.is_empty() { title::fallback_title(&user_text) } else { title };
-            // A /title or /new meanwhile wins.
-            if agent.state.lock().unwrap().title.is_empty() {
-                agent.store_title(&title);
-            }
+            agent.title_untitled(&if title.is_empty() { title::fallback_title(&user_text) } else { title });
         });
     }
 
-    fn store_title(&self, title: &str) {
-        self.state.lock().unwrap().title = title.to_string();
-        if let Some(store) = &self.setup.store
-            && let Err(e) = store.set_title(&self.session_id, title)
+    /// Give the session `title` unless it has one: a /title sent meanwhile wins.
+    fn title_untitled(&self, title: &str) {
+        let _row = self.row();
         {
-            tracing::warn!("could not store session title: {e}");
+            let mut s = self.state.lock().unwrap();
+            if !s.title.is_empty() {
+                return;
+            }
+            s.title = title.to_string();
         }
+        self.write_title(title);
         self.events().status(StatusKind::Title, title);
     }
 
     // ── compression ──────────────────────────────────────────────────────────────────────
 
-    /// `/compress`: refuses (`Busy`) while a turn or another compression runs.
-    pub async fn compress_between_turns(&self, focus: Option<&str>) -> Compression {
-        if self.is_busy() {
-            return Compression::Busy;
-        }
-        let Ok(_guard) = self.compression_lock.try_lock() else { return Compression::Busy };
-        let cancel = CancellationToken::new();
-        self.compress_now(focus, "manual", &cancel).await
-    }
-
-    /// Shrink the transcript now. What was appended while the summariser ran is kept after
-    /// the compressed history; when the transcript was rewritten meanwhile, nothing changes.
+    /// Shrink the transcript now (between turns: `Runtime::compress`). What was appended while
+    /// the summariser ran is kept after the compressed history; when the transcript was
+    /// rewritten meanwhile, nothing changes.
     pub async fn compress_now(
         &self,
         focus: Option<&str>,
@@ -1732,29 +1745,20 @@ impl Agent {
 
     // ── delegation ───────────────────────────────────────────────────────────────────────
 
-    /// A child agent: own history, depth + 1, restricted tools, cancelled with this one.
+    /// A child agent: own history, depth + 1, restricted tools.
     pub(crate) fn spawn_child(
         &self,
         route: Route,
         provider: Arc<dyn Provider>,
         tools: Vec<Arc<dyn Tool>>,
         max_iterations: u32,
-        cancel: CancellationToken,
     ) -> Arc<Agent> {
         let mut setup = self.setup.clone();
         setup.tools = tools;
         setup.agent_tools = false;
         setup.memory = None;
         setup.max_turns = Some(max_iterations);
-        let child = Self::build(
-            setup,
-            None,
-            route,
-            provider,
-            self.depth + 1,
-            Some(self.session_id.clone()),
-            Some(cancel),
-        );
+        let child = Self::build(setup, None, route, provider, self.depth + 1, Some(self.session_id.clone()));
         child.set_mode_cell(self.mode_cell());
         // A subagent's edits belong to the parent's checkpoint turn.
         if let Some(turn) = self.session_state.get(clite_tools::checkpoints::STATE_KEY) {
@@ -1769,6 +1773,23 @@ pub const PLAN_MODE_NOTE: &str = "Plan mode is on. Do not change anything: no fi
 that write, install, delete or push. Read and investigate as much as you need, then answer with a \
 concrete step-by-step plan for the user to approve. The user switches the mode when they want the \
 plan carried out.";
+
+/// What the model reads when the user switched the mode.
+fn mode_note(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Plan => PLAN_MODE_NOTE,
+        PermissionMode::Normal => {
+            "The user switched to normal mode: changes are allowed again; risky ones are asked about."
+        }
+        PermissionMode::AcceptEdits => {
+            "The user switched to accept-edits mode: file edits in the workspace go ahead without asking."
+        }
+        PermissionMode::Auto => {
+            "The user switched to auto mode: a reviewer decides on risky actions instead of asking the user."
+        }
+        PermissionMode::Bypass => "The user switched to bypass mode: nothing is asked.",
+    }
+}
 
 /// The tools plan mode keeps: those that only read, plus the ones that plan (todo), ask
 /// (clarify), hand reading work to subagents (which inherit plan mode), the terminal, whose

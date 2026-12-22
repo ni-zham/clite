@@ -1,8 +1,9 @@
 //! The OpenAI-compatible chat completions API (port of `server/openai_api.py`), on only with
 //! `server.openai_api_enabled: true` and behind the same token as the rest of `/api`.
 //!
-//! Each request runs one agent turn. `X-Clite-Session-Id` or the body's `user` keeps a
-//! conversation going across requests; without either every request starts a fresh session.
+//! Each request runs one agent turn ([`crate::calls`]). `X-Clite-Session-Id` or the body's
+//! `user` keeps a conversation going across requests, one after the other; without either every
+//! request starts a fresh session. A client that hangs up stops its turn.
 //! A client's system message is treated as client-supplied context, never as this agent's
 //! system prompt. Nobody is there to answer an approval, so commands that need one are denied.
 
@@ -14,13 +15,12 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
-use clite_agent::agent::TurnReport;
-use clite_core::approval::DenyAll;
+use clite_agent::TurnReport;
+use clite_core::events::with_events;
 use clite_core::{AgentEvent, EventSink};
-use clite_rpc::hub::SessionSpec;
-use clite_state::SessionDb;
 
 use crate::app::AppState;
+use crate::calls::Call;
 
 fn error(message: &str, status: StatusCode) -> Response {
     (status, axum::Json(json!({"error": {"message": message, "type": "invalid_request_error"}})))
@@ -87,30 +87,6 @@ pub async fn models(State(state): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
-/// Run one turn for the API, continuing the conversation `key` names when there is one.
-pub async fn run_prompt(
-    state: &AppState,
-    prompt: String,
-    model: Option<String>,
-    key: Option<String>,
-    events: EventSink,
-) -> anyhow::Result<TurnReport> {
-    let db = SessionDb::open(&state.paths.state_db()).ok();
-    let meta_key = key.as_ref().map(|k| format!("api_session:{k}"));
-    let resume = match (&db, &meta_key) {
-        (Some(db), Some(meta)) => {
-            db.get_meta(meta).ok().flatten().filter(|id| db.session_exists(id).unwrap_or(false))
-        }
-        _ => None,
-    };
-    let spec = SessionSpec { platform: "api".into(), model, resume, ..SessionSpec::default() };
-    let runtime = state.hub.factory.create(&spec, Arc::new(DenyAll)).await?;
-    if let (Some(db), Some(meta)) = (&db, &meta_key) {
-        let _ = db.set_meta(meta, &runtime.session_id());
-    }
-    runtime.run_turn_report(prompt, events).await
-}
-
 fn chunk(id: &str, created: i64, model: &str, delta: Value, finish: Option<&str>) -> Bytes {
     let body = json!({
         "id": id,
@@ -141,61 +117,46 @@ pub async fn chat_completions(
     let key = session_key(&headers, &body);
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let created = chrono::Utc::now().timestamp();
-    let chosen = (!asked.is_empty()).then_some(asked);
+    let call = Call { prompt, model: (!asked.is_empty()).then_some(asked), conversation: key };
 
     if !body.get("stream").and_then(Value::as_bool).unwrap_or(false) {
-        return match run_prompt(&state, prompt, chosen, key, EventSink::none()).await {
-            Ok(report) if report.error.is_none() => axum::Json(json!({
+        // A client that goes away drops this, which stops the turn.
+        return match answer(state.calls.start(&state, call, EventSink::none()).finish().await) {
+            Some(text) => axum::Json(json!({
                 "id": id,
                 "object": "chat.completion",
                 "created": created,
                 "model": model,
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": report.final_text}, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
             }))
             .into_response(),
-            Ok(report) => {
-                tracing::warn!("completion failed: {}", report.error.unwrap_or_default());
-                server_error()
-            }
-            Err(e) => {
-                // The details stay in the log: they may name a provider or a key.
-                tracing::warn!("completion failed: {e:#}");
-                server_error()
-            }
+            None => server_error(),
         };
     }
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
-    let first = chunk(&id, created, &model, json!({"role": "assistant"}), None);
-    let _ = tx.send(first);
+    let (sink, mut events) = EventSink::channel();
+    let running = state.calls.start(&state, call, sink);
     tokio::spawn(async move {
-        let (sink, mut events) = EventSink::channel();
-        let forward = {
-            let (tx, id, model) = (tx.clone(), id.clone(), model.clone());
-            tokio::spawn(async move {
-                while let Some(event) = events.recv().await {
-                    if let AgentEvent::Delta { text } = event {
-                        let _ = tx.send(chunk(&id, created, &model, json!({"content": text}), None));
-                    }
-                }
-            })
+        let say = |bytes| {
+            let _ = tx.send(bytes);
         };
-        let outcome = run_prompt(&state, prompt, chosen, key, sink).await;
-        let _ = forward.await;
-        let failed = match outcome {
-            Ok(report) => report.error.is_some(),
-            Err(e) => {
-                tracing::warn!("streamed completion failed: {e:#}");
-                true
+        say(chunk(&id, created, &model, json!({"role": "assistant"}), None));
+        let hand_on = |event| {
+            if let AgentEvent::Delta { text } = event {
+                say(chunk(&id, created, &model, json!({"content": text}), None));
             }
         };
-        if failed {
-            let error = json!({"error": {"message": "The agent could not complete the request.", "type": "server_error"}});
-            let _ = tx.send(Bytes::from(format!("data: {error}\n\n")));
-        } else {
-            let _ = tx.send(chunk(&id, created, &model, json!({}), Some("stop")));
+        let outcome = tokio::select! {
+            outcome = with_events(running.finish(), &mut events, hand_on) => outcome,
+            // The client went away; the turn stops as it is dropped here.
+            _ = tx.closed() => return,
+        };
+        match answer(outcome) {
+            Some(_) => say(chunk(&id, created, &model, json!({}), Some("stop"))),
+            None => say(Bytes::from(format!("data: {}\n\n", failure()))),
         }
-        let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n"));
+        say(Bytes::from_static(b"data: [DONE]\n\n"));
     });
     let stream = futures::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|bytes| (Ok::<Bytes, std::io::Error>(bytes), rx))
@@ -207,10 +168,23 @@ pub async fn chat_completions(
         .into_response()
 }
 
+/// The answer of a turn that ended well. Why another did not stays in the log: it may name a
+/// provider or a key.
+fn answer(outcome: anyhow::Result<TurnReport>) -> Option<String> {
+    let why = match outcome {
+        Ok(TurnReport { error: Some(error), .. }) => error,
+        Ok(report) if report.interrupted => "it was stopped".into(),
+        Ok(report) => return Some(report.final_text),
+        Err(e) => format!("{e:#}"),
+    };
+    tracing::warn!("completion failed: {why}");
+    None
+}
+
+fn failure() -> Value {
+    json!({"error": {"message": "The agent could not complete the request.", "type": "server_error"}})
+}
+
 fn server_error() -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        axum::Json(json!({"error": {"message": "The agent could not complete the request.", "type": "server_error"}})),
-    )
-        .into_response()
+    (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(failure())).into_response()
 }

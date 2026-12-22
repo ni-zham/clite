@@ -172,9 +172,12 @@ pub fn above_composer(app: &App, w: usize, theme: &Theme) -> Vec<WLine> {
     if !cands.is_empty() {
         rows.extend(popup_rows(&app.catalog, &cands, app.popup_selected, w, theme));
     }
-    if !app.queue.is_empty() && app.dialogs.is_empty() && app.picker.is_none() {
-        let n = app.queue.len();
-        let next = sanitize(app.queue.front().map(String::as_str).unwrap_or("")).replace('\n', " ");
+    if let Some(next) = app.waiting().next()
+        && app.dialogs.is_empty()
+        && app.picker.is_none()
+    {
+        let n = app.waiting().count();
+        let next = sanitize(next).replace('\n', " ");
         rows.push(clip(
             vec![
                 Seg::new(

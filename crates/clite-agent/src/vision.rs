@@ -91,8 +91,7 @@ impl Tool for AgentVisionTool {
         if let Err(reason) = clite_tools::gate::check_file_read(&path, ctx) {
             return tool_error(format!("Refused to read {}: {reason}.", path.display()));
         }
-        let max_bytes = ctx.config.get_u64("attachments.max_bytes").filter(|m| *m > 0).unwrap_or(5_000_000);
-        let part = match image_part(&path, max_bytes) {
+        let part = match image_part(&path, ctx.config.attachment_limits().bytes) {
             Ok(part) => part,
             Err(e) => return tool_error(format!("{e:#}")),
         };

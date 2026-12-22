@@ -32,19 +32,21 @@ where
     });
     server.announce();
     let mut lines = BufReader::new(input).lines();
+    let stop = clite_core::process::stop_requested();
+    tokio::pin!(stop);
     loop {
         tokio::select! {
             line = lines.next_line() => match line {
                 Ok(Some(line)) => server.handle_line(&line),
                 _ => break,
             },
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut stop => break,
         }
     }
     server.wait_idle(Duration::from_secs(2)).await;
     server.close();
-    // A stdio client does not come back: there is no one to adopt a held session.
-    hub.detached.close_all();
+    // A stdio client does not come back: there is no one to hold a session for.
+    hub.shut_down().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     Ok(())
 }

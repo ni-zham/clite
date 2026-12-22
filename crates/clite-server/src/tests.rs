@@ -30,6 +30,14 @@ struct Harness {
 }
 
 fn harness_with(extra_config: &str, dashboard: Option<std::path::PathBuf>) -> Harness {
+    harness_pinging(extra_config, dashboard, None)
+}
+
+fn harness_pinging(
+    extra_config: &str,
+    dashboard: Option<std::path::PathBuf>,
+    ping_every: Option<Duration>,
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -46,6 +54,7 @@ fn harness_with(extra_config: &str, dashboard: Option<std::path::PathBuf>) -> Ha
             dashboard_dir: dashboard,
             throttle: Some(Arc::new(TokenThrottle::new(3, 60.0, 0.0))),
             plugin_origin: String::new(),
+            ping_every,
         },
     )
     .unwrap();
@@ -351,6 +360,7 @@ fn harness_with_home(old: Harness) -> Harness {
         dashboard_dir: None,
         throttle: None,
         plugin_origin: String::new(),
+        ping_every: None,
     };
     let state = crate::app::state(hub, options).unwrap();
     Harness { state, ..old }
@@ -529,6 +539,103 @@ async fn chat_completions_stream_as_server_sent_events() {
     assert!(streamed.contains("stream me"), "{streamed}");
 }
 
+fn completion(prompt: &str, user: &str) -> String {
+    json!({"messages": [{"role": "user", "content": prompt}], "user": user}).to_string()
+}
+
+/// The messages of the only session there is.
+fn stored(h: &Harness) -> Vec<clite_core::Message> {
+    let db = clite_state::SessionDb::open(&h.state.paths.state_db()).unwrap();
+    let sessions = db.list_sessions(50, true).unwrap();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    db.load_messages(&sessions[0].id).unwrap()
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("never: {what}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_of_one_conversation_follow_each_other() {
+    let h = harness_with("server:\n  openai_api_enabled: true\n", None);
+    let auth = format!("Bearer {TOKEN}");
+    let headers = [("authorization", auth.as_str())];
+    let calls = (0..6)
+        .map(|n| h.post("/v1/chat/completions", &headers, completion(&format!("question {n}"), "alice")));
+    for (n, (status, body)) in futures::future::join_all(calls).await.into_iter().enumerate() {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = body["choices"][0]["message"]["content"].as_str().unwrap();
+        assert!(text.contains(&format!("question {n}")), "each gets the answer to its own: {text}");
+    }
+    let roles: Vec<_> =
+        stored(&h).iter().map(|m| m.role).filter(|r| *r != clite_core::Role::System).collect();
+    assert_eq!(roles.len(), 12);
+    let pairs: Vec<_> = roles.chunks(2).map(|pair| (pair[0], pair[1])).collect();
+    assert!(pairs.iter().all(|p| *p == (clite_core::Role::User, clite_core::Role::Assistant)), "{roles:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_hangs_up_stops_its_turn() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for stream in [false, true] {
+        let h = harness_with("server:\n  openai_api_enabled: true\n", None);
+        let addr = h.listen().await;
+        let mut body: Value = serde_json::from_str(&completion("!sleep 30", "bob")).unwrap();
+        body["stream"] = json!(stream);
+        let body = body.to_string();
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {TOKEN}\r\n\
+             content-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        if stream {
+            let mut some = [0; 200];
+            client.read_exact(&mut some).await.unwrap();
+        }
+        until("the turn began", || {
+            h.state.paths.state_db().exists()
+                && clite_state::SessionDb::open(&h.state.paths.state_db())
+                    .and_then(|db| db.list_sessions(5, true))
+                    .is_ok_and(|s| s.iter().any(|s| s.message_count > 0))
+        })
+        .await;
+        drop(client);
+        let auth = format!("Bearer {TOKEN}");
+        let headers = [("authorization", auth.as_str())];
+        let next = h.post("/v1/chat/completions", &headers, completion("still there?", "bob"));
+        // The conversation is free again long before the thirty seconds are over.
+        let (status, body) = tokio::time::timeout(Duration::from_secs(10), next).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(stored(&h).iter().any(|m| m.text().contains("!sleep 30")), "what was asked is kept");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_stops_ends_the_turns_of_requests() {
+    let h = harness_with("server:\n  openai_api_enabled: true\n", None);
+    let auth = format!("Bearer {TOKEN}");
+    let headers = [("authorization", auth.as_str())];
+    let asked = h.post("/v1/chat/completions", &headers, completion("!sleep 30", "carol"));
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let began = std::time::Instant::now();
+        h.state.calls.shut_down().await;
+        began.elapsed()
+    };
+    let ((status, _), took) = tokio::join!(asked, stop);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(took < Duration::from_secs(8), "{took:?}");
+}
+
 #[tokio::test]
 async fn request_bodies_over_the_cap_are_refused() {
     let h = harness_with("server:\n  openai_api_enabled: true\n  max_message_bytes: 100\n", None);
@@ -621,6 +728,79 @@ async fn telegram_updates_reach_the_gateway_running_here() {
     assert_eq!(seen.len(), 3);
     assert_eq!(seen[0], ("telegram".into(), update.into(), Some("right".into())));
     assert_eq!(seen[2].2, None, "no header reaches the adapter as no secret");
+}
+
+#[tokio::test]
+async fn a_webhooks_answer_is_sent_on_in_order() {
+    let _one_at_a_time = ACTIVE_GATEWAY.lock().await;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Chat(Mutex<Vec<(String, String, String)>>);
+    #[async_trait::async_trait]
+    impl clite_core::messaging::MessageGateway for Chat {
+        async fn send_to(&self, _: &str, _: &str, _: Option<&Value>) -> Result<String, String> {
+            Err("the operator chose the chat, not the agent".into())
+        }
+        async fn send_file_to(&self, _: &str, _: &str, _: &str, _: Option<&Value>) -> Result<String, String> {
+            Err("not here".into())
+        }
+        async fn deliver_job(
+            &self,
+            target: &str,
+            _: Option<&Value>,
+            label: &str,
+            text: &str,
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().push((target.into(), label.into(), text.into()));
+            Ok(())
+        }
+    }
+
+    let h = harness_with(
+        "server:\n  webhooks_enabled: true\nwebhooks:\n  deploy:\n    prompt: Summarise.\n    deliver: telegram:42\n",
+        None,
+    );
+    std::fs::write(h.home.join(".env"), format!("{}=s3cret\n", webhook_secret_name("deploy"))).unwrap();
+    let chat = Arc::new(Chat::default());
+    clite_core::messaging::set_active(Some(chat.clone()));
+    let auth = format!("Bearer {TOKEN}");
+    for n in 0..5 {
+        let body = format!(r#"{{"build":{n}}}"#);
+        let signed = signature("s3cret", body.as_bytes());
+        let headers = [("authorization", auth.as_str()), ("x-clite-signature", signed.as_str())];
+        assert_eq!(h.post("/api/webhooks/deploy", &headers, body).await.0, StatusCode::ACCEPTED);
+    }
+    until("all answers came", || chat.0.lock().unwrap().len() == 5).await;
+    clite_core::messaging::set_active(None);
+    for (n, (target, label, text)) in chat.0.lock().unwrap().iter().enumerate() {
+        assert_eq!((target.as_str(), label.as_str()), ("telegram:42", "deploy"));
+        assert!(text.contains(&format!(r#"{{"build":{n}}}"#)), "{n}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_socket_whose_client_is_gone_is_given_up() {
+    let h = harness_pinging("", None, Some(Duration::from_millis(100)));
+    let addr = h.listen().await;
+    let connect = || async {
+        let mut request = format!("ws://{addr}/api/ws").into_client_request().unwrap();
+        request.headers_mut().insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+        tokio_tungstenite::connect_async(request).await.unwrap().0
+    };
+    // This one only answers the pings, as any client does while it is idle.
+    let mut idle = connect().await;
+    let idle = tokio::spawn(async move {
+        let listen = async { while let Some(Ok(_)) = idle.next().await {} };
+        tokio::time::timeout(Duration::from_millis(1200), listen).await.is_err()
+    });
+    // This one's network went away: it neither answers nor closes.
+    let gone = connect().await;
+    let audit = h.state.audit.path().unwrap().clone();
+    let ended = || std::fs::read_to_string(&audit).unwrap_or_default().matches("disconnected").count();
+    until("the dead one is dropped", || ended() == 1).await;
+    assert!(idle.await.unwrap(), "the idle one stays connected");
+    drop(gone);
 }
 
 /// WhatsApp end to end: the server's route, a real gateway runner with the WhatsApp adapter,
@@ -952,6 +1132,7 @@ async fn loaded_plugins_list_their_pages_with_the_page_origin() {
         dashboard_dir: None,
         throttle: None,
         plugin_origin: "http://127.0.0.1:9999".into(),
+        ping_every: None,
     };
     let with_origin = Harness { state: crate::app::state(hub, options).unwrap(), ..h };
     let (_, body) = with_origin.get("/api/plugin-pages", Some(TOKEN)).await;

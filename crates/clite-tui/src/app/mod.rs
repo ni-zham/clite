@@ -131,6 +131,10 @@ pub enum AppInput {
         question: String,
         choices: Vec<ClarifyChoice>,
     },
+    /// Nobody waits for the answer to question `id` any more.
+    Withdrawn {
+        id: u64,
+    },
     Models {
         current: String,
         models: Vec<String>,
@@ -212,6 +216,10 @@ pub struct App {
     /// Id of the newest turn; events of older ones are dropped.
     pub turn_id: u64,
     pub queue: VecDeque<String>,
+    /// Commands under way that change the conversation (or the model it goes to).
+    pub changing: usize,
+    /// What was typed behind such a command: it follows in the same order when that is done.
+    pub held: VecDeque<String>,
     /// What the running (or last) turn was asked.
     pub current_text: String,
     pub dialogs: VecDeque<Dialog>,
@@ -257,6 +265,8 @@ impl App {
             turn: None,
             turn_id: 0,
             queue: VecDeque::new(),
+            changing: 0,
+            held: VecDeque::new(),
             current_text: String::new(),
             dialogs: VecDeque::new(),
             picker: None,
@@ -394,6 +404,7 @@ impl App {
                 let card = ClarifyCard::new(id, question, choices, now);
                 self.push_dialog(Dialog::Clarify(card));
             }
+            AppInput::Withdrawn { id } => self.withdraw(id),
             AppInput::Models { current, models } => self.open_model_picker(current, models),
             AppInput::Sessions(sessions) => self.open_session_picker(sessions),
             AppInput::Todos(todos) => {
@@ -418,13 +429,25 @@ impl App {
         self.dialogs.pop_front();
         self.clarify_rows.clear();
         // The next card's guard starts when it is shown, not when it was asked.
-        let now = self.now;
         if let Some(next) = self.dialogs.front_mut() {
-            match next {
-                Dialog::Approval(c) => c.opened = now,
-                Dialog::Clarify(c) => c.opened = now,
-            }
+            next.open(self.now);
         }
+    }
+
+    /// Take away a question nobody waits for any more: an answer would do nothing.
+    fn withdraw(&mut self, id: u64) {
+        match self.dialogs.iter().position(|d| d.id() == id) {
+            Some(0) => self.pop_dialog(),
+            Some(at) => drop(self.dialogs.remove(at)),
+            None => return,
+        }
+        self.flash("A question went unanswered for too long and is gone", Level::Warn);
+    }
+
+    /// What waits, in the order it comes: first what follows the running turn, then what was
+    /// typed behind a command.
+    pub fn waiting(&self) -> impl Iterator<Item = &str> {
+        self.queue.iter().chain(&self.held).map(String::as_str)
     }
 
     fn set_info(&mut self, info: RuntimeInfo) {
@@ -503,7 +526,7 @@ impl App {
             }
             _ if key.is_ctrl('l') => fx.push(Effect::Redraw),
             _ if key.is_ctrl('x') => {
-                if let Some(dropped) = self.queue.pop_front() {
+                if let Some(dropped) = self.queue.pop_front().or_else(|| self.held.pop_front()) {
                     self.flash(
                         format!("Removed from the queue: {}", crate::text::truncate(&dropped, 40)),
                         Level::Info,
@@ -511,9 +534,10 @@ impl App {
                 }
             }
             _ if key.is_ctrl('q') => {
-                if !self.queue.is_empty() {
-                    let n = self.queue.len();
+                let n = self.waiting().count();
+                if n > 0 {
                     self.queue.clear();
+                    self.held.clear();
                     self.flash(
                         format!("Cleared {n} queued message{}", if n == 1 { "" } else { "s" }),
                         Level::Info,
@@ -827,11 +851,21 @@ impl App {
     /// Submit what the user wrote: a command, or a message (queued while a turn runs).
     pub fn submit(&mut self, text: String, fx: &mut Vec<Effect>) {
         self.scroll = Scroll::Follow;
-        if let Some((name, args)) = parse_command(&text) {
-            self.command(&name, &args, text.trim().to_string(), fx);
+        let command = parse_command(&text);
+        if self.changing > 0 && !command.as_ref().is_some_and(|(name, _)| self.runs_beside(name)) {
+            // It is meant for the conversation as the command leaves it.
+            self.held.push_back(text);
             return;
         }
-        self.send_message(text, fx);
+        match command {
+            Some((name, args)) => self.command(&name, &args, text.trim().to_string(), fx),
+            None => self.send_message(text, fx),
+        }
+    }
+
+    /// Whether a command may run at any time, beside a turn or another command.
+    fn runs_beside(&self, name: &str) -> bool {
+        self.entry(name).is_some_and(|e| e.busy_allowed)
     }
 
     fn send_message(&mut self, text: String, fx: &mut Vec<Effect>) {
@@ -882,8 +916,7 @@ impl App {
     /// the runtime, which also refuses, in a plain sentence, what may not run during a turn.
     fn command(&mut self, name: &str, args: &str, line: String, fx: &mut Vec<Effect>) {
         let canonical = self.entry(name).map(|e| e.name.clone()).unwrap_or_else(|| name.to_string());
-        let busy_allowed = self.entry(name).is_some_and(|e| e.busy_allowed);
-        let may_run = !self.busy() || busy_allowed;
+        let may_run = !self.busy() || self.runs_beside(name);
         match canonical.as_str() {
             "help" if args.is_empty() => self.show_help = true,
             "quit" => fx.push(Effect::Quit(0)),
@@ -906,7 +939,12 @@ impl App {
 
     fn run_slash(&mut self, line: String, fx: &mut Vec<Effect>) {
         self.slash_pending += 1;
+        self.changing += usize::from(self.changes(&line));
         fx.push(Effect::Slash(line));
+    }
+
+    fn changes(&self, line: &str) -> bool {
+        !parse_command(line).is_some_and(|(name, _)| self.runs_beside(&name))
     }
 
     fn copy_last(&mut self, fx: &mut Vec<Effect>) {
@@ -1010,6 +1048,8 @@ impl App {
             Ok(o) => {
                 self.transcript.end_turn(&o.final_text, o.interrupted, o.error.as_deref());
                 self.last_usage = if turn.usage == Usage::default() { o.usage } else { turn.usage };
+                // It came too late for the turn, so it is what the user says next.
+                o.unread.into_iter().rev().for_each(|text| self.queue.push_front(text));
             }
             Err(e) => {
                 self.transcript.end_turn("", false, Some(&e));
@@ -1019,7 +1059,15 @@ impl App {
         self.last_latency = Some(self.now.duration_since(turn.started));
         self.last_ttft = turn.first_token.map(|t| t.duration_since(turn.started));
         fx.push(Effect::RefreshInfo);
-        if let Some(next) = self.queue.pop_front() {
+        self.next_turn(fx);
+    }
+
+    /// Run the message that waits next, unless something else is under way.
+    fn next_turn(&mut self, fx: &mut Vec<Effect>) {
+        if !self.busy()
+            && self.changing == 0
+            && let Some(next) = self.queue.pop_front()
+        {
             self.start_turn(next, fx);
         }
     }
@@ -1032,6 +1080,24 @@ impl App {
         fx: &mut Vec<Effect>,
     ) {
         self.slash_pending = self.slash_pending.saturating_sub(1);
+        self.changing = self.changing.saturating_sub(usize::from(self.changes(line)));
+        self.apply_slash(line, result, history, fx);
+        if self.changing == 0 {
+            self.next_turn(fx);
+            // Another command among them holds back again what is behind it.
+            for text in std::mem::take(&mut self.held) {
+                self.submit(text, fx);
+            }
+        }
+    }
+
+    fn apply_slash(
+        &mut self,
+        line: &str,
+        result: SlashResult,
+        history: Option<Vec<Message>>,
+        fx: &mut Vec<Effect>,
+    ) {
         fx.push(Effect::RefreshInfo);
         let name = parse_command(line).map(|(n, _)| n).unwrap_or_default();
         let name = self.entry(&name).map(|e| e.name.clone()).unwrap_or(name);
@@ -1086,11 +1152,8 @@ impl App {
             }
             Some(SlashAction::Stop) => self.interrupt(fx),
             Some(SlashAction::Queue(t)) => {
-                if self.busy() {
-                    self.queue.push_back(t);
-                } else {
-                    self.start_turn(t, fx);
-                }
+                self.queue.push_back(t);
+                self.next_turn(fx);
             }
             Some(SlashAction::Clear) => {
                 self.transcript.clear();

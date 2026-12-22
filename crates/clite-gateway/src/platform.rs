@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use clite_core::Config;
@@ -125,6 +126,55 @@ pub trait Platform: Send + Sync {
     }
 }
 
+/// How long [`send_patiently`] tries.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+/// Send a message that must not get lost: while the platform asks to wait or cannot be reached,
+/// it is tried again.
+pub(crate) async fn send_patiently(
+    adapter: &dyn Platform,
+    chat_id: &str,
+    text: &str,
+    options: SendOptions,
+) -> SendResult {
+    let started = Instant::now();
+    loop {
+        let sent = adapter.send(chat_id, text, options.clone()).await;
+        let Some(wait) = sent.retry_after.filter(|_| !sent.success) else { return sent };
+        if started.elapsed() + wait > PATIENCE {
+            return sent;
+        }
+        let why = sent.error.unwrap_or_default();
+        tracing::info!("send to {}:{chat_id} again in {wait:?}: {why}", adapter.name());
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// How long an adapter waits before it connects again: longer each time, until a connection
+/// holds for a while.
+pub struct Backoff(Duration);
+
+impl Backoff {
+    const FIRST: Duration = Duration::from_secs(1);
+    const LONGEST: Duration = Duration::from_secs(60);
+
+    /// The wait after a connection that lasted this long.
+    pub fn after(&mut self, lasted: Duration) -> Duration {
+        if lasted >= Self::LONGEST {
+            self.0 = Self::FIRST;
+        }
+        let wait = self.0;
+        self.0 = (wait * 2).min(Self::LONGEST);
+        wait
+    }
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Backoff(Self::FIRST)
+    }
+}
+
 /// `allowed_users` of a platform section, as text.
 pub fn allowed_users_of(section: &serde_json::Value) -> HashSet<String> {
     section
@@ -132,4 +182,19 @@ pub fn allowed_users_of(section: &serde_json::Value) -> HashSet<String> {
         .and_then(serde_json::Value::as_array)
         .map(|users| users.iter().map(crate::store::value_text).filter(|u| !u.is_empty()).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wait_grows_until_a_connection_holds() {
+        let mut backoff = Backoff::default();
+        let short = Duration::from_secs(3);
+        let waits: Vec<u64> = (0..8).map(|_| backoff.after(short).as_secs()).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(backoff.after(Duration::from_secs(3600)).as_secs(), 1);
+        assert_eq!(backoff.after(short).as_secs(), 2);
+    }
 }

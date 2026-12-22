@@ -106,11 +106,8 @@ impl AgentRunner {
         // agent_task calls from this session queue children of the task it runs.
         let _registered = TaskSession::register(&session_id, request.task_id.as_deref());
         let (events, mut rx) = EventSink::channel();
-        let turn = {
-            let runtime = runtime.clone();
-            let prompt = request.prompt.clone();
-            tokio::spawn(async move { runtime.run_turn(prompt, events).await })
-        };
+        // Begun here, so that a stop finds it however early it comes.
+        let turn = tokio::spawn(runtime.begin_turn()?.run(request.prompt.clone(), events));
         tokio::pin!(turn);
         let timeout = request.inactivity_timeout;
         let mut last = Instant::now();
@@ -162,7 +159,7 @@ impl AgentRunner {
         while let Ok(event) = rx.try_recv() {
             record(&mut tools, &Some(event));
         }
-        let outcome = outcome??;
+        let outcome = outcome?;
         let cost = clite_providers::pricing::estimate_cost(
             &self.paths,
             &config,
@@ -467,7 +464,7 @@ pub async fn command(
         CronCommand::Daemon { interval } => {
             let mut scheduler =
                 Scheduler::new(paths.clone(), Arc::new(AgentRunner::new(paths, global)), None);
-            scheduler.interval = Duration::from_secs_f64(interval.max(1.0));
+            scheduler.interval = clite_core::seconds(interval.max(1.0));
             println!("Cron scheduler running (checking every {interval:.0}s). Ctrl+C to stop.");
             let stop = CancellationToken::new();
             crate::gateway::stop_on_signal(stop.clone());

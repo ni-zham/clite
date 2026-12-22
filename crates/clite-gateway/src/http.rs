@@ -1,7 +1,50 @@
-//! HTTP pieces the adapters share: a multipart body, a size-capped download, and which host a
-//! platform's file links may point at.
+//! HTTP pieces the adapters share: a multipart body, a size-capped download, which host a
+//! platform's file links may point at, and why a call failed.
+
+use std::time::Duration;
 
 use futures::StreamExt;
+
+use crate::event::SendResult;
+
+/// When to try again after no connection came about.
+pub const UNREACHABLE_WAIT: Duration = Duration::from_secs(5);
+
+/// Why a call to a platform's API failed.
+#[derive(Debug, Clone)]
+pub struct CallFailed {
+    pub why: String,
+    /// See [`SendResult::retry_after`].
+    pub retry_after: Option<Duration>,
+}
+
+impl CallFailed {
+    /// The request did not get an answer; `why` says so without secrets. Only when there was no
+    /// connection at all is it certain that the platform did not get it.
+    pub fn network(error: &reqwest::Error, why: String) -> Self {
+        CallFailed { why, retry_after: error.is_connect().then_some(UNREACHABLE_WAIT) }
+    }
+}
+
+impl From<String> for CallFailed {
+    fn from(why: String) -> Self {
+        CallFailed { why, retry_after: None }
+    }
+}
+
+impl std::fmt::Display for CallFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for CallFailed {}
+
+impl From<CallFailed> for SendResult {
+    fn from(failed: CallFailed) -> Self {
+        SendResult { retry_after: failed.retry_after, ..SendResult::failed(failed.why) }
+    }
+}
 
 /// A `multipart/form-data` body with text `fields` and one file. Returns `(boundary, body)`.
 pub fn multipart(

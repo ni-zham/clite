@@ -79,7 +79,8 @@ async fn busy_runtime_refuses_most_commands() {
     assert!(!rt.slash("/usage").await.is_error);
     assert!(!rt.slash("/tasks").await.is_error);
     assert_eq!(rt.slash("/queue later please").await.action, Some(SlashAction::Queue("later please".into())));
-    assert_eq!(rt.slash("/steer go left").await.action, Some(SlashAction::Queue("go left".into())));
+    let r = rt.slash("/steer go left").await;
+    assert!(r.action.is_none() && r.text.starts_with("Added: go left"), "{}", r.text);
     assert!(rt.run_turn("second".into(), EventSink::none()).await.is_err());
     let r = rt.slash("/stop").await;
     assert_eq!(r.action, Some(SlashAction::Stop));
@@ -233,9 +234,7 @@ async fn plan_mode_refuses_changing_tools_and_tells_the_model() {
     ]);
     let agent = h.agent(QUIET, provider.clone(), vec![]);
     agent.set_mode_cell(Arc::new(clite_core::ModeCell::new(PermissionMode::Plan, false)));
-    agent.try_begin_turn();
-    let report = agent.run_turn(Message::user("change a"), EventSink::none()).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("change a"), EventSink::none(), TurnControl::new()).await;
     assert_eq!(report.final_text, "planned");
     let results: Vec<String> =
         agent.messages().iter().filter(|m| m.role == Role::Tool).map(|m| m.text().to_string()).collect();
@@ -256,6 +255,199 @@ fn plan_mode_keeps_the_computer_tool_for_screenshots() {
     // The gate refuses its input in plan mode; screenshots and the cursor still work.
     let tool = clite_tools::tools::computer::ComputerTool::native();
     assert!(crate::agent::allowed_in_plan(&tool));
+}
+
+// ── one conversation, one thing at a time ───────────────────────────────────────────────
+
+/// A turn of `rt` on a task of its own.
+fn start(rt: &Arc<Runtime>, message: &str) -> tokio::task::JoinHandle<TurnReport> {
+    let (rt, message) = (rt.clone(), message.to_string());
+    tokio::spawn(async move { rt.run_turn_report(message, EventSink::none()).await.unwrap() })
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let begun = Instant::now();
+    while !done() {
+        assert!(begun.elapsed() < Duration::from_secs(5), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_turn_waits_for_a_command_and_goes_on_with_what_it_left() {
+    let h = harness();
+    let gate = Arc::new(Notify::new());
+    let provider = Scripted::new(vec![
+        Step::Gate(gate.clone(), text("## Goal\nthe summary")),
+        Step::Reply(text("the answer")),
+    ]);
+    let rt = h.runtime(SMALL_PROTECT, provider.clone());
+    seed(&rt.agent(), 6);
+    let compress = {
+        let rt = rt.clone();
+        tokio::spawn(async move { rt.slash("/compress").await })
+    };
+    until("the summary is asked for", || provider.calls() == 1).await;
+    let turn = start(&rt, "and now?");
+    until("the turn is taken", || rt.is_busy()).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(provider.calls(), 1, "the turn waits");
+    gate.notify_one();
+    let done = compress.await.unwrap();
+    assert!(!done.is_error && done.text.starts_with("Compressed"), "{}", done.text);
+    assert_eq!(turn.await.unwrap().final_text, "the answer");
+    let asked = provider.requests.lock().unwrap()[1].clone();
+    assert!(asked.messages.iter().any(|m| m.text().contains("the summary")), "{:?}", asked.messages);
+    assert!(!asked.messages.iter().any(|m| m.text().starts_with("question 2 ")), "{:?}", asked.messages);
+}
+
+#[tokio::test]
+async fn a_new_session_reaches_the_turn_that_waited_for_it() {
+    let h = harness();
+    let rt = h.runtime(QUIET, Scripted::named("test", vec![], Some("hello")));
+    rt.run_turn("first".into(), EventSink::none()).await.unwrap();
+    let old = rt.agent();
+    // What `/new` does, slowed down.
+    let held = rt.hold_conversation().await.unwrap();
+    let turn = start(&rt, "second");
+    until("the turn is taken", || rt.is_busy()).await;
+    rt.replace_agent(None);
+    drop(held);
+    assert!(turn.await.unwrap().completed);
+    assert_eq!(old.message_count(), 2, "nothing more went into the old session");
+    assert_eq!(rt.history().len(), 2);
+    assert_eq!(rt.history()[0].text(), "second");
+}
+
+#[tokio::test]
+async fn commands_wait_for_each_other_and_a_stop_reaches_a_turn_that_waits() {
+    let h = harness();
+    let provider = Scripted::named("test", vec![], Some("unused"));
+    let rt = h.runtime(QUIET, provider.clone());
+    let held = rt.hold_conversation().await.unwrap();
+    let new = {
+        let rt = rt.clone();
+        tokio::spawn(async move { rt.slash("/new").await })
+    };
+    let turn = start(&rt, "look at this");
+    until("the turn is taken", || rt.is_busy()).await;
+    assert!(rt.steer("and this"));
+    rt.interrupt();
+    let report = turn.await.unwrap();
+    assert!(report.interrupted && report.unread.is_empty(), "{report:?}");
+    assert_eq!(provider.calls(), 0);
+    assert!(!rt.is_busy());
+    // Neither is lost: the model reads both with the next message.
+    let added = |text| crate::messages::steer_note(text);
+    assert_eq!(rt.agent().pending_notes(), vec![added("look at this"), added("and this")]);
+    assert!(!new.is_finished());
+    drop(held);
+    assert_eq!(new.await.unwrap().action, Some(SlashAction::NewSession));
+}
+
+// ── what the user adds while a turn runs ────────────────────────────────────────────────
+
+#[tokio::test]
+async fn what_the_user_adds_while_the_answer_is_written_is_answered_too() {
+    let h = harness();
+    let gate = Arc::new(Notify::new());
+    let provider =
+        Scripted::new(vec![Step::Gate(gate.clone(), text("Blue.")), Step::Reply(text("Green, then."))]);
+    let rt = h.runtime(QUIET, provider.clone());
+    let turn = start(&rt, "which colour?");
+    until("the model is asked", || provider.calls() == 1).await;
+    assert!(!rt.slash("/steer not blue").await.is_error);
+    gate.notify_one();
+    let report = turn.await.unwrap();
+    assert_eq!(report.final_text, "Blue.\n\nGreen, then.");
+    assert!(report.completed && report.unread.is_empty(), "{report:?}");
+    let asked = provider.requests.lock().unwrap()[1].clone();
+    let last: Vec<&str> = asked.messages.iter().rev().take(2).map(|m| m.text()).collect();
+    assert_eq!(last, vec!["[The user adds, while you work: not blue]", "Blue."]);
+    // The note is not something the user sees as a message.
+    assert_eq!(rt.history().iter().filter(|m| m.role == Role::User).count(), 1);
+    assert!(!rt.steer("too late"), "no turn runs");
+}
+
+#[tokio::test]
+async fn what_comes_as_the_turn_ends_is_handed_back() {
+    let h = harness();
+    let rt = h.runtime(QUIET, Scripted::named("test", vec![], Some("done")));
+    let late = Arc::downgrade(&rt);
+    // Fires once the answer is there, just before the turn is over.
+    clite_core::hooks::bus_for(&h.paths.home)
+        .register(
+            "post_llm_call",
+            "test-plugin",
+            "observer",
+            Arc::new(move |_| {
+                if let Some(rt) = late.upgrade() {
+                    assert!(rt.steer("one more thing"));
+                }
+                Ok(None)
+            }),
+        )
+        .unwrap();
+    let report = rt.run_turn_report("work".into(), EventSink::none()).await.unwrap();
+    assert!(report.completed);
+    assert_eq!(report.unread, vec!["one more thing"]);
+    assert!(rt.agent().pending_notes().is_empty(), "it is not told twice");
+}
+
+#[tokio::test]
+async fn a_mode_that_is_switched_back_leaves_no_note() {
+    let h = harness();
+    let provider = Scripted::new(vec![
+        Step::Reply(calls(&[("c1", "sleep_read", json!({"ms": 150, "tag": "r"}))])),
+        Step::Reply(text("one")),
+        Step::Reply(text("two")),
+        Step::Reply(calls(&[("c2", "sleep_read", json!({"ms": 150, "tag": "r"}))])),
+        Step::Reply(text("three")),
+    ]);
+    let rt = h.runtime(QUIET, provider.clone());
+    let notes = |request: usize| -> Vec<String> {
+        let asked = provider.requests.lock().unwrap()[request].clone();
+        asked.messages.iter().map(|m| m.text()).filter(|t| t.contains("mode")).map(str::to_string).collect()
+    };
+    // Switched to plan and back while a tool runs: the model has nothing to know.
+    let turn = start(&rt, "look");
+    until("the first call", || provider.calls() == 1).await;
+    rt.set_mode(PermissionMode::Plan).unwrap();
+    rt.set_mode(PermissionMode::Normal).unwrap();
+    turn.await.unwrap();
+    assert!(notes(1)[1..].is_empty(), "{:?}", notes(1));
+    // Switched while no turn runs, and back again before the next one.
+    rt.set_mode(PermissionMode::Plan).unwrap();
+    rt.set_mode(PermissionMode::Normal).unwrap();
+    rt.run_turn("and now".into(), EventSink::none()).await.unwrap();
+    assert!(notes(2)[1..].is_empty(), "{:?}", notes(2));
+    // A switch that stays is told before the next call, and is not shown as the user's words.
+    let turn = start(&rt, "again");
+    until("the fourth call", || provider.calls() == 4).await;
+    rt.set_mode(PermissionMode::Plan).unwrap();
+    turn.await.unwrap();
+    assert!(notes(4).last().unwrap().starts_with("[Plan mode is on."), "{:?}", notes(4));
+    let users: Vec<String> =
+        rt.history().iter().filter(|m| m.role == Role::User).map(|m| m.text().to_string()).collect();
+    assert_eq!(users, vec!["look", "and now", "again"]);
+}
+
+#[tokio::test]
+async fn a_turn_after_plan_mode_knows_that_it_is_over() {
+    let h = harness();
+    let provider = Scripted::named("test", vec![], Some("ok"));
+    let rt = h.runtime(QUIET, provider.clone());
+    rt.set_mode(PermissionMode::Plan).unwrap();
+    rt.run_turn("plan it".into(), EventSink::none()).await.unwrap();
+    rt.set_mode(PermissionMode::Normal).unwrap();
+    rt.run_turn("go".into(), EventSink::none()).await.unwrap();
+    rt.run_turn("more".into(), EventSink::none()).await.unwrap();
+    let asked = provider.requests.lock().unwrap()[2].clone();
+    let user: Vec<&str> = asked.messages.iter().filter(|m| m.role == Role::User).map(|m| m.text()).collect();
+    assert!(user[0].contains("Plan mode is on."), "{user:?}");
+    assert!(user[1].contains("switched to normal mode"), "{user:?}");
+    assert_eq!(user[2], "more");
+    assert_eq!(rt.history()[2].text(), "go");
 }
 
 // ── checkpoints and /rollback ───────────────────────────────────────────────────────────

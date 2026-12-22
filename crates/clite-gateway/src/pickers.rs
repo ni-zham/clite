@@ -10,7 +10,7 @@
 //! typed.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use serde_json::Value;
 
@@ -20,7 +20,8 @@ use crate::controls::{
 };
 use crate::event::{CallbackEvent, SessionSource};
 use crate::platform::Platform;
-use crate::runner::{GatewaySession, Runner};
+use crate::runner::Runner;
+use crate::session::GatewaySession;
 
 const MODEL_EXPIRED: &str = "This model picker has expired. Run /model again.";
 const MODEL_BUSY: &str = "The model change has to wait until the current turn ends.";
@@ -80,9 +81,8 @@ impl Runner {
 
     /// The button form of an argument-less `/model`, on platforms that can show buttons.
     /// `false` when no picker was sent (the caller answers in text instead).
-    pub(crate) async fn offer_model_picker(&self, session: &Arc<GatewaySession>) -> bool {
-        let Some(adapter) = self.adapter(&session.source.platform).filter(|a| redraws_buttons(a.as_ref()))
-        else {
+    pub(crate) async fn offer_model_picker(&self, session: &GatewaySession, source: &SessionSource) -> bool {
+        let Some(adapter) = self.adapter(&source.platform).filter(|a| redraws_buttons(a.as_ref())) else {
             return false;
         };
         let runtime = session.runtime();
@@ -102,20 +102,22 @@ impl Runner {
         let mut picker = ModelPicker {
             key: crate::token(4),
             session_key: session.key.clone(),
-            source: session.source.clone(),
+            source: source.clone(),
             providers,
             ..ModelPicker::default()
         };
         let (text, keyboard) =
             model_picker_view(&mut picker, &route.provider, &route.model, adapter.max_button_label_bytes());
         let Some(message_id) =
-            self.reply(&session.source, &text, None, Some(keyboard)).await.filter(|id| !id.is_empty())
+            self.reply(source, &text, None, Some(keyboard)).await.filter(|id| !id.is_empty())
         else {
             tracing::warn!("could not send the model picker");
             return false;
         };
         picker.message_id = message_id;
-        self.pickers.models.lock().unwrap().insert(picker.key.clone(), picker);
+        let mut open = self.pickers.models.lock().unwrap();
+        open.retain(|_, p| p.session_key != session.key); // one per chat, the last one asked for
+        open.insert(picker.key.clone(), picker);
         true
     }
 
@@ -140,7 +142,7 @@ impl Runner {
             answer(MODEL_EXPIRED).await;
             return;
         };
-        let Some(session) = self.current_session(&picker.session_key).await else {
+        let Some(session) = self.session(&picker.session_key) else {
             answer(MODEL_EXPIRED).await;
             return;
         };
@@ -273,23 +275,27 @@ impl Runner {
     // ── /reasoning ───────────────────────────────────────────────────────────────────────
 
     /// The button form of an argument-less `/reasoning`, on platforms that can show buttons.
-    pub(crate) async fn offer_reasoning_picker(&self, session: &Arc<GatewaySession>) -> bool {
-        let Some(adapter) = self.adapter(&session.source.platform).filter(|a| redraws_buttons(a.as_ref()))
-        else {
+    pub(crate) async fn offer_reasoning_picker(
+        &self,
+        session: &GatewaySession,
+        source: &SessionSource,
+    ) -> bool {
+        let Some(adapter) = self.adapter(&source.platform).filter(|a| redraws_buttons(a.as_ref())) else {
             return false;
         };
         let key = crate::token(4);
         let current = session.runtime().agent().reasoning_effort();
         let (text, keyboard) = reasoning_picker_view(&key, &current, adapter.max_button_label_bytes());
         let Some(message_id) =
-            self.reply(&session.source, &text, None, Some(keyboard)).await.filter(|id| !id.is_empty())
+            self.reply(source, &text, None, Some(keyboard)).await.filter(|id| !id.is_empty())
         else {
             tracing::warn!("could not send the reasoning picker");
             return false;
         };
-        let picker =
-            ReasoningPicker { session_key: session.key.clone(), source: session.source.clone(), message_id };
-        self.pickers.reasoning.lock().unwrap().insert(key, picker);
+        let picker = ReasoningPicker { session_key: session.key.clone(), source: source.clone(), message_id };
+        let mut open = self.pickers.reasoning.lock().unwrap();
+        open.retain(|_, p| p.session_key != session.key); // one per chat, the last one asked for
+        open.insert(key, picker);
         true
     }
 
@@ -306,7 +312,7 @@ impl Runner {
         }
         let picker = self.pickers.reasoning.lock().unwrap().get(key).cloned();
         let session = match picker.as_ref().filter(|p| owns(&p.source, &p.message_id, event)) {
-            Some(p) => self.current_session(&p.session_key).await,
+            Some(p) => self.session(&p.session_key),
             None => None,
         };
         let Some(session) = session else {

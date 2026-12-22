@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::Agent;
+use crate::turn::TurnControl;
 
 /// A child never gets these: no questions to the user, no writes to shared memory, no
 /// scheduling. `delegate_task` is removed at the bottom of the depth budget.
@@ -157,7 +158,7 @@ async fn run_child(
     let max_iterations =
         parent.config().get_u64("delegation.max_iterations").filter(|v| *v > 0).unwrap_or(50) as u32;
     let tools = child_tools(parent, &toolsets);
-    let child = parent.spawn_child(route.clone(), provider, tools, max_iterations, cancel.clone());
+    let child = parent.spawn_child(route.clone(), provider, tools, max_iterations);
 
     let goal_preview: String = goal.chars().take(120).collect();
     let mut base = json!({
@@ -228,13 +229,11 @@ async fn run_child(
     } else {
         format!("# Task\n\n{goal}\n\n# Context\n\n{}", context.trim())
     };
-    let report = if cancel.is_cancelled() || !child.try_begin_turn() {
+    let report = if cancel.is_cancelled() {
         None
     } else {
-        let r =
-            child.run_turn(Message::user(prompt), child_sink.take().unwrap_or_else(EventSink::none)).await;
-        child.end_turn();
-        Some(r)
+        let events = child_sink.take().unwrap_or_else(EventSink::none);
+        Some(child.run_turn(Message::user(prompt), events, TurnControl::stopped_by(cancel)).await)
     };
     // Close the child's event stream so the forwarder finishes.
     child.set_events(EventSink::none());
@@ -351,7 +350,7 @@ impl Delegator for AgentDelegator {
         let events = ctx.events.clone();
         let (id, stop) = (spawn_id.clone(), cancel.clone());
         let owner = parent.clone();
-        let task = tokio::spawn(async move {
+        let work = async move {
             let goal = goal.trim().to_string();
             let started = Instant::now();
             let run =
@@ -382,8 +381,8 @@ impl Delegator for AgentDelegator {
                 ],
             )
             .await;
-        });
-        parent.register_background(cancel, task);
+        };
+        parent.spawn_background(cancel, &ctx.cancel, work);
         Ok(spawn_id)
     }
 }

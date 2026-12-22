@@ -6,15 +6,17 @@
 //! one, and is answered by the command itself without the model seeing it. The session id is
 //! the store's own, so `session/load` can bring the conversation back tomorrow.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use clite_agent::presentation::{result_failed, tool_preview};
 use clite_agent::{Runtime, SlashAction, TurnReport};
+use clite_core::events::with_events;
 use clite_core::{AgentEvent, ApprovalChoice, ApprovalRequest, Approver, EventSink, Role, StatusKind};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use super::{AcpError, AcpServer, CLIENT_REQUEST_TIMEOUT, REQUEST_FAILED, SESSION_BUSY};
 
@@ -231,14 +233,14 @@ impl Approver for Link {
             .config()
             .get_f64("approvals.timeout")
             .filter(|t| *t > 0.0)
-            .map(Duration::from_secs_f64)
+            .map(clite_core::seconds)
             .unwrap_or(CLIENT_REQUEST_TIMEOUT);
         let params = json!({
             "sessionId": self.id(),
             "toolCall": call,
             "options": permission_options(&request.choices),
         });
-        let reply = server.request_client("session/request_permission", params, timeout).await;
+        let reply = server.request_client(&self.id(), "session/request_permission", &params, timeout).await;
         permission_choice(reply.as_ref(), &request.choices)
     }
 }
@@ -247,36 +249,52 @@ pub struct AcpSession {
     pub id: String,
     pub runtime: Arc<Runtime>,
     link: Arc<Link>,
-    /// One turn at a time: a second prompt is refused as busy, never queued.
-    running: AtomicBool,
+    /// The prompt that runs, and what cancels it. One at a time: a second one is refused as
+    /// busy, never queued.
+    running: Mutex<Option<CancellationToken>>,
+}
+
+/// Ends the prompt of a session when it is dropped.
+struct Running<'a>(&'a AcpSession);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.running.lock().unwrap().take();
+    }
 }
 
 impl AcpSession {
     pub fn new(runtime: Arc<Runtime>, link: Arc<Link>) -> Arc<Self> {
         let id = runtime.session_id();
         let _ = link.id.set(id.clone());
-        Arc::new(AcpSession { id, runtime, link, running: AtomicBool::new(false) })
+        Arc::new(AcpSession { id, runtime, link, running: Mutex::new(None) })
     }
 
     pub fn busy(&self) -> bool {
-        self.running.load(Ordering::SeqCst) || self.runtime.is_busy()
+        self.running.lock().unwrap().is_some() || self.runtime.is_busy()
     }
 
     pub fn cancel(&self) {
+        if let Some(prompt) = self.running.lock().unwrap().as_ref() {
+            prompt.cancel();
+        }
         self.runtime.interrupt();
     }
 
     /// Run one prompt to its end and return its `stopReason`.
     pub async fn prompt(&self, text: &str) -> Result<&'static str, AcpError> {
-        if self.running.swap(true, Ordering::SeqCst) {
-            return Err(AcpError::new(SESSION_BUSY, "a turn is already running in this session"));
+        let busy = || AcpError::new(SESSION_BUSY, "a turn is already running in this session");
+        let cancelled = CancellationToken::new();
+        {
+            let mut running = self.running.lock().unwrap();
+            if running.is_some() {
+                return Err(busy());
+            }
+            *running = Some(cancelled.clone());
         }
-        let outcome = self.run(text).await;
-        self.running.store(false, Ordering::SeqCst);
-        outcome
-    }
-
-    async fn run(&self, text: &str) -> Result<&'static str, AcpError> {
+        let _running = Running(self);
+        // From here on a cancel finds it; the rest does not hold up what the client sends next.
+        tokio::task::yield_now().await;
         let (name, _) = clite_agent::slash::split_command(text);
         let mut input = text.to_string();
         if !name.is_empty() {
@@ -289,39 +307,25 @@ impl AcpSession {
                 }
             }
         }
+        let turn = self.runtime.begin_turn().map_err(|_| busy())?;
+        if cancelled.is_cancelled() {
+            self.runtime.interrupt(); // it came before there was a turn
+        }
         let (sink, mut events) = EventSink::channel();
-        let done = clite_core::CancellationToken::new();
-        let forward = {
-            let link = self.link.clone();
-            let runtime = self.runtime.clone();
-            let done = done.clone();
-            tokio::spawn(async move {
-                let mut ending = false;
-                loop {
-                    let event = if ending {
-                        match events.try_recv() {
-                            Ok(e) => e,
-                            Err(_) => break,
-                        }
-                    } else {
-                        tokio::select! {
-                            biased;
-                            event = events.recv() => match event { Some(e) => e, None => break },
-                            _ = done.cancelled() => { ending = true; continue; }
-                        }
-                    };
+        let hand_on = |event| forward_event(&self.link, &self.runtime, event);
+        let report = with_events(turn.run(input, sink), &mut events, hand_on).await;
+        self.link.calls.lock().unwrap().clear();
+        // The title is made after the turn.
+        let (link, runtime) = (self.link.clone(), Arc::downgrade(&self.runtime));
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                let Some(runtime) = runtime.upgrade() else { return };
+                if matches!(event, AgentEvent::Status { kind: StatusKind::Title, .. }) {
                     forward_event(&link, &runtime, event);
                 }
-            })
-        };
-        let report = self.runtime.run_turn_report(input, sink).await;
-        done.cancel();
-        let _ = forward.await;
-        self.link.calls.lock().unwrap().clear();
-        match report {
-            Ok(report) => stop_reason(&report),
-            Err(e) => Err(AcpError::new(REQUEST_FAILED, format!("{e:#}"))),
-        }
+            }
+        });
+        stop_reason(&report)
     }
 
     /// Send the stored conversation back as updates, as `session/load` asks: what was typed,

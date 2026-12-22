@@ -78,6 +78,7 @@ fn finish(app: &mut App, text: &str) {
                 error: None,
                 usage: Usage::default(),
                 iterations: 1,
+                unread: vec![],
             }),
         },
     );

@@ -311,6 +311,16 @@ async fn deliveries_are_signed_and_only_messages_reach_the_runner() {
     let stranger = delivery(vec![text("wamid.6", "15559990000", "hi")]);
     adapter.handle_webhook(&stranger, Some(&signature(APP_SECRET, &stranger))).await;
     assert!(matches!(rx.try_recv(), Ok(Inbound::Message(e)) if e.source.user_id == "15559990000"));
+
+    // While nobody takes it, Meta is asked to bring it again, and then it is no redelivery.
+    adapter.disconnect().await;
+    let early = delivery(vec![text("wamid.7", USER, "patience")]);
+    let signed = signature(APP_SECRET, &early);
+    assert_eq!(adapter.handle_webhook(&early, Some(&signed)).await, (503, false));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    adapter.clone().connect(tx).await.unwrap();
+    assert_eq!(adapter.handle_webhook(&early, Some(&signed)).await, (200, true));
+    assert!(matches!(rx.try_recv(), Ok(Inbound::Message(e)) if e.text == "patience"));
 }
 
 #[tokio::test]
@@ -441,6 +451,7 @@ async fn sends_texts_buttons_and_files() {
     *b.fake.fail_next_send.lock().unwrap() =
         Some(json!({"error": {"message": format!("bad token {ACCESS} for {APP_SECRET}"), "code": 100}}));
     let failed = adapter.send(USER, "x", SendOptions::default()).await;
+    assert!(failed.retry_after.is_none(), "it was refused, so sending it again changes nothing");
     let error = failed.error.unwrap();
     assert!(error.contains("WhatsApp send failed") && !error.contains("fake-whatsapp"), "{error}");
 

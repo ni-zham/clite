@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clite_agent::Runtime;
+use clite_core::events::with_events;
+use clite_core::process::stop_requested;
 use clite_core::{ApprovalChoice, ApprovalRequest, Approver, ClarifyChoice, EventSink, async_trait};
 use crossterm::{cursor, execute, queue, style, terminal};
 use ratatui::Terminal;
@@ -48,14 +50,14 @@ impl TuiApprover {
         TuiApprover { tx, next: AtomicU64::new(1), waiting: Mutex::new(HashMap::new()) }
     }
 
-    fn ask(&self, make: impl FnOnce(u64) -> AppInput) -> oneshot::Receiver<Answer> {
+    /// Show a question and wait for its answer; `None` when there will be none.
+    async fn ask(&self, make: impl FnOnce(u64) -> AppInput) -> Option<Answer> {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.waiting.lock().unwrap().insert(id, tx);
-        if self.tx.send(make(id)).is_err() {
-            self.waiting.lock().unwrap().remove(&id);
-        }
-        rx
+        let _asked = Asked { approver: self, id };
+        self.tx.send(make(id)).ok()?;
+        rx.await.ok()
     }
 
     fn answer(&self, id: u64, answer: Answer) {
@@ -65,11 +67,26 @@ impl TuiApprover {
     }
 }
 
+/// A question on the screen. Whoever asked may stop waiting (a timeout, a turn that ends): then
+/// it is taken away, rather than left there for an answer that does nothing.
+struct Asked<'a> {
+    approver: &'a TuiApprover,
+    id: u64,
+}
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        if self.approver.waiting.lock().unwrap().remove(&self.id).is_some() {
+            let _ = self.approver.tx.send(AppInput::Withdrawn { id: self.id });
+        }
+    }
+}
+
 #[async_trait]
 impl Approver for TuiApprover {
     async fn approve(&self, request: ApprovalRequest) -> ApprovalChoice {
         match self.ask(|id| AppInput::Approval { id, request }).await {
-            Ok(Answer::Choice(c)) => c,
+            Some(Answer::Choice(c)) => c,
             // The UI went away or answered something else: never a yes.
             _ => ApprovalChoice::Deny,
         }
@@ -77,7 +94,7 @@ impl Approver for TuiApprover {
 
     async fn clarify(&self, question: String, choices: Vec<ClarifyChoice>) -> Option<String> {
         match self.ask(|id| AppInput::Clarify { id, question, choices }).await {
-            Ok(Answer::Text(t)) => t,
+            Some(Answer::Text(t)) => t,
             _ => None,
         }
     }
@@ -282,7 +299,8 @@ fn to_ct(c: ratatui::style::Color) -> style::Color {
 
 // ---------------------------------------------------------------- input
 
-/// Raw bytes from the terminal, read on a thread (blocking reads never stall the UI).
+/// Raw bytes from the terminal, read on a thread (blocking reads never stall the UI). It ends
+/// with the terminal.
 #[cfg(unix)]
 fn spawn_tty_reader() -> anyhow::Result<mpsc::UnboundedReceiver<Vec<u8>>> {
     use std::io::Read;
@@ -317,25 +335,20 @@ fn input_to_app(ev: InputEvent) -> Option<AppInput> {
 
 // ---------------------------------------------------------------- tasks
 
-fn spawn_turn(rt: Arc<Runtime>, tx: Tx, turn_id: u64, text: String) {
+/// Run the user's message as a turn. The turn is taken here and not in its task: an Esc right
+/// behind the message finds it.
+fn spawn_turn(rt: &Arc<Runtime>, tx: Tx, turn_id: u64, text: String) {
+    let turn = rt.begin_turn();
     tokio::spawn(async move {
         let (sink, mut events) = EventSink::channel();
-        let run = rt.run_turn(text, sink);
-        tokio::pin!(run);
-        let outcome = loop {
-            tokio::select! {
-                biased;
-                Some(event) = events.recv() => {
-                    let _ = tx.send(AppInput::Agent { turn_id, event });
-                }
-                res = &mut run => break res,
-            }
-        };
-        // What the turn emitted before it returned comes first.
-        while let Ok(event) = events.try_recv() {
+        let hand_on = |event| {
             let _ = tx.send(AppInput::Agent { turn_id, event });
-        }
-        let _ = tx.send(AppInput::TurnDone { turn_id, outcome: outcome.map_err(|e| e.to_string()) });
+        };
+        let outcome = match turn {
+            Ok(turn) => Ok(with_events(turn.run(text, sink), &mut events, hand_on).await.into()),
+            Err(e) => Err(e.to_string()),
+        };
+        let _ = tx.send(AppInput::TurnDone { turn_id, outcome });
         // Late events (a title made in the background) still reach the status bar.
         while let Some(event) = events.recv().await {
             if tx.send(AppInput::Agent { turn_id, event }).is_err() {
@@ -388,11 +401,22 @@ pub struct Driver {
 
 impl Driver {
     /// Run until the user quits. Returns the exit code.
-    pub async fn run(mut self, mut app: App) -> anyhow::Result<i32> {
+    pub async fn run(mut self, app: App) -> anyhow::Result<i32> {
         if !std::io::stdout().is_terminal() {
             anyhow::bail!("the TUI needs a terminal (stdout is not one)");
         }
-        let guard = TermGuard::enter(app.mouse)?;
+        let mut guard = TermGuard::enter(app.mouse)?;
+        let code = self.show(app, &mut guard).await;
+        drop(guard);
+        // Nobody is left to see a running turn: it stops, and stores how far it came.
+        tokio::select! {
+            _ = self.runtime.stop_turn() => {}
+            _ = stop_requested() => {}
+        }
+        code
+    }
+
+    async fn show(&mut self, mut app: App, guard: &mut TermGuard) -> anyhow::Result<i32> {
         let mut term =
             Terminal::new(CrosstermBackend::new(BufWriter::with_capacity(1 << 16, std::io::stdout())))?;
         term.clear()?;
@@ -405,6 +429,8 @@ impl Driver {
         let mut winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
         #[cfg(not(unix))]
         let mut ct_events = crossterm::event::EventStream::new();
+        let told_to_stop = told_to_stop();
+        tokio::pin!(told_to_stop);
 
         let mut parser = Parser::new();
         let mut esc_deadline: Option<tokio::time::Instant> = None;
@@ -415,7 +441,6 @@ impl Driver {
         let mut renderer = Renderer::new();
         let mut last_draw = Instant::now() - FRAME;
         let mut exit_code: Option<i32> = None;
-        let mut mouse = app.mouse;
         let mut last_title = self.runtime.title();
 
         // What the last frame showed, for copying a selection.
@@ -456,10 +481,14 @@ impl Driver {
             #[cfg(unix)]
             {
                 tokio::select! {
-                    Some(chunk) = bytes.recv() => {
-                        inputs.extend(parser.feed(&chunk).into_iter().filter_map(input_to_app));
-                        esc_deadline = parser.pending().then(|| tokio::time::Instant::now() + ESC_TIMEOUT);
-                    }
+                    chunk = bytes.recv() => match chunk {
+                        Some(chunk) => {
+                            inputs.extend(parser.feed(&chunk).into_iter().filter_map(input_to_app));
+                            esc_deadline = parser.pending().then(|| tokio::time::Instant::now() + ESC_TIMEOUT);
+                        }
+                        None => exit_code = Some(0), // the terminal is gone
+                    },
+                    _ = &mut told_to_stop => exit_code = Some(0),
                     _ = async { tokio::time::sleep_until(esc_deadline.unwrap()).await }, if esc_deadline.is_some() => {
                         inputs.extend(parser.flush().into_iter().filter_map(input_to_app));
                         esc_deadline = None;
@@ -493,6 +522,7 @@ impl Driver {
                             inputs.push(i);
                         }
                     }
+                    _ = &mut told_to_stop => exit_code = Some(0),
                     Some(input) = self.rx.recv() => inputs.push(input),
                     _ = tick.tick() => inputs.push(AppInput::Tick),
                     _ = title_poll.tick() => {
@@ -519,7 +549,7 @@ impl Driver {
                 for effect in effects {
                     match effect {
                         Effect::SubmitTurn { turn_id, text } => {
-                            spawn_turn(self.runtime.clone(), self.tx.clone(), turn_id, text)
+                            spawn_turn(&self.runtime, self.tx.clone(), turn_id, text)
                         }
                         Effect::Slash(line) => spawn_slash(self.runtime.clone(), self.tx.clone(), line),
                         Effect::Interrupt => self.runtime.interrupt(),
@@ -571,7 +601,7 @@ impl Driver {
                             let _ = self.tx.send(AppInput::Todos(todos));
                         }
                         Effect::SetMouse(on) => {
-                            mouse = on;
+                            guard.mouse |= on;
                             set_mouse(on);
                         }
                         Effect::CycleMode => {
@@ -594,14 +624,21 @@ impl Driver {
             }
         }
 
-        // Stop a running turn: nobody is left to see it.
-        self.runtime.interrupt();
-        drop(term);
-        let mut guard = guard;
-        guard.mouse = mouse || guard.mouse;
-        drop(guard);
         Ok(exit_code.unwrap_or(0))
     }
+}
+
+/// Asked to stop from outside: a signal, or the terminal's window was closed.
+async fn told_to_stop() {
+    #[cfg(unix)]
+    if let Ok(mut hangup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        tokio::select! {
+            _ = hangup.recv() => {}
+            _ = stop_requested() => {}
+        }
+        return;
+    }
+    stop_requested().await;
 }
 
 #[cfg(test)]
@@ -660,5 +697,24 @@ mod tests {
         // The answer is dropped (UI gone): a refusal.
         approver.waiting.lock().unwrap().remove(&id);
         assert_eq!(task.await.unwrap(), ApprovalChoice::Deny);
+    }
+
+    #[tokio::test]
+    async fn a_question_nobody_waits_for_is_withdrawn() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approver = Arc::new(TuiApprover::new(tx));
+        let asking = approver.clarify("Which branch?".into(), vec![]);
+        assert!(tokio::time::timeout(Duration::from_millis(20), asking).await.is_err());
+        let Some(AppInput::Clarify { id, .. }) = rx.recv().await else { panic!("no card") };
+        assert!(matches!(rx.recv().await, Some(AppInput::Withdrawn { id: gone }) if gone == id));
+        assert!(approver.waiting.lock().unwrap().is_empty());
+
+        // One that was answered is not.
+        let a = approver.clone();
+        let task = tokio::spawn(async move { a.clarify("And now?".into(), vec![]).await });
+        let Some(AppInput::Clarify { id, .. }) = rx.recv().await else { panic!("no card") };
+        approver.answer(id, Answer::Text(Some("main".into())));
+        assert_eq!(task.await.unwrap().as_deref(), Some("main"));
+        assert!(rx.try_recv().is_err());
     }
 }

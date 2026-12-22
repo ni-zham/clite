@@ -278,6 +278,22 @@ async fn cancel_stops_a_running_turn_and_a_second_prompt_is_busy() {
     assert_eq!(result["stopReason"], "end_turn");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_right_behind_a_prompt_stops_that_prompt() {
+    let mut e = editor().await;
+    let session = e.start().await;
+    for _ in 0..30 {
+        e.next += 1;
+        let id = e.next;
+        let prompt = Editor::prompt("!sleep 30", &session);
+        let prompt = json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": prompt});
+        let cancel = json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}});
+        e.send_raw(&format!("{prompt}\n{cancel}\n")).await;
+        let reply = e.wait(|m| m["id"] == json!(id) && m.get("method").is_none()).await;
+        assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
+    }
+}
+
 #[tokio::test]
 async fn a_stored_session_is_loaded_and_replayed() {
     let mut first = editor().await;

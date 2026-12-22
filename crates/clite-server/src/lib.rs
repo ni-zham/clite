@@ -11,6 +11,7 @@
 pub mod app;
 pub mod audit;
 pub mod auth;
+pub mod calls;
 pub mod limits;
 pub mod openai;
 pub mod plugin_pages;

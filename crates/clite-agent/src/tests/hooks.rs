@@ -45,9 +45,7 @@ async fn plugin_hooks_block_tools_and_add_context() {
     ]);
     let agent = h.agent(QUIET, provider.clone(), vec![]);
     let (events, mut rx) = EventSink::channel();
-    agent.try_begin_turn();
-    let report = agent.run_turn(Message::user("write a"), events).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("write a"), events, TurnControl::new()).await;
     assert!(report.completed);
     assert!(h.done.lock().unwrap().is_empty(), "the blocked tool must not run");
     assert_eq!(seen.lock().unwrap().as_slice(), ["write"]);
@@ -99,9 +97,7 @@ async fn api_hooks_see_each_call_and_a_hook_may_rewrite_the_answer() {
         Step::Reply(text("the answer")),
     ]);
     let agent = h.agent(QUIET, provider, vec![]);
-    agent.try_begin_turn();
-    let report = agent.run_turn(Message::user("hi"), EventSink::none()).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("hi"), EventSink::none(), TurnControl::new()).await;
     bus.unregister_plugin("api-watch");
     assert_eq!(report.final_text, "the answer (checked)");
     assert_eq!(agent.messages().last().unwrap().text(), "the answer (checked)");
@@ -135,7 +131,7 @@ async fn compaction_is_reported_to_hooks() {
     let provider = Scripted::named("test", vec![], Some("## Goal\nthe summary"));
     let agent = h.agent(SMALL_PROTECT, provider, vec![]);
     seed(&agent, 6);
-    let result = agent.compress_between_turns(None).await;
+    let result = agent.compress_now(None, "manual", &CancellationToken::new()).await;
     bus.unregister_plugin("compaction-watch");
     assert!(matches!(result, Compression::Changed { .. }), "{result:?}");
     let seen = seen.lock().unwrap();
@@ -163,9 +159,7 @@ async fn hooks_can_modify_tool_arguments() {
         Step::Reply(text("done")),
     ]);
     let agent = h.agent(QUIET, provider, vec![]);
-    agent.try_begin_turn();
-    agent.run_turn(Message::user("write a"), EventSink::none()).await;
-    agent.end_turn();
+    agent.run_turn(Message::user("write a"), EventSink::none(), TurnControl::new()).await;
     assert_eq!(h.done.lock().unwrap().as_slice(), ["rewritten"]);
     bus.unregister_plugin("rewriter");
 }

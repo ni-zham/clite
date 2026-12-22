@@ -55,6 +55,7 @@ impl Harness {
                 error: None,
                 usage: Usage::default(),
                 iterations: 1,
+                unread: vec![],
             }),
         })
     }
@@ -225,6 +226,7 @@ fn idle_model_and_sessions_open_pickers() {
     let fx = h.code(KeyCode::Enter);
     assert_eq!(fx, vec![Effect::Slash("/model c".into())]);
     assert!(h.app.picker.is_none());
+    h.slash_done("/model c", SlashResult::default(), None);
     assert_eq!(h.submit("/resume"), vec![Effect::LoadSessions]);
     assert_eq!(h.submit("/sessions"), vec![Effect::LoadSessions]);
 }
@@ -384,6 +386,7 @@ fn esc_interrupts_a_running_turn_once() {
             error: None,
             usage: Usage::default(),
             iterations: 1,
+            unread: vec![],
         }),
     });
     assert!(matches!(h.app.transcript.items().last().unwrap().kind, ItemKind::Interrupted));
@@ -775,4 +778,113 @@ fn a_message_queued_during_a_turn_is_answered_at_once() {
     assert!(notices[0].contains("Bos"), "{notices:?}");
     assert!(notices[0].contains("“cek stok resin PLA di gudang”"), "{notices:?}");
     assert!(notices[0].contains("“bikin laporan penjualan”"), "{notices:?}");
+}
+
+/// End the running turn, in which the user added `unread` too late to be read.
+fn finish_with_unread(h: &mut Harness, unread: &[&str]) -> Vec<Effect> {
+    let turn_id = h.app.turn_id;
+    h.send(AppInput::TurnDone {
+        turn_id,
+        outcome: Ok(TurnOutcome {
+            final_text: "done".into(),
+            interrupted: false,
+            error: None,
+            usage: Usage::default(),
+            iterations: 1,
+            unread: unread.iter().map(|t| t.to_string()).collect(),
+        }),
+    })
+}
+
+#[test]
+fn what_a_turn_did_not_read_is_said_next() {
+    let mut h = Harness::new();
+    h.submit("go");
+    h.submit("later");
+    assert_eq!(submitted(&finish_with_unread(&mut h, &["one more", "and this"])), vec!["one more"]);
+    assert_eq!(submitted(&h.finish("ok")), vec!["and this"]);
+    assert_eq!(submitted(&h.finish("ok")), vec!["later"]);
+}
+
+fn slash_result(action: Option<SlashAction>) -> SlashResult {
+    SlashResult { text: "Done.".into(), action, ..SlashResult::default() }
+}
+
+#[test]
+fn what_is_typed_behind_a_command_waits_for_it() {
+    let mut h = Harness::new();
+    assert_eq!(h.submit("/compress"), vec![Effect::Slash("/compress".into())]);
+    // Neither a message nor a command that changes the conversation gets in between...
+    assert!(submitted(&h.submit("first")).is_empty());
+    assert!(h.submit("/undo").is_empty());
+    assert!(submitted(&h.submit("second")).is_empty());
+    assert_eq!(h.app.waiting().collect::<Vec<_>>(), ["first", "/undo", "second"]);
+    // ... but one that only looks does.
+    assert_eq!(h.submit("/usage"), vec![Effect::Slash("/usage".into())]);
+    h.slash_done("/usage", slash_result(None), None);
+    assert_eq!(h.app.waiting().count(), 3, "its end is not the end of the other");
+
+    let fx = h.slash_done("/compress", slash_result(None), Some(vec![Message::user("the summary")]));
+    assert_eq!(submitted(&fx), ["first"]);
+    assert!(fx.contains(&Effect::Slash("/undo".into())), "{fx:?}");
+    assert!(
+        matches!(&h.app.transcript.items().last().unwrap().kind, ItemKind::User(t) if t == "first"),
+        "the reloaded history does not swallow it"
+    );
+    assert_eq!(h.app.waiting().collect::<Vec<_>>(), ["second"]);
+    // `/undo` is refused during the turn; what was typed behind it follows the turn.
+    h.slash_done("/undo", SlashResult { is_error: true, ..slash_result(None) }, None);
+    assert_eq!(submitted(&h.finish("ok")), ["second"]);
+}
+
+#[test]
+fn a_message_behind_new_belongs_to_the_new_session() {
+    let mut h = Harness::new();
+    h.submit("/new");
+    assert!(submitted(&h.submit("hello")).is_empty());
+    let fx = h.slash_done("/new", slash_result(Some(SlashAction::NewSession)), Some(vec![]));
+    assert_eq!(submitted(&fx), ["hello"]);
+    assert_eq!(h.app.transcript.items().iter().filter(|i| matches!(i.kind, ItemKind::User(_))).count(), 1);
+}
+
+#[test]
+fn a_turn_that_ends_during_a_command_starts_no_other() {
+    let mut h = Harness::new();
+    h.submit("go");
+    h.submit("next");
+    h.submit("/undo");
+    // The runtime took `/undo` just as the turn ended.
+    assert!(submitted(&h.finish("ok")).is_empty());
+    let fx = h.slash_done("/undo", slash_result(None), Some(vec![]));
+    assert_eq!(submitted(&fx), ["next"]);
+}
+
+#[test]
+fn held_lines_can_be_dropped() {
+    let mut h = Harness::new();
+    h.submit("/compress");
+    h.submit("one");
+    h.submit("two");
+    h.submit("three");
+    h.key(Key::ctrl('x'));
+    assert_eq!(h.app.waiting().collect::<Vec<_>>(), ["two", "three"]);
+    h.key(Key::ctrl('q'));
+    assert_eq!(h.app.waiting().count(), 0);
+}
+
+#[test]
+fn a_withdrawn_question_leaves_the_screen() {
+    let mut h = Harness::new();
+    h.submit("go");
+    for id in [1, 2, 3] {
+        h.send(AppInput::Clarify { id, question: format!("question {id}"), choices: vec![] });
+    }
+    h.send(AppInput::Withdrawn { id: 2 });
+    h.send(AppInput::Withdrawn { id: 1 });
+    assert_eq!(h.app.dialogs.iter().map(Dialog::id).collect::<Vec<_>>(), [3]);
+    assert!(h.app.flash_text().unwrap().0.contains("unanswered"));
+    // The one below it was not on screen until now, so it is guarded like a new one.
+    assert!(h.key(Key::ctrl('c')).contains(&Effect::AnswerClarify { id: 3, answer: None }));
+    h.send(AppInput::Withdrawn { id: 3 });
+    assert!(h.app.dialogs.is_empty());
 }

@@ -182,7 +182,7 @@ impl AgentRunner {
             serde_json::Value::Null,
             self.deliver.clone(),
             home.broker.clone(),
-            Duration::from_secs_f64((settings.approval_timeout_minutes * 60.0).max(1.0)),
+            clite_core::seconds((settings.approval_timeout_minutes * 60.0).max(1.0)),
         );
         PeerApprover { operator, peer: job.peer.clone(), question: Mutex::new(None) }
     }
@@ -238,20 +238,11 @@ impl InboundRunner for AgentRunner {
                 }
             })
         };
-        let watcher = {
-            let rt = rt.clone();
-            tokio::spawn(async move {
-                cancel.cancelled().await;
-                // Before the turn has begun an interrupt does nothing, so it is repeated.
-                loop {
-                    rt.interrupt();
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            })
-        };
         let prompt = if job.restarted { restart_prompt(&job.peer) } else { job.prompt.clone() };
-        let report = rt.run_turn_report(prompt, sink).await;
-        watcher.abort();
+        let report = match rt.begin_turn() {
+            Ok(turn) => Ok(rt.stopped_by(&cancel, turn.run(prompt, sink)).await),
+            Err(e) => Err(e),
+        };
         relay.abort();
         if report.as_ref().is_ok_and(|r| r.interrupted) {
             progress.in_session(&session_id); // the relay may not have come to it

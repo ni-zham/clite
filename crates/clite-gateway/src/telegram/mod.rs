@@ -76,6 +76,8 @@ pub enum CallError {
     },
     /// Another `getUpdates` session holds this token.
     Conflict(String),
+    /// No connection came about: the call never got there.
+    Unreachable(String),
     Api(String),
 }
 
@@ -86,8 +88,19 @@ impl std::fmt::Display for CallError {
                 write!(f, "Telegram {method} is rate limited for {wait:.1}s (after {attempts} attempts)")
             }
             CallError::Conflict(d) => write!(f, "Telegram polling conflict: {d}"),
-            CallError::Api(d) => f.write_str(d),
+            CallError::Unreachable(d) | CallError::Api(d) => f.write_str(d),
         }
+    }
+}
+
+impl From<CallError> for SendResult {
+    fn from(error: CallError) -> Self {
+        let wait = match &error {
+            CallError::Flood { wait, .. } => Some(clite_core::seconds(*wait)),
+            CallError::Unreachable(_) => Some(crate::http::UNREACHABLE_WAIT),
+            CallError::Conflict(_) | CallError::Api(_) => None,
+        };
+        SendResult { retry_after: wait, ..SendResult::failed(error.to_string()) }
     }
 }
 
@@ -120,6 +133,15 @@ pub fn is_conflict(body: &Value) -> bool {
 /// long poll for about 30 seconds.
 pub fn conflict_backoff(attempt: u32) -> f64 {
     5.0 + 10.0 * attempt.max(1) as f64
+}
+
+/// Seconds before the next poll after one that failed; `conflicts` counts them in a row.
+fn poll_pause(error: &CallError, conflicts: u32) -> f64 {
+    match error {
+        CallError::Conflict(_) => conflict_backoff(conflicts),
+        CallError::Flood { wait, .. } => wait.max(5.0),
+        CallError::Unreachable(_) | CallError::Api(_) => 5.0,
+    }
 }
 
 fn chat_type(kind: &str) -> ChatType {
@@ -334,10 +356,8 @@ impl TelegramAdapter {
             .send(&self.client, |client| client.post(&url).timeout(timeout).json(payload))
             .await
             .map_err(|e| {
-                CallError::Api(format!(
-                    "Telegram {method} failed: {}",
-                    self.scrub(&e.without_url().to_string())
-                ))
+                let kind = if e.is_connect() { CallError::Unreachable } else { CallError::Api };
+                kind(format!("Telegram {method} failed: {}", self.scrub(&e.without_url().to_string())))
             })?;
         let status = response.status();
         let bytes = response.bytes().await.map_err(|e| {
@@ -380,7 +400,7 @@ impl TelegramAdapter {
             }
             tracing::warn!("Telegram {method} is rate limited; retrying the same call in {wait:.1}s");
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                _ = tokio::time::sleep(clite_core::seconds(wait)) => {}
                 _ = self.stop.cancelled() => return Err(CallError::Flood { method: method.into(), wait, attempts }),
             }
         }
@@ -421,60 +441,60 @@ impl TelegramAdapter {
         }
     }
 
-    async fn deliver(&self, inbound: Inbound) {
-        if let Some(inbox) = self.inbox.lock().unwrap().as_ref() {
-            let _ = inbox.send(inbound);
-        }
+    /// Hand `inbound` to the runner. False when there is none (any more).
+    fn deliver(&self, inbound: Inbound) -> bool {
+        self.inbox.lock().unwrap().as_ref().is_some_and(|inbox| inbox.send(inbound).is_ok())
     }
 
-    /// Run one update unless it is a redelivery. `true` when a receipt was added.
+    /// Handle one update, once: an unconfirmed one comes again, and over a webhook two copies of
+    /// it may come at the same time. False when nobody took it, so it should come again.
     pub async fn handle_update(&self, update: &Value) -> bool {
-        let Some(update_id) = update.get("update_id").and_then(Value::as_i64) else { return false };
+        let Some(update_id) = update.get("update_id").and_then(Value::as_i64) else { return true };
         self.offset.fetch_max(update_id + 1, Ordering::SeqCst);
         let bot_id = self.bot_id.read().unwrap().clone();
-        if self.receipts.lock().unwrap().seen(&bot_id, update_id) {
+        if !self.receipts.lock().unwrap().claim(&bot_id, update_id) {
             tracing::info!("Telegram redelivered update {update_id}, which was already handled; skipping it");
-            return false;
+            return true;
         }
-        if let Some(callback) = update.get("callback_query") {
-            self.handle_callback(callback).await;
+        let taken = if let Some(callback) = update.get("callback_query") {
+            self.handle_callback(callback).await
         } else if let Some(reaction) = update.get("message_reaction") {
-            if let Some(inbound) = reaction_inbound(reaction) {
-                self.deliver(inbound).await;
-            }
+            reaction_inbound(reaction).is_none_or(|inbound| self.deliver(inbound))
         } else if let Some(stopped) = update.get("stopped_message_generation") {
-            self.generation_stopped(stopped).await;
-        } else if let Some(event) = self.to_event(update) {
-            self.deliver(Inbound::Message(event)).await;
+            self.generation_stopped(stopped)
+        } else {
+            self.to_event(update).is_none_or(|event| self.deliver(Inbound::Message(event)))
+        };
+        if !taken {
+            self.receipts.lock().unwrap().release(&bot_id, update_id);
         }
-        self.receipts.lock().unwrap().record(&bot_id, update_id);
-        true
+        taken
     }
 
     /// The user pressed a draft's stop button (`stopped_message_generation`). The update carries
     /// no sender, so only a draft this adapter is streaming now can be stopped: its id ties it
     /// to the turn that showed the button.
-    async fn generation_stopped(&self, stopped: &Value) {
+    fn generation_stopped(&self, stopped: &Value) -> bool {
         let chat_id = id_text(stopped.pointer("/chat/id"));
-        let Some(draft_id) = stopped.get("draft_id").and_then(Value::as_i64) else { return };
+        let Some(draft_id) = stopped.get("draft_id").and_then(Value::as_i64) else { return true };
         let source = self.drafts.lock().unwrap().remove(&(chat_id.clone(), draft_id));
-        if let Some(source) = source {
+        source.is_none_or(|source| {
             tracing::info!("telegram: the user stopped the answer being written in {chat_id}");
-            self.deliver(Inbound::Stop { source }).await;
-        }
+            self.deliver(Inbound::Stop { source })
+        })
     }
 
-    async fn handle_callback(&self, callback: &Value) {
+    async fn handle_callback(&self, callback: &Value) -> bool {
         let callback_id = id_text(callback.get("id"));
         let data = callback.get("data").and_then(Value::as_str).unwrap_or("").to_string();
         if !crate::controls::is_runner_callback(&data) {
             self.answer_callback(&callback_id, "Unsupported action.").await;
-            return;
+            return true;
         }
         let message = callback.get("message").cloned().unwrap_or(Value::Null);
         let (Some(chat), Some(sender)) = (message.get("chat"), callback.get("from")) else {
             self.answer_callback(&callback_id, "Invalid selection.").await;
-            return;
+            return true;
         };
         let source = SessionSource {
             platform: "telegram".into(),
@@ -489,7 +509,7 @@ impl TelegramAdapter {
             chat_name: chat.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
         };
         let message_id = id_text(message.get("message_id"));
-        self.deliver(Inbound::Callback(CallbackEvent { source, callback_id, data, message_id })).await;
+        self.deliver(Inbound::Callback(CallbackEvent { source, callback_id, data, message_id }))
     }
 
     /// A Bot API update as a message; `None` for updates the agent should not see.
@@ -563,34 +583,26 @@ impl TelegramAdapter {
                 _ = self.stop.cancelled() => return,
                 r = self.call("getUpdates", payload, Duration::from_secs(self.poll_timeout + 10), true) => r,
             };
-            let wait = match result {
+            let error = match result {
                 Ok(updates) => {
                     conflicts = 0;
-                    let mut recorded = false;
                     for update in updates.as_array().into_iter().flatten() {
-                        recorded |= self.handle_update(update).await;
+                        self.handle_update(update).await;
                     }
-                    if recorded {
-                        self.receipts.lock().unwrap().flush();
-                    }
+                    self.receipts.lock().unwrap().flush();
                     continue;
                 }
-                Err(CallError::Conflict(_)) => {
-                    conflicts += 1;
-                    let wait = conflict_backoff(conflicts);
-                    tracing::warn!(
-                        "Telegram polling conflict ({conflicts}): another getUpdates session holds this token; waiting {wait:.0}s"
-                    );
-                    wait
-                }
-                Err(e) => {
-                    tracing::warn!("Telegram polling failed: {e}");
-                    5.0
-                }
+                Err(error) => error,
             };
+            if matches!(error, CallError::Conflict(_)) {
+                conflicts += 1;
+                tracing::warn!("another getUpdates session holds the Telegram token ({conflicts} in a row)");
+            }
+            let wait = poll_pause(&error, conflicts);
+            tracing::warn!("Telegram polling failed; again in {wait:.0}s: {error}");
             tokio::select! {
                 _ = self.stop.cancelled() => return,
-                _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                _ = tokio::time::sleep(clite_core::seconds(wait)) => {}
             }
         }
     }
@@ -615,6 +627,8 @@ impl TelegramAdapter {
             );
         };
         self.identify().await?;
+        // Known first: updates may come before Telegram has answered this call.
+        *self.webhook_secret.write().unwrap() = Some(secret.clone());
         self.call_short(
             "setWebhook",
             json!({
@@ -626,7 +640,6 @@ impl TelegramAdapter {
         )
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-        *self.webhook_secret.write().unwrap() = Some(secret);
         self.webhook_mode.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -849,7 +862,7 @@ impl Platform for TelegramAdapter {
         }
         match self.send_formatted("sendMessage", payload, text).await {
             Ok(result) => SendResult::ok(id_text(result.get("message_id"))),
-            Err(e) => SendResult::failed(e.to_string()),
+            Err(e) => e.into(),
         }
     }
 
@@ -1057,10 +1070,9 @@ impl Platform for TelegramAdapter {
         if !update.is_object() {
             return (400, false);
         }
-        if self.handle_update(&update).await {
-            self.receipts.lock().unwrap().flush();
-        }
-        (200, true)
+        let taken = self.handle_update(&update).await;
+        self.receipts.lock().unwrap().flush();
+        if taken { (200, true) } else { (503, false) }
     }
 }
 

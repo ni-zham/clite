@@ -9,17 +9,19 @@ use clite_rpc::hub::DefaultFactory;
 use crate::event::{Attachment, ChatType, MessageEvent};
 use crate::local::LocalAdapter;
 use crate::platform::Platform;
-use crate::runner::{Runner, RunnerOptions, daily_reset_due, parse_approval};
+use crate::questions::parse_approval;
+use crate::runner::{Runner, RunnerOptions, daily_reset_due};
 use clite_core::ApprovalChoice;
 
 mod operator;
 mod pickers;
+mod races;
 mod runner;
 
 const WAIT: Duration = Duration::from_secs(15);
 
 struct Harness {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     runner: Arc<Runner>,
     local: Arc<LocalAdapter>,
     work: std::path::PathBuf,
@@ -36,13 +38,19 @@ async fn harness_with(extra: &str, local: Arc<LocalAdapter>) -> Harness {
         work.display()
     );
     std::fs::write(home.join("config.yaml"), config).unwrap();
-    let paths = clite_core::Paths::at(&home);
+    start_at(dir, local).await
+}
+
+/// A gateway on the home in `dir`.
+async fn start_at(dir: tempfile::TempDir, local: Arc<LocalAdapter>) -> Harness {
+    let paths = clite_core::Paths::at(dir.path().join("home"));
     let mut factory = DefaultFactory::new(paths.clone());
     factory.provider = Some("mock".into());
     let runner = Runner::new(RunnerOptions { paths, factory: Arc::new(factory) });
     runner.add_platform(local.clone() as Arc<dyn Platform>).await.unwrap();
     runner.start();
-    Harness { _dir: dir, runner, local, work }
+    let work = dir.path().join("work");
+    Harness { dir, runner, local, work }
 }
 
 async fn harness() -> Harness {

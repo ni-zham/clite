@@ -21,7 +21,9 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls;
 use tokio_rustls::server::TlsStream;
 
+use clite_core::process::stop_requested;
 use clite_rpc::Hub;
+use tokio_util::sync::CancellationToken;
 
 use crate::app::{AppOptions, Peer};
 use crate::tokens::new_secret;
@@ -175,7 +177,7 @@ pub fn tls_acceptor(cert: &std::path::Path, key: &std::path::Path) -> anyhow::Re
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-/// Serve until Ctrl+C. Returns the process exit code.
+/// Serve until the process is asked to stop. Returns the process exit code.
 pub async fn serve(hub: Arc<Hub>, options: ServeOptions) -> anyhow::Result<i32> {
     let tls = match (&options.tls_cert, &options.tls_key) {
         (Some(cert), Some(key)) => Some(tls_acceptor(cert, key)?),
@@ -197,7 +199,7 @@ pub async fn serve(hub: Arc<Hub>, options: ServeOptions) -> anyhow::Result<i32> 
     // Before the ready line: a client that reacts to it may ask for the pages right away.
     let plugin_origin =
         crate::plugin_pages::start(&bind_host, &hub.factory.paths(), &hub.factory.config()).await?;
-    let app = crate::app::build(
+    let state = crate::app::state(
         hub.clone(),
         AppOptions {
             token: token.clone(),
@@ -206,6 +208,7 @@ pub async fn serve(hub: Arc<Hub>, options: ServeOptions) -> anyhow::Result<i32> 
             dashboard_dir: options.dashboard_dir.clone(),
             throttle: None,
             plugin_origin: plugin_origin.unwrap_or_default(),
+            ping_every: None,
         },
     )?;
     let scheme = if tls.is_some() { "https" } else { "http" };
@@ -236,29 +239,39 @@ pub async fn serve(hub: Arc<Hub>, options: ServeOptions) -> anyhow::Result<i32> 
     if options.open_browser {
         open_browser(&url);
     }
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    let service = app.into_make_service_with_connect_info::<Peer>();
+    let stopping = CancellationToken::new();
+    let service = crate::app::router(state.clone()).into_make_service_with_connect_info::<Peer>();
     let served = async {
+        let stopping = stopping.clone().cancelled_owned();
         match tls {
             Some(acceptor) => {
                 axum::serve(TlsListener::new(listener, acceptor)?, service)
-                    .with_graceful_shutdown(shutdown)
+                    .with_graceful_shutdown(stopping)
                     .await
             }
-            None => axum::serve(listener, service).with_graceful_shutdown(shutdown).await,
+            None => axum::serve(listener, service).with_graceful_shutdown(stopping).await,
         }
     };
-    // Open sockets may hold a graceful stop forever; give them a moment, then go.
+    tokio::pin!(served);
     tokio::select! {
-        result = served => result?,
-        _ = async {
-            let _ = tokio::signal::ctrl_c().await;
-            tokio::time::sleep(Duration::from_secs(3)).await;
-        } => {}
+        result = &mut served => result?,
+        _ = stop_requested() => {
+            stopping.cancel();
+            // The turns that run are stopped and stored, while their clients can still hear of
+            // it. Open sockets may hold a graceful stop forever, so they get a moment only.
+            let end = async {
+                tokio::join!(
+                    hub.shut_down(),
+                    state.calls.shut_down(),
+                    tokio::time::timeout(Duration::from_secs(3), &mut served)
+                )
+            };
+            tokio::select! {
+                _ = end => {}
+                _ = stop_requested() => {} // asked twice: now
+            }
+        }
     }
-    hub.detached.close_all();
     Ok(0)
 }
 

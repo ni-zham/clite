@@ -6,9 +6,7 @@ async fn plain_answer_streams_persists_and_titles() {
     let provider = Scripted::new(vec![Step::Reply(text("Hello there."))]);
     let agent = h.agent(QUIET, provider.clone(), vec![]);
     let (sink, mut rx) = EventSink::channel();
-    assert!(agent.try_begin_turn());
-    let report = agent.run_turn(Message::user("say hello to the team"), sink).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("say hello to the team"), sink, TurnControl::new()).await;
     assert!(report.completed, "{report:?}");
     assert_eq!(report.final_text, "Hello there.");
     let events = drain(&mut rx);
@@ -41,9 +39,7 @@ async fn tool_calls_loop_until_a_final_answer() {
     ]);
     let agent = h.agent(QUIET, provider.clone(), vec![]);
     let (sink, mut rx) = EventSink::channel();
-    agent.try_begin_turn();
-    let report = agent.run_turn(Message::user("write a"), sink).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("write a"), sink, TurnControl::new()).await;
     assert!(report.completed);
     assert_eq!(report.final_text, "done");
     assert_eq!(report.api_calls, 2);
@@ -74,10 +70,8 @@ async fn read_only_tools_run_in_parallel_and_keep_order() {
         Step::Reply(text("ok")),
     ]);
     let agent = h.agent(QUIET, provider, vec![]);
-    agent.try_begin_turn();
     let started = Instant::now();
-    let report = agent.run_turn(Message::user("read"), EventSink::none()).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("read"), EventSink::none(), TurnControl::new()).await;
     assert!(report.completed);
     assert!(started.elapsed() < Duration::from_millis(440), "ran sequentially: {:?}", started.elapsed());
     assert_eq!(*h.done.lock().unwrap(), vec!["fast", "mid", "slow"]);
@@ -102,9 +96,7 @@ async fn mixed_batches_run_sequentially_in_order() {
         Step::Reply(text("ok")),
     ]);
     let agent = h.agent(QUIET, provider, vec![]);
-    agent.try_begin_turn();
-    agent.run_turn(Message::user("go"), EventSink::none()).await;
-    agent.end_turn();
+    agent.run_turn(Message::user("go"), EventSink::none(), TurnControl::new()).await;
     assert_eq!(*h.done.lock().unwrap(), vec!["r1", "w1", "r2"]);
 }
 
@@ -121,9 +113,7 @@ async fn bad_calls_are_answered_with_errors() {
     });
     let provider = Scripted::new(vec![Step::Reply(response), Step::Reply(text("recovered"))]);
     let agent = h.agent(QUIET, provider, vec![]);
-    agent.try_begin_turn();
-    let report = agent.run_turn(Message::user("go"), EventSink::none()).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("go"), EventSink::none(), TurnControl::new()).await;
     assert_eq!(report.final_text, "recovered");
     let results: Vec<String> =
         agent.messages().iter().filter(|m| m.role == Role::Tool).map(|m| m.text().to_string()).collect();
@@ -143,9 +133,7 @@ async fn max_turns_stops_the_loop() {
         .collect();
     let provider = Scripted::named("test", looping, Some("wrapped up"));
     let agent = h.agent(&format!("{QUIET}agent:\n  max_turns: 3\n"), provider.clone(), vec![]);
-    agent.try_begin_turn();
-    let report = agent.run_turn(Message::user("loop"), EventSink::none()).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("loop"), EventSink::none(), TurnControl::new()).await;
     assert!(provider.calls() <= 5, "{} calls", provider.calls());
     assert!(!report.final_text.is_empty());
     assert_paired(&agent.messages());
@@ -160,9 +148,7 @@ async fn interrupt_mid_tool_answers_every_call() {
     ]))]);
     let agent = h.agent(QUIET, provider, vec![]);
     let (sink, mut rx) = EventSink::channel();
-    agent.try_begin_turn();
-    let a2 = agent.clone();
-    let task = tokio::spawn(async move { a2.run_turn(Message::user("hang"), sink).await });
+    let (task, turn) = start_turn(&agent, "hang", sink);
     loop {
         match rx.recv().await {
             Some(AgentEvent::ToolStart { name, .. }) if name == "hang" => break,
@@ -170,17 +156,13 @@ async fn interrupt_mid_tool_answers_every_call() {
             None => panic!("turn ended before the tool started"),
         }
     }
-    agent.interrupt();
+    turn.cancel().cancel();
     let report = tokio::time::timeout(Duration::from_secs(5), task).await.expect("interrupt hung").unwrap();
-    agent.end_turn();
     assert!(report.interrupted);
     assert!(!report.completed);
     let messages = agent.messages();
     assert_paired(&messages);
     assert!(h.done.lock().unwrap().is_empty(), "the second call must not run after the interrupt");
-    // The next turn works.
-    assert!(agent.try_begin_turn());
-    agent.end_turn();
 }
 
 #[tokio::test]
@@ -189,9 +171,7 @@ async fn interrupt_mid_stream_keeps_history_consistent() {
     let provider = Scripted::new(vec![Step::Hang, Step::Reply(text("second answer"))]);
     let agent = h.agent(QUIET, provider, vec![]);
     let (sink, mut rx) = EventSink::channel();
-    agent.try_begin_turn();
-    let a2 = agent.clone();
-    let task = tokio::spawn(async move { a2.run_turn(Message::user("first"), sink).await });
+    let (task, turn) = start_turn(&agent, "first", sink);
     loop {
         match rx.recv().await {
             Some(AgentEvent::Delta { .. }) => break,
@@ -199,17 +179,14 @@ async fn interrupt_mid_stream_keeps_history_consistent() {
             None => panic!("no delta"),
         }
     }
-    agent.interrupt();
+    turn.cancel().cancel();
     let report = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
-    agent.end_turn();
     assert!(report.interrupted);
     let messages = agent.messages();
     assert_eq!(messages[0].role, Role::User);
     assert_paired(&messages);
     // A new turn after the interrupt runs normally.
-    agent.try_begin_turn();
-    let report = agent.run_turn(Message::user("again"), EventSink::none()).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("again"), EventSink::none(), TurnControl::new()).await;
     assert!(report.completed);
     assert_eq!(report.final_text, "second answer");
 }
@@ -228,9 +205,7 @@ async fn vision_analyze_asks_the_helper_model_and_returns_only_its_text() {
     setup.tools.push(Arc::new(clite_tools::media::vision::VisionAnalyzeTool));
     let agent = Agent::new(setup, None, route("test"), provider.clone());
     let (sink, _rx) = EventSink::channel();
-    agent.try_begin_turn();
-    let report = agent.run_turn(Message::user("look at pic.png"), sink).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("look at pic.png"), sink, TurnControl::new()).await;
     assert_eq!(report.final_text, "It is red.");
     let requests = provider.requests.lock().unwrap().clone();
     // The helper request carries the picture and the question, and no tools.
@@ -260,9 +235,7 @@ async fn vision_analyze_asks_the_helper_model_and_returns_only_its_text() {
     setup.tools.push(Arc::new(clite_tools::media::vision::VisionAnalyzeTool));
     let agent = Agent::new(setup, None, route("test"), provider.clone());
     let (sink, _rx) = EventSink::channel();
-    agent.try_begin_turn();
-    agent.run_turn(Message::user("look"), sink).await;
-    agent.end_turn();
+    agent.run_turn(Message::user("look"), sink, TurnControl::new()).await;
     let requests = provider.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 2, "no helper request for a bad path");
     let results: Vec<String> = requests[1]
@@ -303,19 +276,14 @@ async fn an_interrupt_ends_the_command_that_runs() {
         let mut setup = h.setup(config(QUIET), source);
         setup.tools = clite_tools::builtin_tools();
         let agent = Agent::new(setup, None, route("test"), provider);
-        assert!(agent.try_begin_turn());
-        let turn = {
-            let agent = agent.clone();
-            tokio::spawn(async move { agent.run_turn(Message::user("go"), EventSink::none()).await })
-        };
+        let (turn, control) = start_turn(&agent, "go", EventSink::none());
         let begun = Instant::now();
         while !runs(&marker) {
             assert!(begun.elapsed() < Duration::from_secs(10), "the command never started");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        agent.interrupt();
+        control.cancel().cancel();
         let report = tokio::time::timeout(Duration::from_secs(10), turn).await.unwrap().unwrap();
-        agent.end_turn();
         assert!(report.interrupted, "{report:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
         if runs(&marker) {

@@ -11,9 +11,8 @@ use once_cell::sync::Lazy;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-/// The installed languages per binary (`None`: the binary did not run).
-static LANGUAGES: Lazy<Mutex<HashMap<String, Option<Vec<String>>>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+/// The installed languages per binary that runs.
+static LANGUAGES: Lazy<Mutex<HashMap<String, Vec<String>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tesseract {
@@ -30,12 +29,13 @@ impl Tesseract {
         let cached = LANGUAGES.lock().unwrap().get(binary).cloned();
         let installed = match cached {
             Some(found) => found,
+            // One that does not run is tried again the next time: it may be installed by then.
             None => {
-                let found = list_languages(binary).await;
+                let found = list_languages(binary).await?;
                 LANGUAGES.lock().unwrap().insert(binary.to_string(), found.clone());
                 found
             }
-        }?;
+        };
         Some(Tesseract { binary: binary.to_string(), languages: pick_languages(wanted, &installed) })
     }
 

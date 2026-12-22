@@ -108,7 +108,7 @@ impl Settings {
             keep_images: config.get_bool("ocr.keep_images", false),
             cache: config.get_bool("ocr.cache", true),
             max_images: positive("attachments.max_images", 8) as usize,
-            max_image_bytes: positive("attachments.max_bytes", 5_000_000),
+            max_image_bytes: config.attachment_limits().bytes,
         }
     }
 }
@@ -131,7 +131,8 @@ pub struct PendingFile {
 /// What reading the files gave the message.
 #[derive(Debug, Default)]
 pub struct Prepared {
-    /// The `<attachment-text>` block for the message text (empty: nothing to add).
+    /// The `<attachment-text>` block for the message text (empty: nothing to add). After an
+    /// interrupt it says where the files are.
     pub text: String,
     /// Pictures for the main model.
     pub parts: Vec<Value>,
@@ -372,6 +373,50 @@ pub async fn prepare(
     if s.mode == Mode::Off {
         return untouched(files);
     }
+    let unread = wrap(&files.iter().map(left_for_tools).collect::<Vec<_>>().join("\n"));
+    let meter =
+        Arc::new(Meter { agent: agent.clone(), events: events.clone(), spent: Mutex::new(Spent::default()) });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            Prepared { text: unread, interrupted: true, spent: meter.spent(), ..Default::default() }
+        }
+        prepared = read_all(agent, s, files, events, &meter, cancel) => prepared,
+    }
+}
+
+/// Where page pictures are drawn. Gone when the reading is over, also when it was stopped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(home: &Path) -> Scratch {
+        let all = home.join("cache").join("ocr-pages");
+        let _ = clite_core::io::private_dir(&all);
+        // What a process that died in the middle left there.
+        for entry in std::fs::read_dir(&all).into_iter().flatten().flatten() {
+            let age = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|age| age > Duration::from_secs(24 * 3600)) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        Scratch(all.join(uuid::Uuid::new_v4().to_string()))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn read_all(
+    agent: &Arc<Agent>,
+    s: Settings,
+    files: Vec<PendingFile>,
+    events: &EventSink,
+    meter: &Arc<Meter>,
+    cancel: &CancellationToken,
+) -> Prepared {
     let chain = engines(agent, &s).await;
     let has_pdf = files.iter().any(|f| f.kind == FileKind::Pdf);
     if chain.is_empty() && !has_pdf && s.main_model_sees {
@@ -390,8 +435,7 @@ pub async fn prepare(
     );
 
     let cache = Cache::new(&agent.setup().paths.home, s.cache);
-    let scratch =
-        agent.setup().paths.home.join("cache").join("ocr-pages").join(uuid::Uuid::new_v4().to_string());
+    let scratch = Scratch::new(&agent.setup().paths.home);
     let mut pieces: Vec<Vec<Piece>> = files.iter().map(|_| Vec::new()).collect();
     let mut units = Vec::new();
     let mut pdfs: Vec<Option<Pdf>> = files.iter().map(|_| None).collect();
@@ -441,8 +485,6 @@ pub async fn prepare(
     let chain = Arc::new(chain);
     let s = Arc::new(s);
     let cache = Arc::new(cache);
-    let meter =
-        Arc::new(Meter { agent: agent.clone(), events: events.clone(), spent: Mutex::new(Spent::default()) });
     let results: Vec<(usize, Option<u32>, Outcome)> = futures::stream::iter(units.into_iter().map(|unit| {
         let files = files.clone();
         let pdfs = pdfs.clone();
@@ -450,7 +492,7 @@ pub async fn prepare(
         let s = s.clone();
         let cache = cache.clone();
         let meter = meter.clone();
-        let scratch = scratch.clone();
+        let scratch = scratch.0.clone();
         let cancel = cancel.clone();
         async move {
             let outcome =
@@ -461,12 +503,8 @@ pub async fn prepare(
     .buffered(s.max_parallel)
     .collect()
     .await;
-    let _ = tokio::fs::remove_dir_all(&scratch).await;
+    drop(scratch);
     cache.prune();
-    let spent = meter.spent();
-    if cancel.is_cancelled() {
-        return Prepared { interrupted: true, spent, ..Default::default() };
-    }
 
     let mut parts = Vec::new();
     let (mut read, mut cached, mut for_main) = (0usize, 0usize, 0usize);
@@ -524,21 +562,17 @@ pub async fn prepare(
     let summary =
         format!("Attachments ready: {} ({:.1}s).", said.join(", "), started.elapsed().as_secs_f64());
     events.status(StatusKind::Reading, summary);
-    Prepared { text, parts, interrupted: false, spent }
+    Prepared { text, parts, interrupted: false, spent: meter.spent() }
 }
 
 /// No reading in advance: pictures go to the main model, a PDF is left for the file tools.
 fn untouched(files: Vec<PendingFile>) -> Prepared {
     let mut parts = Vec::new();
     let mut notes = Vec::new();
-    for file in files {
-        match (file.kind, file.part) {
+    for mut file in files {
+        match (file.kind, file.part.take()) {
             (FileKind::Image, Some(part)) => parts.push(part),
-            _ => notes.push(format!(
-                "The user attached {}, saved at {}. Read it with the file tools if it is relevant.",
-                display_name(&file.path),
-                file.path.display()
-            )),
+            _ => notes.push(left_for_tools(&file)),
         }
     }
     let text = if notes.is_empty() { String::new() } else { wrap(&notes.join("\n")) };
@@ -637,6 +671,14 @@ async fn read_unit(
     }
     let why = if reasons.is_empty() { "no OCR engine is set up".to_string() } else { reasons.join("; ") };
     Outcome::Unread { pictures: parts, why }
+}
+
+fn left_for_tools(file: &PendingFile) -> String {
+    format!(
+        "The user attached {}, saved at {}. Read it with the file tools if it is relevant.",
+        display_name(&file.path),
+        file.path.display()
+    )
 }
 
 fn display_name(path: &Path) -> String {

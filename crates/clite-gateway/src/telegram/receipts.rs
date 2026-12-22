@@ -3,7 +3,7 @@
 //! keeps an unconfirmed update) and in `<home>/telegram_update_receipts_<bot id>.json`, so a
 //! gateway that restarts mid-poll still recognises a redelivery.
 //!
-//! The receipt is written after the update was handled, so a crash in between replays it.
+//! The file is written after the update was handled, so a crash in between replays it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -73,18 +73,22 @@ impl UpdateReceipts {
         self.trim();
     }
 
-    pub fn seen(&mut self, bot_id: &str, update_id: i64) -> bool {
+    /// Take an update to handle it. False when that was done before, or is being done.
+    pub fn claim(&mut self, bot_id: &str, update_id: i64) -> bool {
         self.load(bot_id);
-        self.seen.contains_key(&Self::key(bot_id, update_id))
-    }
-
-    pub fn record(&mut self, bot_id: &str, update_id: i64) {
-        self.load(bot_id);
-        self.seen.insert(Self::key(bot_id, update_id), now());
-        let cutoff = now() - self.ttl;
-        self.seen.retain(|_, stamp| *stamp > cutoff);
+        let now = now();
+        if self.seen.insert(Self::key(bot_id, update_id), now).is_some() {
+            return false;
+        }
+        self.seen.retain(|_, stamp| *stamp > now - self.ttl);
         self.trim();
         self.dirty.insert(bot_id.to_string());
+        true
+    }
+
+    /// It was not handled after all: the next copy counts.
+    pub fn release(&mut self, bot_id: &str, update_id: i64) {
+        self.seen.remove(&Self::key(bot_id, update_id));
     }
 
     fn trim(&mut self) {
@@ -129,18 +133,21 @@ mod tests {
     fn receipts_survive_a_restart_and_expire() {
         let dir = tempfile::tempdir().unwrap();
         let mut receipts = UpdateReceipts::new(dir.path());
-        assert!(!receipts.seen("7", 100));
-        receipts.record("7", 100);
+        assert!(receipts.claim("7", 100));
+        assert!(!receipts.claim("7", 100));
+        assert!(receipts.claim("7", 101));
+        receipts.release("7", 101);
         receipts.flush();
         let mut again = UpdateReceipts::new(dir.path());
-        assert!(again.seen("7", 100));
-        assert!(!again.seen("8", 100), "receipts are per bot");
+        assert!(!again.claim("7", 100));
+        assert!(again.claim("7", 101), "it was never handled");
+        assert!(again.claim("8", 100), "receipts are per bot");
 
         let old = now() - RECEIPT_TTL_SECONDS - 10.0;
         std::fs::write(receipt_path(dir.path(), "9"), json!({"update_ids": {"5": old}}).to_string()).unwrap();
-        assert!(!UpdateReceipts::new(dir.path()).seen("9", 5));
+        assert!(UpdateReceipts::new(dir.path()).claim("9", 5));
         std::fs::write(receipt_path(dir.path(), "10"), "not json").unwrap();
-        assert!(!UpdateReceipts::new(dir.path()).seen("10", 5));
+        assert!(UpdateReceipts::new(dir.path()).claim("10", 5));
     }
 
     #[test]
@@ -149,7 +156,7 @@ mod tests {
         let mut receipts = UpdateReceipts::new(dir.path());
         receipts.cap = 3;
         for id in 0..5 {
-            receipts.record("", id);
+            receipts.claim("", id);
         }
         assert_eq!(receipts.seen.len(), 3);
     }

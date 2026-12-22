@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use clite_core::io::{atomic_write_private, private_dir};
 use sha2::{Digest, Sha256};
 
 /// Entries kept; the oldest go first once there are more.
@@ -29,10 +30,8 @@ impl Cache {
 
     pub fn put(&self, key: &str, text: &str) {
         let (Some(dir), Some(file)) = (self.dir.as_ref(), self.file(key)) else { return };
-        if std::fs::create_dir_all(dir).is_err() {
-            return;
-        }
-        let _ = std::fs::write(file, text);
+        // Whole or not at all: half a page would be taken for the page from then on.
+        let _ = private_dir(dir).and_then(|()| atomic_write_private(&file, text.as_bytes()));
     }
 
     /// Drop the oldest entries past the limit.

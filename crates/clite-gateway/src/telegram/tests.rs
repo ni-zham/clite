@@ -215,10 +215,41 @@ async fn a_redelivered_update_is_not_answered_twice() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     *adapter.inbox.lock().unwrap() = Some(tx);
     assert!(adapter.handle_update(&dm(5, 42, "once")).await);
-    assert!(!adapter.handle_update(&dm(5, 42, "once")).await);
+    assert!(adapter.handle_update(&dm(5, 42, "once")).await, "there is nothing more to do with it");
     assert!(matches!(rx.try_recv(), Ok(Inbound::Message(_))));
     assert!(rx.try_recv().is_err());
     assert_eq!(adapter.offset.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_copies_of_an_update_at_once_are_one_message() {
+    let b = bot("").await;
+    let adapter = b.adapter(json!({}));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    *adapter.inbox.lock().unwrap() = Some(tx);
+    for id in 1..=200 {
+        let copies = [0, 1, 2, 3].map(|_| {
+            let adapter = adapter.clone();
+            tokio::spawn(async move { adapter.handle_update(&dm(id, 42, "pushed twice")).await })
+        });
+        for copy in copies {
+            assert!(copy.await.unwrap());
+        }
+    }
+    let mut seen = 0;
+    while rx.try_recv().is_ok() {
+        seen += 1;
+    }
+    assert_eq!(seen, 200);
+}
+
+#[test]
+fn a_failed_poll_waits_as_long_as_it_was_told() {
+    let flood = |wait| CallError::Flood { method: "getUpdates".into(), wait, attempts: 1 };
+    assert_eq!(poll_pause(&flood(40.0), 0), 40.0);
+    assert_eq!(poll_pause(&flood(1.0), 0), 5.0);
+    assert_eq!(poll_pause(&CallError::Conflict("other".into()), 3), 35.0);
+    assert_eq!(poll_pause(&CallError::Api("bad gateway".into()), 0), 5.0);
 }
 
 #[tokio::test]
@@ -245,7 +276,23 @@ async fn flood_control_is_waited_out_and_markdown_falls_back_to_plain() {
     );
     let refused = adapter.send("42", "later", SendOptions::default()).await;
     assert!(!refused.success);
+    assert_eq!(refused.retry_after, Some(Duration::from_secs(60)), "it can go out later");
     assert!(refused.error.unwrap().contains("rate limited"));
+}
+
+#[tokio::test]
+async fn only_what_never_got_there_is_sent_again() {
+    let b = bot("").await;
+    let nobody = b.adapter(json!({"base_url": "http://127.0.0.1:9"}));
+    let failed = nobody.send("42", "hello", SendOptions::default()).await;
+    assert_eq!(failed.retry_after, Some(crate::http::UNREACHABLE_WAIT), "{failed:?}");
+    let adapter = b.adapter(json!({}));
+    b.fake.queue_reply(
+        "sendMessage",
+        json!({"ok": false, "error_code": 403, "description": "Forbidden: bot was blocked by the user"}),
+    );
+    let failed = adapter.send("42", "hello", SendOptions::default()).await;
+    assert!(!failed.success && failed.retry_after.is_none(), "{failed:?}");
 }
 
 #[tokio::test]
@@ -319,6 +366,15 @@ async fn webhook_updates_are_checked_then_delivered() {
         Ok(Inbound::Message(event)) => assert_eq!(event.text, "pushed"),
         other => panic!("expected the message, got {other:?}"),
     }
+
+    // While nobody takes it, Telegram is asked to bring it again, and then it is no redelivery.
+    drop(rx);
+    let body = serde_json::to_vec(&dm(2, 42, "patience")).unwrap();
+    assert_eq!(adapter.handle_webhook(&body, Some("hook-secret-for-tests")).await, (503, false));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    *adapter.inbox.lock().unwrap() = Some(tx);
+    assert_eq!(adapter.handle_webhook(&body, Some("hook-secret-for-tests")).await, (200, true));
+    assert!(matches!(rx.try_recv(), Ok(Inbound::Message(event)) if event.text == "patience"));
     adapter.disconnect().await;
     assert_eq!(b.fake.calls("deleteWebhook").len(), 1);
 }

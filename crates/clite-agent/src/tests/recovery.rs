@@ -14,9 +14,7 @@ async fn retryable_errors_are_retried_with_status() {
     ]);
     let agent = h.agent(QUIET, provider.clone(), vec![]);
     let (sink, mut rx) = EventSink::channel();
-    agent.try_begin_turn();
-    let report = agent.run_turn(Message::user("hi"), sink).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("hi"), sink, TurnControl::new()).await;
     assert!(report.completed, "{report:?}");
     assert_eq!(report.final_text, "after retry");
     assert_eq!(provider.calls(), 2);
@@ -44,9 +42,7 @@ async fn exhausted_retries_fall_back_to_the_next_route() {
         vec![(route("backup"), backup.clone())],
     );
     let (sink, mut rx) = EventSink::channel();
-    agent.try_begin_turn();
-    let report = agent.run_turn(Message::user("hi"), sink).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("hi"), sink, TurnControl::new()).await;
     assert!(report.completed, "{report:?}");
     assert_eq!(report.final_text, "from backup");
     assert_eq!(primary.calls(), 2);
@@ -67,9 +63,7 @@ async fn non_retryable_errors_end_the_turn() {
         retry_after: None,
     })]);
     let agent = h.agent(QUIET, provider.clone(), vec![]);
-    agent.try_begin_turn();
-    let report = agent.run_turn(Message::user("hi"), EventSink::none()).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("hi"), EventSink::none(), TurnControl::new()).await;
     assert!(!report.completed);
     assert!(report.error.as_deref().unwrap_or("").contains("bad key"), "{report:?}");
     assert_eq!(provider.calls(), 1);
@@ -89,9 +83,7 @@ async fn a_failed_call_never_repeats_an_oauth_token() {
         retry_after: None,
     })]);
     let agent = h.agent(QUIET, provider.clone(), vec![]);
-    agent.try_begin_turn();
-    let report = agent.run_turn(Message::user("hi"), EventSink::none()).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("hi"), EventSink::none(), TurnControl::new()).await;
     let error = report.error.clone().unwrap_or_default();
     assert!(error.contains("token [REDACTED] expired"), "{report:?}");
     assert!(!error.contains("fake-other-bearer-value-not-real"), "{report:?}");
@@ -104,9 +96,7 @@ async fn empty_responses_are_retried() {
     let h = harness();
     let provider = Scripted::new(vec![Step::Reply(text("")), Step::Reply(text("real answer"))]);
     let agent = h.agent(QUIET, provider.clone(), vec![]);
-    agent.try_begin_turn();
-    let report = agent.run_turn(Message::user("hi"), EventSink::none()).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("hi"), EventSink::none(), TurnControl::new()).await;
     assert_eq!(report.final_text, "real answer");
     assert_eq!(provider.calls(), 2);
 }
@@ -119,9 +109,7 @@ async fn length_cut_asks_for_a_continuation_with_a_warning() {
     let provider = Scripted::new(vec![Step::Reply(cut), Step::Reply(text("second half"))]);
     let agent = h.agent(QUIET, provider.clone(), vec![]);
     let (sink, mut rx) = EventSink::channel();
-    agent.try_begin_turn();
-    let report = agent.run_turn(Message::user("long"), sink).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("long"), sink, TurnControl::new()).await;
     assert!(report.completed);
     assert_eq!(provider.calls(), 2);
     assert!(!statuses(&drain(&mut rx), StatusKind::Warning).is_empty());
@@ -140,9 +128,7 @@ async fn context_too_long_compresses_and_retries() {
     seed(&agent, 8);
     let before = agent.message_count();
     let (sink, mut rx) = EventSink::channel();
-    agent.try_begin_turn();
-    let report = agent.run_turn(Message::user("next"), sink).await;
-    agent.end_turn();
+    let report = agent.run_turn(Message::user("next"), sink, TurnControl::new()).await;
     assert!(report.completed, "{report:?}");
     assert_eq!(report.final_text, "answer after compression");
     assert!(agent.message_count() < before);
@@ -163,7 +149,7 @@ async fn messages_appended_during_compression_survive() {
     let agent = h.agent(SMALL_PROTECT, provider, vec![]);
     seed(&agent, 6);
     let a2 = agent.clone();
-    let task = tokio::spawn(async move { a2.compress_between_turns(None).await });
+    let task = tokio::spawn(async move { a2.compress_now(None, "manual", &CancellationToken::new()).await });
     // Wait until the summary request is in flight, then append.
     tokio::time::sleep(Duration::from_millis(50)).await;
     agent.append_message(Message::user("arrived while compressing"));
@@ -185,19 +171,22 @@ async fn compression_with_protect_last_zero_does_not_panic() {
         vec![],
     );
     seed(&agent, 5);
-    let result = agent.compress_between_turns(None).await;
+    let result = agent.compress_now(None, "manual", &CancellationToken::new()).await;
     assert!(matches!(result, Compression::Changed { .. } | Compression::Nothing), "{result:?}");
 }
 
 #[tokio::test]
 async fn compress_refuses_while_a_turn_runs() {
     let h = harness();
-    let provider = Scripted::new(vec![Step::Hang]);
-    let agent = h.agent(SMALL_PROTECT, provider, vec![]);
-    seed(&agent, 6);
-    agent.try_begin_turn();
-    assert!(matches!(agent.compress_between_turns(None).await, Compression::Busy));
-    agent.end_turn();
+    let rt = h.runtime(SMALL_PROTECT, Scripted::new(vec![Step::Hang]));
+    seed(&rt.agent(), 6);
+    let (sink, mut rx) = EventSink::channel();
+    let rt2 = rt.clone();
+    let turn = tokio::spawn(async move { rt2.run_turn("hang".into(), sink).await });
+    while !matches!(rx.recv().await, Some(AgentEvent::Delta { .. })) {}
+    assert!(matches!(rt.compress(None).await, Compression::Busy));
+    rt.interrupt();
+    turn.await.unwrap().unwrap();
 }
 
 // ── a process that died in the middle of a turn ─────────────────────────────────────────
@@ -238,12 +227,10 @@ async fn a_call_cut_off_by_a_crash_is_answered_before_the_conversation_goes_on()
         let agent =
             Agent::new(h.setup(config(QUIET), source), Some("s1".into()), route("test"), provider.clone());
         if between_turns {
-            assert!(agent.append_between_turns(Message::assistant("Shall I go on?")));
+            agent.append_closed(Message::assistant("Shall I go on?"));
         }
         for text in ["go on", "and now?"] {
-            assert!(agent.try_begin_turn());
-            let report = agent.run_turn(Message::user(text), EventSink::none()).await;
-            agent.end_turn();
+            let report = agent.run_turn(Message::user(text), EventSink::none(), TurnControl::new()).await;
             assert!(report.completed, "{report:?}");
         }
         for request in provider.requests.lock().unwrap().iter() {

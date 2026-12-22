@@ -14,6 +14,7 @@ pub mod messages;
 pub mod ocr;
 pub mod presentation;
 pub mod prompt;
+pub mod queue;
 pub mod reviewer;
 pub mod runtime;
 mod sampling;
@@ -22,11 +23,14 @@ pub mod slash;
 pub mod store;
 pub mod title;
 pub mod tools;
+pub mod turn;
 pub mod vision;
 
 pub use agent::{Agent, AgentSetup, Compression, DefaultProviderSource, ProviderSource, TurnReport};
+pub use queue::{Begun, BusyMode, Line, Next, Submitted, TURN_END, TurnQueue};
 pub use runtime::*;
 pub use store::{MemStore, Store};
+pub use turn::TurnControl;
 
 #[cfg(test)]
 mod tests;

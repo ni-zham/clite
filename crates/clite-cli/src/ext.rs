@@ -390,7 +390,7 @@ async fn mcp_login(
     };
     let options = clite_ext::mcp::oauth::LoginOptions {
         on_auth_url: &on_url,
-        timeout: std::time::Duration::from_secs_f64(timeout.clamp(5.0, 3600.0)),
+        timeout: clite_core::seconds(timeout.clamp(5.0, 3600.0)),
     };
     match clite_ext::mcp::oauth::login(paths, name, &spec, &options).await {
         Ok(()) => {

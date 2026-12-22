@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Query, Request, State};
 use axum::http::request::Parts;
@@ -40,6 +41,7 @@ use axum::routing::{get, post};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::time::MissedTickBehavior;
 
 use clite_agent::messages::{is_internal, user_visible_text};
 use clite_core::{Config, Paths, Role};
@@ -48,6 +50,7 @@ use clite_state::{ListFilter, SessionDb};
 
 use crate::audit::Audit;
 use crate::auth::{host_allowed, origin_allowed, presented_token};
+use crate::calls::Calls;
 use crate::limits::{TokenThrottle, max_message_bytes, too_large};
 use crate::tokens::{TokenStore, now, same_secret};
 
@@ -55,6 +58,9 @@ pub const WS_UNAUTHORIZED: u16 = 4401;
 pub const WS_TOKEN_REVOKED: u16 = 4403;
 /// RFC 6455 "message too big".
 pub const WS_MESSAGE_TOO_BIG: u16 = 1009;
+/// How often an open socket is asked whether its client is still there. One that says nothing
+/// for three times as long is given up: the network it came over is gone, or its machine sleeps.
+const PING_EVERY: Duration = Duration::from_secs(30);
 
 /// How the app is set up; read once, when it is built.
 pub struct AppOptions {
@@ -70,6 +76,8 @@ pub struct AppOptions {
     pub throttle: Option<Arc<TokenThrottle>>,
     /// Where the plugin page listener answers (`http://127.0.0.1:<port>`), "" when none runs.
     pub plugin_origin: String,
+    /// How often an open socket is pinged; `None` for every 30 seconds.
+    pub ping_every: Option<Duration>,
 }
 
 pub struct AppState {
@@ -85,6 +93,9 @@ pub struct AppState {
     pub config: Config,
     pub max_bytes: usize,
     pub dashboard: Dashboard,
+    /// The turns requests run.
+    pub calls: Calls,
+    pub ping_every: Duration,
     /// The plugin page listener's origin; "" until one runs.
     pub plugin_origin: tokio::sync::Mutex<String>,
 }
@@ -286,6 +297,8 @@ pub fn state(hub: Arc<Hub>, options: AppOptions) -> anyhow::Result<Arc<AppState>
         paths,
         config,
         dashboard,
+        calls: Calls::default(),
+        ping_every: options.ping_every.unwrap_or(PING_EVERY),
         plugin_origin: tokio::sync::Mutex::new(options.plugin_origin),
     }))
 }
@@ -342,7 +355,7 @@ async fn guard(
     if !allowed {
         if delay > 0.0 {
             // The throttle is a wait, not just a count.
-            tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+            tokio::time::sleep(clite_core::seconds(delay)).await;
         }
         return (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": "unauthorized"}))).into_response();
     }
@@ -537,7 +550,7 @@ async fn api_ws(
     upgrade.on_upgrade(move |socket| async move {
         if !allowed {
             if delay > 0.0 {
-                tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+                tokio::time::sleep(clite_core::seconds(delay)).await;
             }
             close(socket, WS_UNAUTHORIZED, "unauthorized").await;
             return;
@@ -581,7 +594,9 @@ async fn serve_socket(
     }
     let (mut sink, mut stream) = socket.split();
     let (close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel::<u16>();
-    let writer = tokio::spawn(async move {
+    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + state.ping_every, state.ping_every);
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut writer = tokio::spawn(async move {
         loop {
             tokio::select! {
                 // A close the reader asked for goes out before the server's own shutdown
@@ -601,12 +616,18 @@ async fn serve_socket(
                     }
                     None => break,
                 },
+                _ = ping.tick() => {
+                    if sink.send(Message::Ping(Bytes::new())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
         let _ = sink.close().await;
     });
     server.announce();
-    while let Some(received) = stream.next().await {
+    let silence = state.ping_every * 3;
+    while let Ok(Some(received)) = tokio::time::timeout(silence, stream.next()).await {
         let text = match received {
             Ok(Message::Text(text)) => text.to_string(),
             Ok(Message::Binary(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
@@ -641,5 +662,8 @@ async fn serve_socket(
     state.audit.record("disconnected", &[("token", &name), ("address", &address)]);
     server.close();
     drop(close_tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    // Towards a client that is gone it may still be sending.
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer).await.is_err() {
+        writer.abort();
+    }
 }

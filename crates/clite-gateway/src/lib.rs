@@ -2,19 +2,25 @@
 //!
 //! A [`platform::Platform`] adapter moves messages for one app (Telegram, Discord, Slack and
 //! WhatsApp here; the [`local::LocalAdapter`] for tests). The [`runner::Runner`] decides who may
-//! talk, which session a message joins, what waits for an approval, and how a turn is shown.
+//! talk and which session a message joins; [`session`] and [`questions`] hold what goes on in one
+//! conversation, and [`live`] shows it.
 
 pub mod controls;
+mod delivery;
 pub mod discord;
 pub mod event;
 pub mod http;
+mod lanes;
 pub mod live;
 pub mod local;
 pub mod media;
+mod operator;
 mod pickers;
 pub mod platform;
+pub mod questions;
 pub mod runner;
 pub mod service;
+pub mod session;
 pub mod slack;
 pub mod split;
 pub mod store;

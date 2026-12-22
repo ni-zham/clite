@@ -27,6 +27,10 @@ struct Fake {
     raw: Mutex<Vec<(String, Vec<u8>)>>,
     frames: Mutex<Vec<Value>>,
     events: Mutex<Option<mpsc::UnboundedSender<Value>>>,
+    /// The address READY names to resume at.
+    resume_url: Mutex<Option<String>>,
+    /// How long a call to this path is held.
+    slow: Mutex<HashMap<String, Duration>>,
     rate_limit: Mutex<HashMap<String, u32>>,
     files: Mutex<HashMap<String, Vec<u8>>>,
     next_id: Mutex<u64>,
@@ -78,6 +82,10 @@ async fn rest(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let path = format!("/{path}");
+    let held = fake.slow.lock().unwrap().get(&path).copied();
+    if let Some(held) = held {
+        tokio::time::sleep(held).await;
+    }
     if let Some(name) = path.strip_prefix("/files/") {
         return match fake.files.lock().unwrap().get(name) {
             Some(data) => data.clone().into_response(),
@@ -142,7 +150,10 @@ async fn gateway_session(fake: Arc<Fake>, mut socket: WebSocket) {
     let Some(Ok(WsMessage::Text(first))) = socket.recv().await else { return };
     let first: Value = serde_json::from_str(first.as_str()).unwrap();
     fake.frames.lock().unwrap().push(first);
-    let ready = json!({"op": 0, "t": "READY", "s": 1, "d": {"session_id": "s1", "user": {"id": BOT}}});
+    let resume_url = fake.resume_url.lock().unwrap().clone();
+    let ready = json!({"op": 0, "t": "READY", "s": 1, "d": {
+        "session_id": "s1", "resume_gateway_url": resume_url, "user": {"id": BOT},
+    }});
     socket.send(WsMessage::Text(ready.to_string().into())).await.unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
     *fake.events.lock().unwrap() = Some(tx);
@@ -277,7 +288,53 @@ async fn rate_limits_are_waited_out_and_errors_never_carry_the_token() {
     .unwrap();
     let failed = broken.send("c1", "hello", SendOptions::default()).await;
     assert!(!failed.success);
+    assert_eq!(failed.retry_after, Some(crate::http::UNREACHABLE_WAIT), "it never got there");
     assert!(!failed.error.unwrap_or_default().contains(TOKEN));
+}
+
+#[tokio::test]
+async fn a_slow_acknowledgement_holds_up_nothing() {
+    let s = server().await;
+    let adapter = s.adapter();
+    let ack = "/interactions/i1/tok/callback";
+    s.fake.slow.lock().unwrap().insert(ack.into(), Duration::from_secs(1));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    adapter.clone().connect(tx).await.unwrap();
+    s.fake.wait_connected().await;
+    s.fake.push(
+        "INTERACTION_CREATE",
+        json!({"type": 3, "id": "i1", "token": "tok", "channel_id": "c1", "user": {"id": "42"},
+               "data": {"custom_id": "ap:k:once"}, "message": {"id": "m9"}}),
+    );
+    s.fake.push("MESSAGE_CREATE", dm("7", "42", "meanwhile"));
+    match tokio::time::timeout(WAIT, rx.recv()).await {
+        Ok(Some(Inbound::Message(event))) => assert_eq!(event.text, "meanwhile"),
+        other => panic!("the message waited for the button: {other:?}"),
+    }
+    assert!(matches!(tokio::time::timeout(WAIT, rx.recv()).await, Ok(Some(Inbound::Callback(_)))));
+    assert_eq!(s.fake.calls("POST", ack).len(), 1, "acknowledged before it is handled");
+    adapter.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_dead_resume_address_is_given_up_but_not_the_session() {
+    let s = server().await;
+    let adapter = s.adapter();
+    *s.fake.resume_url.lock().unwrap() = Some("ws://127.0.0.1:9".into());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    adapter.clone().connect(tx).await.unwrap();
+    s.fake.wait_connected().await;
+    // The connection drops, and nobody is at the address to resume at.
+    *s.fake.events.lock().unwrap() = None;
+    s.fake.wait_connected().await;
+    s.fake.push("MESSAGE_CREATE", dm("8", "42", "back again"));
+    assert!(matches!(
+        tokio::time::timeout(WAIT, rx.recv()).await,
+        Ok(Some(Inbound::Message(event))) if event.text == "back again"
+    ));
+    let opened: Vec<_> = s.fake.frames.lock().unwrap().iter().map(|f| f["op"].as_u64()).collect();
+    assert_eq!(opened, [Some(2), Some(6)], "it went on with the session it had");
+    adapter.disconnect().await;
 }
 
 #[tokio::test]

@@ -15,6 +15,7 @@ pub mod acp;
 mod cron;
 pub mod hub;
 mod methods;
+mod peer;
 pub mod protocol;
 pub mod replay;
 mod secrets;

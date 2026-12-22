@@ -206,7 +206,7 @@ async fn busy_modes_queue_reject_and_steer() {
     let mut c = h.connect();
     let sid = c.create(&h).await;
     c.ok("prompt.submit", json!({"session_id": sid, "text": "!sleep 0.6"})).await;
-    c.event("turn.start").await;
+    c.event("message.delta").await; // the model has its request
 
     let rejected =
         c.err("prompt.submit", json!({"session_id": sid, "text": "x", "busy_mode": "reject"})).await;
@@ -225,14 +225,13 @@ async fn busy_modes_queue_reject_and_steer() {
     let bad = c.err("prompt.submit", json!({"session_id": sid, "text": "x", "busy_mode": "later"})).await;
     assert_eq!(bad["code"], INVALID_PARAMS);
 
-    c.event("turn.complete").await;
+    // The turn goes on until it has read what was added.
+    let done = c.event("turn.complete").await;
+    assert!(done["payload"]["final_response"].as_str().unwrap().contains("go left"), "{done}");
     let started = c.event("queue.update").await;
     assert_eq!(started["payload"]["event"], "started");
     let done = c.event("turn.complete").await;
     assert_eq!(done["payload"]["turn_id"], second);
-    // The first turn made no tool call after the steer, so the note reaches the next turn
-    // (the mock answers its last user message, which is that note).
-    assert!(done["payload"]["final_response"].as_str().unwrap().contains("go left"), "{done}");
 }
 
 #[tokio::test]
@@ -332,8 +331,160 @@ async fn a_dropped_client_reattaches_and_gets_what_it_missed() {
     let done = second.ok("prompt.submit", json!({"session_id": sid, "text": "again"})).await;
     assert_eq!(done["accepted"], true);
     second.event("turn.complete").await;
-    // Only once.
-    assert_eq!(second.err("session.attach", json!({"session_id": sid})).await["code"], SESSION_NOT_FOUND);
+}
+
+/// The message that is sent next, without waiting for the answer.
+fn send(c: &Client, method: &str, params: Value) {
+    c.server.handle_message(json!({"jsonrpc": "2.0", "id": method, "method": method, "params": params}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_client_sends_takes_effect_in_the_order_it_was_sent() {
+    let h = harness();
+    let mut c = h.connect();
+    let sid = c.create(&h).await;
+    c.ok("prompt.submit", json!({"session_id": sid, "text": "!sleep 30"})).await;
+    for n in 0..50 {
+        send(&c, "prompt.submit", json!({"session_id": sid, "text": n.to_string()}));
+    }
+    let items = c.ok("queue.list", json!({"session_id": sid})).await["items"].clone();
+    let texts: Vec<&str> = items.as_array().unwrap().iter().map(|i| i["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, (0..50).map(|n| n.to_string()).collect::<Vec<_>>());
+    c.ok("queue.clear", json!({"session_id": sid})).await;
+    c.ok("session.interrupt", json!({"session_id": sid})).await;
+    c.event("turn.complete").await;
+    // A stop sent right after a message stops that message.
+    for _ in 0..20 {
+        send(&c, "prompt.submit", json!({"session_id": sid, "text": "!sleep 30"}));
+        send(&c, "session.interrupt", json!({"session_id": sid}));
+        assert_eq!(c.event("turn.complete").await["payload"]["interrupted"], true);
+    }
+}
+
+#[tokio::test]
+async fn an_open_session_moves_to_the_connection_that_asks_for_it() {
+    let h = harness();
+    let (mut old, mut new) = (h.connect(), h.connect());
+    let sid = old.create(&h).await;
+    old.ok("prompt.submit", json!({"session_id": sid, "text": "!terminal {\"command\": \"rm -rf build\"}"}))
+        .await;
+    let asked = old.server_request("approval.request").await;
+    // The connection may be dead without anybody having noticed.
+    let attached = new.ok("session.attach", json!({"session_id": sid, "last_seq": 0})).await;
+    assert_eq!(attached["session"]["busy"], true);
+    assert!(attached["events"].as_array().unwrap().iter().any(|e| e["type"] == "turn.start"));
+    // The question that is still open is asked where the client is now.
+    let again = new.server_request("approval.request").await;
+    assert_eq!(again["params"], asked["params"]);
+    old.server.handle_message(json!({"jsonrpc": "2.0", "id": asked["id"], "result": {"choice": "once"}}));
+    new.server.handle_message(json!({"jsonrpc": "2.0", "id": again["id"], "result": {"choice": "deny"}}));
+    assert_eq!(new.event("tool.complete").await["payload"]["failed"], true);
+    new.event("turn.complete").await;
+    // The old connection was told, and has nothing to do with the session any more.
+    assert!(old.event("error").await["payload"]["message"].as_str().unwrap().contains("another window"));
+    assert_eq!(old.err("session.info", json!({"session_id": sid})).await["code"], SESSION_NOT_FOUND);
+    old.server.close();
+    assert_eq!(h.hub.detached.count(), 0);
+    new.ok("session.info", json!({"session_id": sid})).await;
+}
+
+#[tokio::test]
+async fn a_question_waits_for_a_client_that_comes_back() {
+    let h = harness();
+    let (mut first, mut second) = (h.connect(), h.connect());
+    let sid = first.create(&h).await;
+    first
+        .ok("prompt.submit", json!({"session_id": sid, "text": "!terminal {\"command\": \"rm -rf build\"}"}))
+        .await;
+    first.server_request("approval.request").await;
+    first.server.close();
+    second.ok("session.attach", json!({"session_id": sid, "last_seq": 0})).await;
+    let again = second.server_request("approval.request").await;
+    second.server.handle_message(json!({"jsonrpc": "2.0", "id": again["id"], "result": {"choice": "deny"}}));
+    second.event("turn.complete").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conversation_is_open_only_once() {
+    let h = harness();
+    let (mut a, mut b) = (h.connect(), h.connect());
+    let sid = a.create(&h).await;
+    a.ok("prompt.submit", json!({"session_id": sid, "text": "hello"})).await;
+    a.event("turn.complete").await;
+    let stored = a.ok("session.info", json!({"session_id": sid})).await["stored_session_id"].clone();
+
+    // Opened again, in this window or another one, it is the same session.
+    a.ok("prompt.submit", json!({"session_id": sid, "text": "!sleep 1"})).await;
+    assert_eq!(a.ok("session.create", json!({"resume": stored})).await["session_id"], sid);
+    let info = b.ok("session.create", json!({"resume": stored})).await;
+    assert_eq!((info["session_id"].as_str(), info["busy"].as_bool()), (Some(sid.as_str()), Some(true)));
+    // Somewhere else it would be another agent on the same conversation.
+    let elsewhere = json!({"resume": stored, "cwd": h.work.display().to_string()});
+    assert_eq!(b.err("session.create", elsewhere.clone()).await["code"], REQUEST_FAILED);
+    assert_eq!(b.err("session.delete", json!({"stored_session_id": stored})).await["code"], REQUEST_FAILED);
+    b.event("turn.complete").await;
+
+    // A session that only waits for its client is no reason to refuse.
+    b.server.close();
+    let mut c = h.connect();
+    let fresh = c.ok("session.create", elsewhere).await["session_id"].as_str().unwrap().to_string();
+    assert_ne!(fresh, sid);
+    c.ok("session.close", json!({"session_id": fresh})).await;
+
+    // Asked for twice at the same time.
+    let mut d = h.connect();
+    let resume = json!({"resume": stored});
+    let (one, two) =
+        tokio::join!(c.ok("session.create", resume.clone()), d.ok("session.create", resume.clone()));
+    assert_eq!(one["session_id"], two["session_id"]);
+    assert_eq!(h.hub.sessions().len(), 1);
+}
+
+/// A client that comes back again and again, while events are sent without a pause, gets every
+/// one of them once and in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_moves_misses_and_repeats_nothing() {
+    let h = harness();
+    h.hub.log.lock().unwrap().per_session = 100_000;
+    let mut c = h.connect();
+    let sid = c.create(&h).await;
+    let session = c.server.get_session(&sid).unwrap();
+    let telling = std::thread::spawn(move || (0..3000).for_each(|_| session.emit_info()));
+    let mut seen: Vec<u64> = Vec::new();
+    for round in 0..60 {
+        // It has read some of what came, and not the rest.
+        for _ in 0..20 {
+            if let Ok(message) = c.rx.try_recv() {
+                seen.push(message["params"]["seq"].as_u64().unwrap());
+            }
+        }
+        let old = std::mem::replace(&mut c, h.connect());
+        if round % 2 == 0 {
+            old.server.close();
+        }
+        let last = seen.last().copied().unwrap_or(0);
+        let back = c.ok("session.attach", json!({"session_id": sid, "last_seq": last})).await;
+        assert!(c.seen.is_empty(), "nothing arrives before what was missed");
+        seen.extend(back["events"].as_array().unwrap().iter().map(|e| e["seq"].as_u64().unwrap()));
+    }
+    telling.join().unwrap();
+    while let Ok(message) = c.rx.try_recv() {
+        seen.push(message["params"]["seq"].as_u64().unwrap());
+    }
+    let (all, _) = h.hub.log.lock().unwrap().missed(&sid, 0);
+    assert_eq!(seen, all.iter().map(|e| e["seq"].as_u64().unwrap()).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn what_a_background_subagent_does_after_the_turn_is_told() {
+    let h = harness();
+    let mut c = h.connect();
+    let sid = c.create(&h).await;
+    let task = json!({"tasks": [{"goal": "!sleep 0.4"}], "background": true});
+    c.ok("prompt.submit", json!({"session_id": sid, "text": format!("!delegate_task {task}")})).await;
+    c.event("turn.complete").await;
+    c.seen.clear();
+    while c.event("subagent.update").await["payload"]["event"] != "complete" {}
 }
 
 #[tokio::test]
@@ -504,8 +655,57 @@ async fn attachments_memory_and_the_later_features() {
     assert_eq!(c.err("cron.create", json!({})).await["code"], INVALID_PARAMS);
     let tools = c.ok("tools.list", json!({})).await;
     assert!(tools["toolsets"].as_array().unwrap().len() > 3);
-    let logs = c.ok("logs.tail", json!({"lines": 5})).await;
-    assert!(logs["lines"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_log_is_shown_by_level_from_its_end() {
+    let h = harness();
+    let mut c = h.connect();
+    assert!(c.ok("logs.tail", json!({"lines": 5})).await["lines"].as_array().unwrap().is_empty());
+    let file = h.hub.factory.paths().log_file();
+    let mut log = String::new();
+    for n in 0..30_000 {
+        log += &format!("2026-12-22T09:00:00.000000Z  INFO clite: step {n}\n");
+        if n % 10_000 == 0 {
+            log += &format!("2026-12-22T09:00:00.000000Z ERROR clite: broke {n}\n  because of this\n");
+        }
+    }
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, log).unwrap();
+    let all = c.ok("logs.tail", json!({"lines": 2})).await;
+    assert!(all["lines"][1].as_str().unwrap().ends_with("step 29999"));
+    assert_eq!((all["lines"].as_array().unwrap().len(), all["truncated"].as_bool()), (2, Some(true)));
+    for only in [json!({"source": "errors"}), json!({"level": "error"})] {
+        let shown = c.ok("logs.tail", only).await;
+        let lines: Vec<&str> =
+            shown["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        assert!(lines[4].ends_with("broke 20000") && lines[5].trim() == "because of this", "{lines:?}");
+    }
+    assert!(c.ok("logs.tail", json!({"level": "warning"})).await["lines"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_attachment_may_be_as_large_as_its_kind_allows_and_is_private() {
+    use base64::Engine;
+    let h = harness();
+    let config = format!("{QUIET}attachments:\n  max_bytes: 100\n  max_pdf_bytes: 200\n");
+    std::fs::write(h.hub.factory.paths().config_file(), config).unwrap();
+    let mut c = h.connect();
+    let file = |start: &str, len: usize| {
+        let bytes = format!("{start:x<len$}");
+        json!({"name": "a b.pdf", "data": base64::engine::general_purpose::STANDARD.encode(bytes)})
+    };
+    assert_eq!(c.err("attachment.save", file("text", 150)).await["code"], REQUEST_FAILED);
+    assert_eq!(c.err("attachment.save", file("%PDF-1.7", 250)).await["code"], REQUEST_FAILED);
+    let saved = c.ok("attachment.save", file("%PDF-1.7", 150)).await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::path::Path::new(saved["path"].as_str().unwrap());
+        let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(path), mode(path.parent().unwrap())), (0o600, 0o700));
+    }
 }
 
 #[tokio::test]

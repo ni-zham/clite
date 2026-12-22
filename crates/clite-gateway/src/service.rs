@@ -1,7 +1,8 @@
 //! Running the gateway as a long-lived process (port of `service.py`): one gateway per home,
-//! guarded by a lock; on a stop signal new messages are refused while running turns get up to
-//! 110 seconds to finish; `/restart` exits with 75 so the service manager starts it again.
-//! It also writes the per-user systemd unit or macOS LaunchAgent that keeps it running.
+//! guarded by a lock. When it is to stop, the turns that run get some time to finish and new
+//! messages are kept for the next start; a second request ends it at once. `/restart` ends it
+//! with [`RESTART_EXIT_CODE`], for whoever runs it to start it again. This also writes the
+//! per-user systemd unit or macOS LaunchAgent that keeps it running.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,9 +17,17 @@ use crate::platform::{Platform, PlatformFactory};
 use crate::runner::Runner;
 
 pub const SERVICE_NAME: &str = "clite-rust-gateway";
-pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(110);
 /// EX_TEMPFAIL: a non-zero exit, so `Restart=on-failure` brings the gateway back.
 pub const RESTART_EXIT_CODE: i32 = 75;
+
+/// How a gateway is run.
+#[derive(Debug, Clone)]
+pub struct Service {
+    /// How long the turns that run get to finish when it stops.
+    pub drain: Duration,
+    /// The command that starts it again from a console.
+    pub console: String,
+}
 
 /// The adapters this build has, by the name used under `gateway.platforms`.
 pub fn platform_factories() -> Vec<(&'static str, PlatformFactory)> {
@@ -150,7 +159,7 @@ pub fn is_running(home: &Path) -> bool {
 pub async fn run_service(
     runner: Arc<Runner>,
     stop: CancellationToken,
-    drain: Duration,
+    service: Service,
 ) -> anyhow::Result<i32> {
     let _lock = GatewayLock::acquire(&runner.paths.home)?;
     let (started, problems) = connect_platforms(&runner).await;
@@ -162,27 +171,37 @@ pub async fn run_service(
         message.push_str("\nSee `clite-rust gateway status` for how to configure one.");
         anyhow::bail!(message);
     }
+    let drain = service.drain;
+    let _ = runner.service.set(service);
     runner.start();
     write_state(&runner.paths.home, "running", &started);
     println!("Gateway running on {}. Press Ctrl+C to stop.", started.join(", "));
     for line in problems {
         println!("Not started: {line}");
     }
-    let code = tokio::select! {
-        _ = stop.cancelled() => 0,
-        _ = runner.restart.notified() => RESTART_EXIT_CODE,
+    let restarting = tokio::select! {
+        _ = stop.cancelled() => false,
+        _ = runner.restart.notified() => true,
     };
     runner.begin_drain();
-    let deadline = tokio::time::Instant::now() + drain;
-    while runner.has_active_turns().await && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    let finished = async {
+        while runner.has_active_turns().await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        _ = finished => {}
+        _ = tokio::time::sleep(drain) => {}
+        // Asked again: somebody does not want to wait.
+        _ = clite_core::process::stop_requested() => {}
     }
     if runner.has_active_turns().await {
         runner.notify_interrupted().await;
     }
     runner.stop().await;
     write_state(&runner.paths.home, "stopped", &[]);
-    Ok(code)
+    // Asked to stop while it restarted, it does not start again.
+    Ok(if restarting && !stop.is_cancelled() { RESTART_EXIT_CODE } else { 0 })
 }
 
 // ── the user service ─────────────────────────────────────────────────────────────────────
@@ -246,7 +265,7 @@ pub fn render_launch_agent(executable: &str, profile: &str) -> String {
         .map(|a| format!("        <string>{}</string>", xml_escape(a)))
         .collect();
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>{}</string>\n    <key>ProgramArguments</key>\n    <array>\n{}\n    </array>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>\n</dict>\n</plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>{}</string>\n    <key>ProgramArguments</key>\n    <array>\n{}\n    </array>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>\n    <key>ExitTimeOut</key>\n    <integer>120</integer>\n</dict>\n</plist>\n",
         xml_escape(&launch_agent_label(profile)),
         args.join("\n")
     )
@@ -405,6 +424,7 @@ mod tests {
         let plist = render_launch_agent("/bin/clite-rust", "a&b");
         assert!(plist.contains("<string>com.clite-rust.gateway.a&amp;b</string>"));
         assert!(plist.contains("<string>gateway</string>"));
+        assert!(plist.contains("<key>ExitTimeOut</key>"), "launchd leaves the turns time to finish");
         assert_eq!(service_name("default"), "clite-rust-gateway");
         assert_eq!(service_name("work"), "clite-rust-gateway-work");
         let home = Path::new("/home/u");

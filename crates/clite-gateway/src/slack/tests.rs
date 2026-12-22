@@ -28,6 +28,8 @@ struct Fake {
     acks: Mutex<Vec<String>>,
     uploads: Mutex<Vec<Vec<u8>>>,
     events: Mutex<Option<mpsc::UnboundedSender<Value>>>,
+    /// The next connection goes silent after its hello, as over a network that went away.
+    goes_silent: Mutex<bool>,
     rate_limit: Mutex<HashMap<String, u32>>,
     files: Mutex<HashMap<String, Vec<u8>>>,
     next: Mutex<u64>,
@@ -136,6 +138,9 @@ async fn socket(State(fake): State<Arc<Fake>>, upgrade: WebSocketUpgrade) -> axu
 async fn socket_session(fake: Arc<Fake>, mut socket: WebSocket) {
     let hello = json!({"type": "hello", "num_connections": 1});
     socket.send(WsMessage::Text(hello.to_string().into())).await.unwrap();
+    if std::mem::take(&mut *fake.goes_silent.lock().unwrap()) {
+        std::future::pending::<()>().await;
+    }
     let (tx, mut rx) = mpsc::unbounded_channel();
     *fake.events.lock().unwrap() = Some(tx);
     loop {
@@ -274,6 +279,31 @@ async fn rate_limits_are_waited_out_and_errors_never_carry_a_token() {
     .unwrap();
     let failed = broken.send("D1", "hello", SendOptions::default()).await;
     assert!(!failed.error.unwrap_or_default().contains(BOT_TOKEN));
+}
+
+#[tokio::test]
+async fn a_connection_that_went_silent_is_replaced() {
+    let s = server().await;
+    let mut adapter = s.adapter();
+    Arc::get_mut(&mut adapter).unwrap().ping_every = Duration::from_millis(100);
+    *s.fake.goes_silent.lock().unwrap() = true;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    adapter.clone().connect(tx).await.unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while s.fake.events.lock().unwrap().is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "it still listens to the dead connection");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The new one answers the pings, so it stays although nobody says anything.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(s.fake.calls("apps.connections.open").len(), 2);
+    let sender = s.fake.events.lock().unwrap().clone().unwrap();
+    sender.send(events_api("e1", im("1.1", "back again"))).unwrap();
+    assert!(matches!(
+        tokio::time::timeout(WAIT, rx.recv()).await,
+        Ok(Some(Inbound::Message(event))) if event.text == "back again"
+    ));
+    adapter.disconnect().await;
 }
 
 #[tokio::test]

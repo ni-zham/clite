@@ -14,7 +14,7 @@ mod memory;
 mod repl;
 mod skills;
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 
 use clap::Parser;
@@ -25,6 +25,10 @@ use cli::{ChatArgs, Cli, Command, GlobalArgs};
 
 fn main() {
     let cli = Cli::parse();
+    // Asked now: an update may put another file in its place while this runs.
+    let executable = std::env::current_exe();
+    let runs_gateway =
+        matches!(cli.command, Some(Command::Gateway { action: None | Some(cli::GatewayAction::Run { .. }) }));
     // The autonomous loop reaches the memory vault through clite-cron's opener.
     clite_cron::memory::install_memory(clite_memory::cron_link::cron_memory_opener(Some(
         std::sync::Arc::new(clite_tools::gate::redact),
@@ -56,24 +60,29 @@ fn main() {
     };
     let code = runtime.block_on(run(cli)).unwrap_or_else(|e| {
         tracing::error!("{e:#}");
-        eprintln!("clite-rust: {e:#}");
+        // The terminal may be what failed.
+        let _ = writeln!(std::io::stderr(), "clite-rust: {e:#}");
         1
     });
     // Background tool processes (terminal sessions) die with us.
     clite_tools::shutdown();
     clite_ext::mcp::shutdown_mcp_servers();
     runtime.shutdown_timeout(std::time::Duration::from_millis(200));
+    if runs_gateway
+        && code == clite_gateway::service::RESTART_EXIT_CODE
+        && let Ok(executable) = executable
+    {
+        gateway::start_again(&executable);
+    }
     std::process::exit(code);
 }
 
 /// Log to `<home>/logs/clite-rust.log` (never to the terminal, which the TUI owns).
 fn setup_logging(paths: &Paths, config: Option<&Config>) {
-    let dir = paths.logs_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
+    if std::fs::create_dir_all(paths.logs_dir()).is_err() {
         return;
     }
-    let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("clite-rust.log"))
-    else {
+    let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(paths.log_file()) else {
         return;
     };
     let level =
@@ -260,13 +269,13 @@ async fn serve(
     if !args_gateway {
         return clite_server::serve(hub, options).await;
     }
+    // Both begin to stop at the same signal, and what ends the server ends the gateway.
     let stop = tokio_util::sync::CancellationToken::new();
+    gateway::stop_on_signal(stop.clone());
     let gateway = tokio::spawn(gateway::run_in_process(paths.clone(), global.clone(), stop.clone()));
     let code = clite_server::serve(hub, options).await;
     stop.cancel();
-    if let Ok(Err(e)) = gateway.await {
-        eprintln!("clite-rust: gateway: {e:#}");
-    }
+    let _ = gateway.await;
     code
 }
 

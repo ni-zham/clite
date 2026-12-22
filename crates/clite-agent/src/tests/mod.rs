@@ -17,16 +17,18 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc::UnboundedReceiver};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Agent, AgentSetup, Compression, ProviderSource};
+use crate::agent::{Agent, AgentSetup, Compression, ProviderSource, TurnReport};
 use crate::delegation::AgentDelegator;
 use crate::runtime::{Runtime, RuntimeOptions, RuntimeParts, SlashAction};
 use crate::store::{MemStore, Store};
+use crate::turn::TurnControl;
 
 mod delegation;
 mod goal;
 mod hooks;
 mod ocr;
 mod persistence;
+mod queue;
 mod recovery;
 mod runtime;
 mod turn_loop;
@@ -345,6 +347,17 @@ impl Harness {
         )
         .unwrap()
     }
+}
+
+/// A turn of `agent` on a task of its own, and what stops it.
+fn start_turn(
+    agent: &Arc<Agent>,
+    message: &str,
+    events: EventSink,
+) -> (tokio::task::JoinHandle<TurnReport>, Arc<TurnControl>) {
+    let (agent, message, control) = (agent.clone(), Message::user(message), TurnControl::new());
+    let turn = control.clone();
+    (tokio::spawn(async move { agent.run_turn(message, events, turn).await }), control)
 }
 
 fn drain(rx: &mut UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {

@@ -2,17 +2,24 @@
 //! typing indicator, one message listing tool activity that is edited in place, and, where
 //! the platform streams answers, the answer growing in its own message.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use clite_core::{AgentEvent, StatusKind};
 use serde_json::Value;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::event::SessionSource;
-use crate::platform::{Platform, SendOptions};
+use crate::platform::{Platform, SendOptions, send_patiently};
+use crate::runner::Runner;
 use crate::split::split_message;
 
 pub const TYPING_INTERVAL: Duration = Duration::from_millis(3500);
+/// How long an answer waits for an indicator that is on its way.
+const TYPING_END: Duration = Duration::from_secs(2);
 pub const PROGRESS_MAX_LINES: usize = 8;
 pub const TERMINAL_PROGRESS_MAX_COMMAND: usize = 48;
 pub const DEFAULT_MIN_EDIT_INTERVAL: f64 = 0.5;
@@ -21,25 +28,152 @@ pub const DEFAULT_MIN_FIRST_SHOW: usize = 20;
 /// second stays under both with room for the final message.
 pub const DRAFT_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Keep the typing indicator up until the token is cancelled (platforms drop it after a few
-/// seconds, so it is renewed).
-pub fn start_typing(
-    adapter: Arc<dyn Platform>,
-    chat_id: String,
-    thread_id: Option<String>,
-) -> CancellationToken {
-    let token = CancellationToken::new();
-    let stop = token.clone();
-    tokio::spawn(async move {
+/// The typing indicator of a chat, up while this exists (platforms drop it after a few seconds,
+/// so it is renewed).
+pub(crate) struct Typing {
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl Typing {
+    pub fn start(adapter: Arc<dyn Platform>, source: &SessionSource) -> Self {
+        let (stop, source) = (CancellationToken::new(), source.clone());
+        let stopped = stop.clone();
+        let task = tokio::spawn(async move {
+            while !stopped.is_cancelled() {
+                adapter.send_typing(&source.chat_id, source.thread_id.as_deref()).await;
+                let _ = tokio::time::timeout(TYPING_INTERVAL, stopped.cancelled()).await;
+            }
+        });
+        Typing { stop, task }
+    }
+
+    /// Take it down before the answer is sent: one that reaches the platform after the answer
+    /// would stay up for seconds.
+    pub async fn end(mut self) {
+        self.stop.cancel();
+        let _ = tokio::time::timeout(TYPING_END, &mut self.task).await;
+    }
+}
+
+impl Drop for Typing {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// What a chat sees of a turn while it runs.
+pub(crate) struct TurnView {
+    runner: Arc<Runner>,
+    source: SessionSource,
+    /// `display.tool_progress`.
+    level: String,
+    can_edit: bool,
+    progress: Progress,
+    /// The tools shown already (level `new`).
+    seen: HashSet<String>,
+    stream: Option<Stream>,
+}
+
+impl TurnView {
+    pub fn new(
+        runner: Arc<Runner>,
+        adapter: Arc<dyn Platform>,
+        source: &SessionSource,
+        reply_to: Option<String>,
+        level: String,
+    ) -> Self {
+        let config = runner.config();
+        let can_edit = adapter.can_edit();
+        // A native draft where the platform has one (Telegram private chats), else edits when
+        // `streaming` is on.
+        let drafting = can_edit && adapter.can_draft(&source.chat_id);
+        let stream = (drafting || can_edit && adapter.streams_answers()).then(|| {
+            let interval = config.get_f64("display.stream_min_edit_interval");
+            let first = config.get_u64("display.stream_min_first_show");
+            let make = if drafting { Stream::drafting } else { Stream::new };
+            make(
+                adapter.clone(),
+                source.clone(),
+                reply_to,
+                interval.unwrap_or(DEFAULT_MIN_EDIT_INTERVAL),
+                first.map_or(DEFAULT_MIN_FIRST_SHOW, |v| v as usize),
+            )
+        });
+        let progress = Progress::new(adapter, source.clone());
+        TurnView { runner, source: source.clone(), level, can_edit, progress, seen: HashSet::new(), stream }
+    }
+
+    /// Show what happens until `over`: the turn has returned. (Not until nobody can send an
+    /// event any more: a subagent in the background keeps its end.) Returns the answer as far
+    /// as it was streamed.
+    pub async fn follow(
+        mut self,
+        mut events: UnboundedReceiver<AgentEvent>,
+        over: CancellationToken,
+    ) -> Option<Stream> {
+        let mut batch = Vec::new();
         loop {
-            adapter.send_typing(&chat_id, thread_id.as_deref()).await;
-            tokio::select! {
-                _ = stop.cancelled() => return,
-                _ = tokio::time::sleep(TYPING_INTERVAL) => {}
+            let ended = tokio::select! {
+                biased;
+                _ = over.cancelled() => {
+                    while let Ok(event) = events.try_recv() {
+                        batch.push(event);
+                    }
+                    true
+                }
+                got = events.recv_many(&mut batch, 1024) => got == 0,
+            };
+            self.show(std::mem::take(&mut batch)).await;
+            if ended {
+                return self.stream;
             }
         }
-    });
-    token
+    }
+
+    /// Show what happened since the last time, in as few messages and edits as possible: the
+    /// platform takes its time for each, and allows only so many.
+    async fn show(&mut self, events: Vec<AgentEvent>) {
+        let mut said = String::new();
+        for event in events {
+            if !matches!(event, AgentEvent::Delta { .. }) {
+                self.say(&mut said).await;
+            }
+            match event {
+                AgentEvent::Delta { text } => {
+                    self.progress.flush().await;
+                    said.push_str(&text);
+                }
+                AgentEvent::ToolStart { name, args, .. } if self.level == "message" => {
+                    self.runner.reply(&self.source, &tool_message(&name, &args), None, None).await;
+                }
+                AgentEvent::ToolComplete { name, args, result, seconds, .. } if self.can_edit => {
+                    let show = match self.level.as_str() {
+                        "off" | "message" => false,
+                        "new" => self.seen.insert(name.clone()),
+                        _ => true,
+                    };
+                    if show {
+                        self.progress.add(&tool_line(&name, &args, &result, seconds));
+                    }
+                }
+                AgentEvent::Status { kind: StatusKind::Fallback | StatusKind::Compressed, text } => {
+                    self.progress.flush().await;
+                    self.runner.reply(&self.source, &format!("[{text}]"), None, None).await;
+                }
+                _ => {}
+            }
+        }
+        self.say(&mut said).await;
+        self.progress.flush().await;
+    }
+
+    async fn say(&mut self, said: &mut String) {
+        if let Some(stream) = self.stream.as_mut().filter(|_| !said.is_empty()) {
+            stream.push(said).await;
+        }
+        said.clear();
+    }
 }
 
 /// Whether a tool result reads as a failure: an `error` field or a non-zero exit code.
@@ -95,35 +229,43 @@ pub struct Progress {
     source: SessionSource,
     lines: Vec<String>,
     message_id: Option<String>,
+    /// There are lines the message does not show yet.
+    changed: bool,
     broken: bool,
 }
 
 impl Progress {
     pub fn new(adapter: Arc<dyn Platform>, source: SessionSource) -> Self {
-        Progress { adapter, source, lines: Vec::new(), message_id: None, broken: false }
+        Progress { adapter, source, lines: Vec::new(), message_id: None, changed: false, broken: false }
     }
-    pub async fn note(&mut self, line: &str) {
+
+    /// Add a line, for the next [`Progress::flush`].
+    pub fn add(&mut self, line: &str) {
         let line = line.trim();
-        if line.is_empty() || self.broken {
+        if !line.is_empty() {
+            self.lines.push(line.to_string());
+            self.changed = true;
+        }
+    }
+
+    /// Show the lines added since the last time.
+    pub async fn flush(&mut self) {
+        if !std::mem::take(&mut self.changed) || self.broken {
             return;
         }
-        self.lines.push(line.to_string());
         let start = self.lines.len().saturating_sub(PROGRESS_MAX_LINES);
         let body = self.lines[start..].join("\n");
-        match &self.message_id {
+        let chat = &self.source.chat_id;
+        self.broken = match &self.message_id {
+            Some(id) => !self.adapter.edit(chat, id, &body).await,
             None => {
                 let options =
                     SendOptions { thread_id: self.source.thread_id.clone(), ..SendOptions::default() };
-                let sent = self.adapter.send(&self.source.chat_id, &body, options).await;
+                let sent = self.adapter.send(chat, &body, options).await;
                 self.message_id = sent.message_id.filter(|_| sent.success);
-                self.broken = self.message_id.is_none();
+                self.message_id.is_none()
             }
-            Some(id) => {
-                if !self.adapter.edit(&self.source.chat_id, id, &body).await {
-                    self.broken = true;
-                }
-            }
-        }
+        };
     }
 }
 
@@ -166,7 +308,7 @@ impl Stream {
             text: String::new(),
             shown: String::new(),
             last_edit: None,
-            min_interval: Duration::from_secs_f64(min_interval.max(0.0)),
+            min_interval: clite_core::seconds(min_interval),
             min_first_show,
             broken: false,
             draft_id: None,
@@ -301,61 +443,36 @@ impl Stream {
     /// A drafted answer is sent as ordinary messages here; without `final_text` (an interrupted
     /// turn) the part the user watched is sent, so stopping keeps what was already written.
     pub async fn finish(&mut self, final_text: Option<&str>) -> Option<String> {
-        if self.drafting {
-            let text = final_text.map(str::to_string).unwrap_or_else(|| self.text.clone());
-            self.end_draft();
-            return self.send_whole(&text).await;
-        }
+        let drafted = self.drafting.then(|| self.text.clone());
         self.end_draft();
-        let Some(final_text) = final_text else { return self.message_id.clone() };
-        let limit = self.adapter.max_message_length();
+        let Some(text) = final_text.map(str::to_string).or(drafted) else {
+            return self.message_id.clone();
+        };
         let measure = |t: &str| self.adapter.measure(t);
-        let chunks = split_message(final_text, limit, &measure);
-        let Some((first, rest)) = chunks.split_first() else { return self.message_id.clone() };
+        let mut chunks = split_message(&text, self.adapter.max_message_length(), &measure);
+        // The message it grew in becomes its first part. That is tried even when an update was
+        // refused before: the part it shows would stay there beside the whole answer.
         let mut first_id = None;
-        if let Some(id) = self.message_id.clone()
-            && !self.broken
-            && (first == &self.shown || self.adapter.edit(&self.source.chat_id, &id, first).await)
+        if let (Some(id), Some(first)) = (&self.message_id, chunks.first())
+            && (*first == self.shown || self.adapter.edit(&self.source.chat_id, id, first).await)
         {
-            first_id = Some(id);
+            first_id = Some(id.clone());
+            chunks.remove(0);
         }
-        let mut pending: Vec<&String> = Vec::new();
-        if first_id.is_none() {
-            pending.push(first);
-        }
-        pending.extend(rest.iter());
-        for (index, chunk) in pending.into_iter().enumerate() {
+        for chunk in chunks {
             let options = SendOptions {
-                reply_to: if index == 0 && first_id.is_none() { self.reply_to.clone() } else { None },
+                reply_to: if first_id.is_none() { self.reply_to.clone() } else { None },
                 thread_id: self.source.thread_id.clone(),
                 buttons: None,
             };
-            let sent = self.adapter.send(&self.source.chat_id, chunk, options).await;
-            if first_id.is_none() && sent.success {
-                first_id = sent.message_id;
+            let sent = send_patiently(self.adapter.as_ref(), &self.source.chat_id, &chunk, options).await;
+            if !sent.success {
+                let chat = &self.source.chat_id;
+                let why = sent.error.unwrap_or_default();
+                tracing::warn!("send to {}:{chat} failed: {why}", self.source.platform);
+                break;
             }
-        }
-        first_id
-    }
-
-    /// The answer as new messages, the first one replying to the anchor.
-    async fn send_whole(&self, text: &str) -> Option<String> {
-        if text.trim().is_empty() {
-            return None;
-        }
-        let limit = self.adapter.max_message_length();
-        let measure = |t: &str| self.adapter.measure(t);
-        let mut first_id = None;
-        for (index, chunk) in split_message(text, limit, &measure).iter().enumerate() {
-            let options = SendOptions {
-                reply_to: if index == 0 { self.reply_to.clone() } else { None },
-                thread_id: self.source.thread_id.clone(),
-                buttons: None,
-            };
-            let sent = self.adapter.send(&self.source.chat_id, chunk, options).await;
-            if first_id.is_none() && sent.success {
-                first_id = sent.message_id;
-            }
+            first_id = first_id.or(sent.message_id);
         }
         first_id
     }

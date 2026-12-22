@@ -294,18 +294,7 @@ impl InputHistory {
 
     /// Load from `path` (missing or corrupt lines are skipped).
     pub fn load(path: &std::path::Path) -> Self {
-        let mut entries = Vec::new();
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for line in text.lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                if let Ok(serde_json::Value::String(s)) = serde_json::from_str::<serde_json::Value>(line) {
-                    entries.push(s);
-                }
-            }
-        }
-        let mut h = InputHistory::new(entries);
+        let mut h = InputHistory::new(read_entries(path).unwrap_or_default());
         h.file = Some(path.to_path_buf());
         h
     }
@@ -333,20 +322,9 @@ impl InputHistory {
         }
         self.entries.push(t.to_string());
         self.trim();
-        self.save();
-    }
-
-    fn save(&self) {
-        let Some(path) = &self.file else { return };
-        let mut out = String::new();
-        for e in &self.entries {
-            out.push_str(&serde_json::to_string(e).unwrap_or_default());
-            out.push('\n');
+        if let Some(Err(e)) = self.file.as_deref().map(|path| add_entry(path, t)) {
+            tracing::debug!("the input history was not written: {e}");
         }
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = clite_core::io::atomic_write(path, out.as_bytes());
     }
 
     /// ↑: the previous entry; the first press keeps `current` as the draft.
@@ -381,6 +359,31 @@ impl InputHistory {
         self.index = None;
         self.draft.clear();
     }
+}
+
+fn read_entries(path: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let text = String::from_utf8_lossy(&data);
+    Ok(text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
+}
+
+/// Add a line to the file. The other windows of this home add theirs to the same one.
+fn add_entry(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let _lock = clite_core::FileLock::acquire(&path.with_file_name(format!(".{name}.lock")))?;
+    let mut entries = read_entries(path)?;
+    entries.push(text.to_string());
+    let from = entries.len().saturating_sub(HISTORY_MAX);
+    let mut out = String::new();
+    for entry in &entries[from..] {
+        out.push_str(&serde_json::to_string(entry)?);
+        out.push('\n');
+    }
+    clite_core::io::atomic_write_private(path, out.as_bytes())
 }
 
 #[cfg(test)]
@@ -510,6 +513,19 @@ mod tests {
         h.push("new");
         assert_eq!(h.entries().len(), HISTORY_MAX);
         assert_eq!(h.entries().last().map(String::as_str), Some("new"));
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let (mut one, mut two) = (InputHistory::load(&path), InputHistory::load(&path));
+        one.push("from one");
+        two.push("from two");
+        one.push("one again");
+        assert_eq!(InputHistory::load(&path).entries(), ["from one", "from two", "one again"]);
+        // Each window walks through its own lines only.
+        assert_eq!(one.entries(), ["from one", "one again"]);
     }
 
     #[test]

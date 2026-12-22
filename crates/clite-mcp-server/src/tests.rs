@@ -398,8 +398,12 @@ fn worker_entry() {
         return;
     }
     let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(crate::worker::run(tokio::io::stdin(), std::io::stdout(), crate::worker::terminated()))
-        .unwrap();
+    rt.block_on(crate::worker::run(
+        tokio::io::stdin(),
+        std::io::stdout(),
+        clite_core::process::stop_requested(),
+    ))
+    .unwrap();
 }
 
 fn worker_command() -> crate::service::WorkerCommand {

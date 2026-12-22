@@ -17,19 +17,21 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use clite_core::{Config, Paths};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
 use crate::event::{
     Attachment, CallbackEvent, ChatType, Inbound, Keyboard, MessageEvent, SendResult, SessionSource,
 };
-use crate::platform::{Inbox, Platform, SendOptions, allowed_users_of};
+use crate::http::CallFailed;
+use crate::platform::{Backoff, Inbox, Platform, SendOptions, allowed_users_of};
 use crate::split::{char_count, split_message};
 
 pub const TOKEN_ENV: &str = "DISCORD_BOT_TOKEN";
@@ -41,6 +43,8 @@ pub const INTENTS: u64 = 1 | 512 | 4096 | 32768;
 /// What a bot may upload without a boosted server.
 pub const DEFAULT_UPLOAD_LIMIT: u64 = 10 * 1024 * 1024;
 const FILE_HOSTS: &[&str] = &["cdn.discordapp.com", "media.discordapp.net"];
+/// How long opening a Gateway connection may take, up to Discord's HELLO.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Discord's own limits: five rows of five buttons, an 80-character label, a 100-character id.
 const MAX_ROWS: usize = 5;
 const MAX_ROW_BUTTONS: usize = 5;
@@ -68,8 +72,12 @@ struct Resume {
     url: Option<String>,
 }
 
+type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// How a Gateway connection ended.
 enum Outcome {
     Stopped,
+    /// Discord wants a new one.
     Again,
     Fatal(String),
 }
@@ -211,7 +219,7 @@ impl DiscordAdapter {
         method: reqwest::Method,
         endpoint: &str,
         body: Option<&Value>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, CallFailed> {
         for _ in 0..4 {
             let mut request = self
                 .client
@@ -223,26 +231,27 @@ impl DiscordAdapter {
                 request = request.json(body);
             }
             let response = request.send().await.map_err(|e| {
-                format!("Discord network error: {}", self.scrub(&e.without_url().to_string()))
+                let e = e.without_url();
+                CallFailed::network(&e, format!("Discord network error: {}", self.scrub(&e.to_string())))
             })?;
             let status = response.status().as_u16();
             let text = response.text().await.unwrap_or_default();
             let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
             if status == 429 {
                 let wait = parsed.get("retry_after").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.0, 60.0);
-                tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+                tokio::time::sleep(clite_core::seconds(wait)).await;
                 continue;
             }
             if (200..300).contains(&status) {
                 return Ok(parsed);
             }
             let message = parsed.get("message").and_then(Value::as_str).unwrap_or("");
-            return Err(self.scrub(&format!("Discord API error {status}: {message}")));
+            return Err(self.scrub(&format!("Discord API error {status}: {message}")).into());
         }
-        Err("Discord kept rate-limiting the request".into())
+        Err("Discord kept rate-limiting the request".to_string().into())
     }
 
-    async fn deliver(&self, inbound: Inbound) {
+    fn deliver(&self, inbound: Inbound) {
         if let Some(inbox) = self.inbox.lock().unwrap().as_ref() {
             let _ = inbox.send(inbound);
         }
@@ -335,10 +344,10 @@ impl DiscordAdapter {
             data: data.pointer("/data/custom_id").and_then(Value::as_str).unwrap_or("").to_string(),
             message_id: text_of(data.pointer("/message/id")),
         };
-        self.deliver(Inbound::Callback(event)).await;
+        self.deliver(Inbound::Callback(event));
     }
 
-    async fn dispatch(&self, kind: &str, data: &Value) {
+    fn dispatch(self: &Arc<Self>, kind: &str, data: &Value) {
         match kind {
             "READY" => {
                 let mut resume = self.resume.lock().unwrap();
@@ -351,10 +360,14 @@ impl DiscordAdapter {
             }
             "MESSAGE_CREATE" => {
                 if let Some(event) = self.message_event(data) {
-                    self.deliver(Inbound::Message(event)).await;
+                    self.deliver(Inbound::Message(event));
                 }
             }
-            "INTERACTION_CREATE" => self.on_interaction(data).await,
+            // Beside the connection: its heartbeats do not wait for a slow acknowledgement.
+            "INTERACTION_CREATE" => {
+                let (me, data) = (self.clone(), data.clone());
+                tokio::spawn(async move { me.on_interaction(&data).await });
+            }
             _ => {}
         }
     }
@@ -364,22 +377,44 @@ impl DiscordAdapter {
         Message::text(json!({"op": 1, "d": seq}).to_string())
     }
 
-    /// One Gateway connection, from HELLO until it ends.
-    async fn session(&self, url: &str) -> anyhow::Result<Outcome> {
-        let connected = tokio::select! {
-            r = tokio_tungstenite::connect_async(url) => r,
-            _ = self.stop.cancelled() => return Ok(Outcome::Stopped),
+    /// Open a Gateway connection, up to HELLO. Returns it and how often it wants a heartbeat.
+    async fn open(&self) -> anyhow::Result<(Socket, Duration)> {
+        let url = {
+            let resume = self.resume.lock().unwrap();
+            match (&resume.session_id, &resume.url) {
+                (Some(_), Some(url)) => format!("{}/?v=10&encoding=json", url.trim_end_matches('/')),
+                _ => self.gateway_url.clone(),
+            }
         };
-        let (socket, _) = connected?;
+        let opening = async {
+            let (mut socket, _) = tokio_tungstenite::connect_async(&url).await?;
+            let hello = socket
+                .next()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("the Discord gateway closed before HELLO"))??;
+            let hello: Value = serde_json::from_str(hello.to_text().unwrap_or(""))?;
+            let every =
+                hello.pointer("/d/heartbeat_interval").and_then(Value::as_u64).unwrap_or(41_250).max(1000);
+            anyhow::Ok((socket, Duration::from_millis(every)))
+        };
+        let opened = match tokio::time::timeout(OPEN_TIMEOUT, opening).await {
+            Ok(opened) => opened,
+            Err(_) => Err(anyhow::anyhow!("the Discord gateway did not answer")),
+        };
+        if opened.is_err() {
+            // The address to resume at is gone, or was: the session can go on over the usual one.
+            self.resume.lock().unwrap().url = None;
+        }
+        opened
+    }
+
+    /// One Gateway connection, until it ends.
+    async fn session(self: &Arc<Self>) -> anyhow::Result<Outcome> {
+        let Some(opened) = self.stop.run_until_cancelled(self.open()).await else {
+            return Ok(Outcome::Stopped);
+        };
+        let (socket, interval) = opened?;
         let (mut write, mut read) = socket.split();
-        let hello = tokio::time::timeout(Duration::from_secs(30), read.next())
-            .await
-            .map_err(|_| anyhow::anyhow!("Discord sent no HELLO"))?
-            .ok_or_else(|| anyhow::anyhow!("the Discord gateway closed before HELLO"))??;
-        let hello: Value = serde_json::from_str(hello.to_text().unwrap_or(""))?;
-        let interval =
-            hello.pointer("/d/heartbeat_interval").and_then(Value::as_u64).unwrap_or(41_250).max(1000);
-        let interval = Duration::from_millis(interval);
         let opening = {
             let resume = self.resume.lock().unwrap();
             match (&resume.session_id, resume.seq) {
@@ -395,6 +430,8 @@ impl DiscordAdapter {
         };
         write.send(Message::text(opening.to_string())).await?;
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        // After a pause (a machine that slept) the acknowledgement needs its time again.
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut acked = true;
         loop {
             tokio::select! {
@@ -433,7 +470,7 @@ impl DiscordAdapter {
                             match payload.get("op").and_then(Value::as_u64) {
                                 Some(0) => {
                                     let kind = payload.get("t").and_then(Value::as_str).unwrap_or("");
-                                    self.dispatch(kind, payload.get("d").unwrap_or(&Value::Null)).await;
+                                    self.dispatch(kind, payload.get("d").unwrap_or(&Value::Null));
                                 }
                                 Some(1) => write.send(self.heartbeat()).await?,
                                 Some(7) => return Ok(Outcome::Again),
@@ -441,7 +478,6 @@ impl DiscordAdapter {
                                     if !payload.get("d").and_then(Value::as_bool).unwrap_or(false) {
                                         *self.resume.lock().unwrap() = Resume::default();
                                     }
-                                    tokio::time::sleep(Duration::from_secs(2)).await;
                                     return Ok(Outcome::Again);
                                 }
                                 Some(11) => acked = true,
@@ -456,33 +492,22 @@ impl DiscordAdapter {
     }
 
     async fn run(self: Arc<Self>) {
-        let mut backoff = 1.0f64;
-        while !self.stop.is_cancelled() {
-            let url = {
-                let resume = self.resume.lock().unwrap();
-                match (&resume.session_id, &resume.url) {
-                    (Some(_), Some(url)) => format!("{}/?v=10&encoding=json", url.trim_end_matches('/')),
-                    _ => self.gateway_url.clone(),
-                }
-            };
-            match self.session(&url).await {
-                Ok(Outcome::Stopped) => break,
-                Ok(Outcome::Again) => backoff = 1.0,
+        let mut backoff = Backoff::default();
+        loop {
+            let began = Instant::now();
+            let why = match self.session().await {
+                Ok(Outcome::Stopped) => return,
                 Ok(Outcome::Fatal(why)) => {
                     tracing::error!("Discord stopped: {why}");
-                    break;
+                    return;
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        "Discord gateway connection dropped ({}), reconnecting in {backoff:.0}s",
-                        self.scrub(&e.to_string())
-                    );
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs_f64(backoff)) => {}
-                        _ = self.stop.cancelled() => break,
-                    }
-                    backoff = (backoff * 2.0).min(60.0);
-                }
+                Ok(Outcome::Again) => "Discord asked for a new one".to_string(),
+                Err(e) => self.scrub(&e.to_string()),
+            };
+            let wait = backoff.after(began.elapsed());
+            tracing::warn!("the Discord gateway connection ended ({why}); connecting again in {wait:?}");
+            if self.stop.run_until_cancelled(tokio::time::sleep(wait)).await.is_none() {
+                return;
             }
         }
     }
@@ -573,7 +598,9 @@ impl Platform for DiscordAdapter {
                 .await
             {
                 Ok(message) => sent = text_of(message.get("id")),
-                Err(e) => return SendResult::failed(e),
+                // Some of it is there: sending it all again would repeat that.
+                Err(e) if index > 0 => return SendResult::failed(e.why),
+                Err(e) => return e.into(),
             }
         }
         SendResult::ok(sent)

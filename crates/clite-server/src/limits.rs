@@ -14,6 +14,8 @@ pub const DEFAULT_WINDOW_SECONDS: f64 = 60.0;
 pub const DEFAULT_DELAY_SECONDS: f64 = 5.0;
 pub const MAX_DELAY_SECONDS: f64 = 60.0;
 pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 1_000_000;
+/// From this many addresses on, those whose failures no longer count are forgotten.
+const PRUNE_AT: usize = 1024;
 
 #[derive(Debug, Default, Clone)]
 struct Attempts {
@@ -74,6 +76,10 @@ impl TokenThrottle {
     /// Count one wrong token and return how long this address is now held off for.
     pub fn record_failure(&self, address: &str, now: f64) -> f64 {
         let mut attempts = self.attempts.lock().unwrap();
+        if attempts.len() >= PRUNE_AT {
+            // Whoever has many addresses does not fill the memory with them.
+            attempts.retain(|_, s| now - s.window_started <= self.window_seconds || s.blocked_until > now);
+        }
         let state = attempts.entry(address.to_string()).or_default();
         if state.failures == 0 || now - state.window_started > self.window_seconds {
             *state = Attempts { failures: 0, window_started: now, blocked_until: 0.0 };
@@ -108,6 +114,12 @@ pub fn too_large(raw: &str, limit: usize) -> bool {
 }
 
 /// `server.max_message_bytes`: the cap on one incoming message (an RPC line, a request body).
+/// Unless it is set, the largest attachment fits: a client sends one as base64 in a message.
 pub fn max_message_bytes(config: &Config) -> usize {
-    config.get_u64("server.max_message_bytes").map(|v| v as usize).unwrap_or(DEFAULT_MAX_MESSAGE_BYTES)
+    if let Some(set) = config.get_u64("server.max_message_bytes") {
+        return set as usize;
+    }
+    let limits = config.attachment_limits();
+    let largest = limits.bytes.max(limits.pdf_bytes) as usize;
+    DEFAULT_MAX_MESSAGE_BYTES.saturating_add(largest.saturating_mul(4) / 3)
 }

@@ -75,7 +75,7 @@ pub async fn serve(paths: Paths, config: Config, options: ServeOptions) -> anyho
     // SIGTERM or Ctrl-C: the chats are stopped and their sessions closed before the server
     // exits, rather than left to die with it.
     let stop = async {
-        worker::terminated().await;
+        clite_core::process::stop_requested().await;
         service.interrupt_for(service::end_reason::SHUTDOWN);
     };
     tokio::select! {

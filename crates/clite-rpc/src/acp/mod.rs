@@ -6,21 +6,21 @@
 //! a session is a [`clite_agent::Runtime`] and [`session`] translates between its events and
 //! `session/update` notifications.
 //!
-//! Requests run on their own tasks, so `session/cancel`, which the client sends while a turn is
+//! Requests go on on their own tasks, so `session/cancel`, which the client sends while a turn is
 //! still running, is read and acted on at once. Notifications never get a reply.
 
 pub mod session;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::oneshot;
 
 use crate::hub::{RuntimeFactory, SessionSpec};
+use crate::peer::{Asked, ServerRequests};
 use crate::transport::{ChannelTransport, Transport};
 use session::AcpSession;
 
@@ -113,9 +113,8 @@ pub struct AcpServer {
     pub client_info: Mutex<Value>,
     initialized: AtomicBool,
     closed: AtomicBool,
-    next_request: AtomicU64,
     in_flight: AtomicUsize,
-    pending: Mutex<HashMap<String, oneshot::Sender<Option<Value>>>>,
+    requests: ServerRequests,
     me: Weak<AcpServer>,
 }
 
@@ -130,9 +129,8 @@ impl AcpServer {
             client_info: Mutex::new(json!({})),
             initialized: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            next_request: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
-            pending: Mutex::new(HashMap::new()),
+            requests: ServerRequests::new("acp"),
             me: me.clone(),
         })
     }
@@ -144,24 +142,19 @@ impl AcpServer {
         self.transport.write(json!({"jsonrpc": "2.0", "method": method, "params": params}))
     }
 
-    /// Ask the client something and wait for its reply. `None` on timeout, an error reply or
-    /// a disconnect; the caller decides what silence means (for a permission: no).
-    pub async fn request_client(&self, method: &str, params: Value, timeout: Duration) -> Option<Value> {
-        if self.closed.load(Ordering::SeqCst) {
-            return None;
+    /// Ask the client something about `session` and wait for its reply. `None` on timeout, an
+    /// error reply or a disconnect; the caller decides what silence means (for a permission: no).
+    pub async fn request_client(
+        &self,
+        session: &str,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+    ) -> Option<Value> {
+        match self.requests.ask(self.transport.as_ref(), session, method, params, timeout).await {
+            Asked::Answered(reply) => reply.filter(Value::is_object),
+            Asked::Gone => None,
         }
-        let id = format!("acp-{}", self.next_request.fetch_add(1, Ordering::SeqCst) + 1);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id.clone(), tx);
-        let sent =
-            self.transport.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        let reply = if sent {
-            tokio::time::timeout(timeout, rx).await.ok().and_then(Result::ok).flatten()
-        } else {
-            None
-        };
-        self.pending.lock().unwrap().remove(&id);
-        reply.filter(Value::is_object)
     }
 
     fn respond(&self, id: Option<Value>, outcome: Result<Value, AcpError>) {
@@ -197,14 +190,8 @@ impl AcpServer {
         // An absent id is a notification; a null id is a request that still gets a reply.
         let id = map.get("id").cloned();
         let Some(method) = map.get("method") else {
-            let key = match &id {
-                Some(Value::String(s)) => s.clone(),
-                Some(other) => other.to_string(),
-                None => return,
-            };
-            if let Some(tx) = self.pending.lock().unwrap().remove(&key) {
-                let result = if map.contains_key("error") { None } else { map.get("result").cloned() };
-                let _ = tx.send(result);
+            if let Some(id) = &id {
+                self.requests.answer(id, &map);
             }
             return;
         };
@@ -228,7 +215,8 @@ impl AcpServer {
         }
         let Some(me) = self.me.upgrade() else { return };
         self.in_flight.fetch_add(1, Ordering::SeqCst);
-        tokio::spawn(async move {
+        // Begun here, so that a cancel that follows a prompt finds its turn.
+        crate::peer::start(async move {
             let outcome = me.dispatch(&name, params).await;
             match outcome {
                 Ok((result, announce)) => {
@@ -338,6 +326,9 @@ impl AcpServer {
         };
         let session = AcpSession::new(runtime, link);
         let mut sessions = self.sessions.lock().unwrap();
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AcpError::new(INTERNAL_ERROR, "the connection is closed"));
+        }
         if sessions.contains_key(&session.id) {
             // Two live agents on one stored conversation would write over each other.
             return Err(AcpError::new(INVALID_REQUEST, format!("session {:?} is already open", session.id)));
@@ -382,15 +373,14 @@ impl AcpServer {
     }
 
     pub fn close(&self) {
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return;
+        {
+            let sessions = self.sessions.lock().unwrap();
+            if self.closed.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            sessions.values().for_each(|session| session.cancel());
         }
-        // Dropping the senders unblocks anything waiting on the client.
-        self.pending.lock().unwrap().clear();
-        let sessions: Vec<_> = self.sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
-        for session in sessions {
-            session.cancel();
-        }
+        self.requests.close();
         self.transport.close();
     }
 }
@@ -436,17 +426,21 @@ where
         }
     });
     let mut lines = BufReader::new(input).lines();
+    let stop = clite_core::process::stop_requested();
+    tokio::pin!(stop);
     loop {
         tokio::select! {
             line = lines.next_line() => match line {
                 Ok(Some(line)) => server.handle_line(&line),
                 _ => break,
             },
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut stop => break,
         }
     }
     server.wait_idle(Duration::from_secs(2)).await;
     server.close();
+    // The turns that were stopped end what they do and store it.
+    server.wait_idle(clite_agent::TURN_END).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     Ok(())
 }

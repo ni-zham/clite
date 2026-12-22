@@ -203,6 +203,23 @@ pub enum Dialog {
     Clarify(ClarifyCard),
 }
 
+impl Dialog {
+    pub fn id(&self) -> u64 {
+        match self {
+            Dialog::Approval(card) => card.id,
+            Dialog::Clarify(card) => card.id,
+        }
+    }
+
+    /// It is on screen from `now` on.
+    pub fn open(&mut self, now: Instant) {
+        match self {
+            Dialog::Approval(card) => card.opened = now,
+            Dialog::Clarify(card) => card.opened = now,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

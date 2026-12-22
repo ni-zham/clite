@@ -228,14 +228,12 @@ async fn a_voice_message_becomes_the_turn_and_is_answered_in_voice() {
     runner.start();
 
     local.add_upload("v1", &tiny_opus(1.0));
-    runner
-        .dispatch(MessageEvent {
-            source: LocalAdapter::source("alice", ChatType::Dm, None),
-            message_id: "m1".into(),
-            attachments: vec![voice_attachment()],
-            ..MessageEvent::default()
-        })
-        .await;
+    runner.dispatch(MessageEvent {
+        source: LocalAdapter::source("alice", ChatType::Dm, None),
+        message_id: "m1".into(),
+        attachments: vec![voice_attachment()],
+        ..MessageEvent::default()
+    });
     let texts = local.wait_for("You said: what time is it", WAIT).await.unwrap();
     assert!(!texts.iter().any(|t| t.contains("could not take")), "{texts:?}");
     let deadline = tokio::time::Instant::now() + WAIT;

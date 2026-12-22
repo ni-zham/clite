@@ -1,10 +1,12 @@
 //! `clite-rust gateway ...`: run the messaging gateway, or manage it as a user service.
 
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clite_core::{Config, Paths};
-use clite_gateway::service;
+use clite_gateway::platform::Backoff;
+use clite_gateway::service::{self, RESTART_EXIT_CODE, Service};
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{GatewayAction, GlobalArgs, PairAction};
@@ -23,46 +25,63 @@ fn runner(paths: &Paths, global: &GlobalArgs) -> Arc<clite_gateway::Runner> {
     })
 }
 
-/// Cancel `stop` on Ctrl+C, or on SIGTERM where there is one (what a service manager sends).
+/// Cancel `stop` when the process is asked to stop.
 pub(crate) fn stop_on_signal(stop: CancellationToken) {
     tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            match signal(SignalKind::terminate()) {
-                Ok(mut term) => {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {}
-                        _ = term.recv() => {}
-                    }
-                }
-                Err(_) => {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-        }
+        clite_core::process::stop_requested().await;
         stop.cancel();
     });
 }
 
-/// The gateway beside the server (`serve --gateway`): runs until `stop` is cancelled.
-pub async fn run_in_process(
-    paths: Paths,
-    global: GlobalArgs,
-    stop: CancellationToken,
-) -> anyhow::Result<i32> {
-    let scheduler = stop.child_token();
-    crate::cron::spawn_scheduler(paths.clone(), &global, true, scheduler.clone());
-    let agents = crate::agents::spawn_beside_gateway(&paths, &global, scheduler.clone());
-    let result = service::run_service(runner(&paths, &global), stop, Duration::from_secs(30)).await;
-    scheduler.cancel();
-    let _ = agents.await;
-    result
+/// `command` as it is typed for this profile.
+fn typed(global: &GlobalArgs, command: &str) -> String {
+    match profile(global).as_str() {
+        "" => format!("clite-rust {command}"),
+        profile => format!("clite-rust --profile {profile} {command}"),
+    }
 }
+
+/// The gateway beside the server (`serve --gateway`), until `stop`. `/restart` starts it again,
+/// and one that could not start (no network yet, say) is tried again.
+pub async fn run_in_process(paths: Paths, global: GlobalArgs, stop: CancellationToken) {
+    let beside = stop.child_token();
+    crate::cron::spawn_scheduler(paths.clone(), &global, true, beside.clone());
+    let agents = crate::agents::spawn_beside_gateway(&paths, &global, beside);
+    let how = Service { drain: Duration::from_secs(30), console: typed(&global, "serve --gateway") };
+    let (mut backoff, mut said) = (Backoff::default(), String::new());
+    while !stop.is_cancelled() {
+        let began = Instant::now();
+        match service::run_service(runner(&paths, &global), stop.clone(), how.clone()).await {
+            Ok(RESTART_EXIT_CODE) => continue,
+            Ok(_) => break,
+            Err(e) => {
+                let why = format!("{e:#}");
+                if why != said {
+                    tracing::error!("the gateway did not start, trying again: {why}");
+                    eprintln!("clite-rust: gateway: {why}");
+                    said = why;
+                }
+            }
+        }
+        let wait = tokio::time::sleep(backoff.after(began.elapsed()));
+        let _ = stop.run_until_cancelled(wait).await;
+    }
+    let _ = agents.await;
+}
+
+/// What the gateway's process does after `/restart`: the same command again, in its own place.
+/// So it comes back with or without a service manager, and as the version that is installed now.
+/// Returns only when that failed; the exit code then asks the service manager for it.
+#[cfg(unix)]
+pub fn start_again(executable: &Path) {
+    use std::os::unix::process::CommandExt;
+    let error = std::process::Command::new(executable).args(std::env::args_os().skip(1)).exec();
+    tracing::error!("could not start {} again: {error}", executable.display());
+    eprintln!("clite-rust: could not start {} again: {error}", executable.display());
+}
+
+#[cfg(not(unix))]
+pub fn start_again(_executable: &Path) {}
 
 fn run_manager(args: Vec<String>) -> anyhow::Result<i32> {
     let Some((program, rest)) = args.split_first() else { return Ok(1) };
@@ -104,7 +123,10 @@ pub async fn command(
             crate::cron::spawn_scheduler(paths.clone(), global, true, scheduler.clone());
             // Other agents' tasks run beside the gateway, so approvals reach the operator chat.
             let agents = crate::agents::spawn_beside_gateway(&paths, global, scheduler.clone());
-            let result = service::run_service(runner(&paths, global), stop, Duration::from_secs(drain)).await;
+            let installed = service::service_path(&profile, &user_home).exists();
+            let console = typed(global, if installed { "gateway restart" } else { "gateway run" });
+            let how = Service { drain: Duration::from_secs(drain), console };
+            let result = service::run_service(runner(&paths, global), stop, how).await;
             scheduler.cancel();
             let _ = agents.await;
             match result {
@@ -149,7 +171,7 @@ pub async fn command(
         GatewayAction::Logs => match service::logs_command(&profile) {
             Some(args) => run_manager(args),
             None => {
-                println!("{}", paths.logs_dir().join("gateway.log").display());
+                println!("{}", paths.log_file().display());
                 Ok(0)
             }
         },

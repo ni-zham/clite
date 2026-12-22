@@ -14,7 +14,7 @@
 
 use std::time::{Duration, Instant};
 
-use clite_core::{ChatRequest, Config, Message, RequestParams, Role, StreamChunk, Usage};
+use clite_core::{ChatRequest, Config, Message, RequestParams, StreamChunk, ToolCall, Usage};
 
 use crate::agent::Agent;
 
@@ -130,15 +130,11 @@ pub fn parse_verdict(text: &str) -> Option<Verdict> {
     }
 }
 
-/// A one-line-per-call list of the tool calls in `messages` (the turn's new messages).
-pub fn work_summary(messages: &[Message]) -> String {
-    let mut lines = Vec::new();
-    for m in messages.iter().filter(|m| m.role == Role::Assistant) {
-        for call in &m.tool_calls {
-            let args: String = call.arguments.chars().take(160).collect();
-            lines.push(format!("- {} {}", call.name, args));
-        }
-    }
+/// One line for each tool call of a turn.
+pub fn work_summary(calls: &[ToolCall]) -> String {
+    let line =
+        |call: &ToolCall| format!("- {} {}", call.name, call.arguments.chars().take(160).collect::<String>());
+    let mut lines: Vec<String> = calls.iter().map(line).collect();
     let total = lines.len();
     if total > 40 {
         lines.truncate(40);
@@ -222,7 +218,6 @@ pub async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clite_core::ToolCall;
 
     #[test]
     fn verdicts_parse_loosely() {
@@ -236,14 +231,13 @@ mod tests {
 
     #[test]
     fn work_lists_tool_calls() {
-        let mut m = Message::assistant("");
-        m.tool_calls = vec![ToolCall {
+        let call = ToolCall {
             id: "1".into(),
             name: "terminal".into(),
             arguments: "{\"command\":\"cargo test\"}".into(),
             cut_off: false,
-        }];
-        assert_eq!(work_summary(&[m]), "- terminal {\"command\":\"cargo test\"}");
+        };
+        assert_eq!(work_summary(&[call]), "- terminal {\"command\":\"cargo test\"}");
         assert_eq!(work_summary(&[]), "(no tool calls)");
     }
 
