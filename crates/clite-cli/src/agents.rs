@@ -21,7 +21,7 @@ use clite_a2a::trace::{SessionLink, register_session, unregister_session};
 use clite_a2a::types::CardSummary;
 use clite_a2a::{AgentsConfig, Client, Server};
 use clite_agent::{Runtime, RuntimeOptions};
-use clite_core::approval::{ApprovalChoice, ApprovalRequest, Approver};
+use clite_core::approval::{ApprovalChoice, ApprovalRequest, Approver, ClarifyChoice};
 use clite_core::{AgentEvent, Config, EventSink, Paths, PermissionMode, async_trait};
 use clite_cron::Deliverer;
 use clite_cron::operator::OperatorChannel;
@@ -108,14 +108,14 @@ impl Approver for PeerApprover {
         self.operator.approve(request).await
     }
 
-    async fn clarify(&self, question: String, choices: Vec<String>) -> Option<String> {
+    async fn clarify(&self, question: String, choices: Vec<ClarifyChoice>) -> Option<String> {
         {
             let mut slot = self.question.lock().unwrap();
             if slot.is_none() {
                 let options = if choices.is_empty() {
                     String::new()
                 } else {
-                    format!(" (options: {})", choices.join(", "))
+                    format!(" (options: {})", ClarifyChoice::labels(&choices).join(", "))
                 };
                 *slot = Some(format!("{question}{options}"));
             }
