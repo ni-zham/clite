@@ -455,7 +455,7 @@ async fn mcp_test(paths: &Paths, config: &Config, name: &str, raw: bool) -> anyh
     let server = McpServer::new(name, Value::Object(spec), paths, config);
     if let Err(e) = server.start().await {
         eprintln!("{name}: could not connect: {}", e.0);
-        server.stop();
+        server.shut_down().await;
         return Ok(1);
     }
     println!("{name}: connected ({})", if server.is_http() { "http" } else { "stdio" });
@@ -491,7 +491,7 @@ async fn mcp_test(paths: &Paths, config: &Config, name: &str, raw: bool) -> anyh
         });
         println!("{}", serde_json::to_string_pretty(&dump)?);
     }
-    server.stop();
+    server.shut_down().await;
     Ok(0)
 }
 

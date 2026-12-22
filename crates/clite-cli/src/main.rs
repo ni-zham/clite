@@ -66,7 +66,7 @@ fn main() {
     });
     // Background tool processes (terminal sessions) die with us.
     clite_tools::shutdown();
-    clite_ext::mcp::shutdown_mcp_servers();
+    runtime.block_on(clite_ext::mcp::shutdown_mcp_servers());
     runtime.shutdown_timeout(std::time::Duration::from_millis(200));
     if runs_gateway
         && code == clite_gateway::service::RESTART_EXIT_CODE

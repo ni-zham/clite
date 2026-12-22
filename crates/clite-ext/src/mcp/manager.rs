@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use clite_core::{Config, Paths, Tool};
 use once_cell::sync::Lazy;
@@ -12,16 +12,42 @@ use super::client::McpServer;
 use super::{McpPrompt, truthy};
 
 type Key = (PathBuf, String);
-static SERVERS: Lazy<Mutex<BTreeMap<Key, Arc<McpServer>>>> = Lazy::new(Default::default);
+
+#[derive(Default)]
+struct Registry {
+    servers: BTreeMap<Key, Arc<McpServer>>,
+    /// Their config changed since: each goes on for the sessions that have its tools, and ends
+    /// with the last of them.
+    replaced: Vec<Weak<McpServer>>,
+}
+
+static REGISTRY: Lazy<Mutex<Registry>> = Lazy::new(Default::default);
 
 fn servers_of(paths: &Paths) -> Vec<Arc<McpServer>> {
-    SERVERS
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|((home, _), _)| home == &paths.home)
-        .map(|(_, s)| s.clone())
-        .collect()
+    let registry = REGISTRY.lock().unwrap();
+    registry.servers.iter().filter(|((home, _), _)| home == &paths.home).map(|(_, s)| s.clone()).collect()
+}
+
+/// The server `name` as it is configured now, for every session of this home.
+fn server_for(paths: &Paths, config: &Config, name: &str, spec: &Value) -> Arc<McpServer> {
+    let mut registry = REGISTRY.lock().unwrap();
+    let key = (paths.home.clone(), name.to_string());
+    if let Some(server) = registry.servers.get(&key).filter(|s| s.spec == *spec) {
+        return server.clone();
+    }
+    let server = McpServer::new(name, spec.clone(), paths, config);
+    let old = registry.servers.insert(key, server.clone());
+    registry.replaced.retain(|s| s.strong_count() > 0);
+    registry.replaced.extend(old.iter().map(Arc::downgrade));
+    server
+}
+
+/// Forget the servers of this home that are no longer configured and that no session uses.
+fn forget_unused(paths: &Paths, wanted: &[(String, Value)]) {
+    let mut registry = REGISTRY.lock().unwrap();
+    registry.servers.retain(|(home, name), server| {
+        home != &paths.home || Arc::strong_count(server) > 1 || wanted.iter().any(|(n, _)| n == name)
+    });
 }
 
 /// The configured `mcp_servers` as `(name, spec)`, in config order.
@@ -32,98 +58,54 @@ pub fn configured_servers(config: &Config) -> Vec<(String, Value)> {
     }
 }
 
-fn enabled(spec: &Value) -> bool {
-    spec.get("enabled").is_none_or(truthy)
+/// Those of them that are to run.
+fn enabled_servers(config: &Config) -> Vec<(String, Value)> {
+    let mut servers = configured_servers(config);
+    servers.retain(|(_, spec)| spec.is_object() && spec.get("enabled").is_none_or(truthy));
+    servers
 }
 
-/// Start every enabled server in `mcp_servers` that is not already running.
+/// Start every enabled server in `mcp_servers` that is not already running, side by side.
 ///
 /// Returns `{server name: [tool names]}`. A server that fails to start is logged, backed off
 /// and skipped: one broken integration must not stop the agent. A server whose tool list
 /// changed since the last session is re-read here, so the change applies to the new session.
+/// Two sessions that begin at once share one start.
 pub async fn connect_mcp_servers(paths: &Paths, config: &Config) -> BTreeMap<String, Vec<String>> {
-    let mut connected = BTreeMap::new();
-    for (name, spec) in configured_servers(config) {
-        if !spec.is_object() || !enabled(&spec) {
-            continue;
+    let wanted = enabled_servers(config);
+    forget_unused(paths, &wanted);
+    let connecting = wanted.iter().map(|(name, spec)| async move {
+        let server = server_for(paths, config, name, spec);
+        if !server.is_alive() && !server.ready_for_retry() {
+            return None; // it failed a moment ago: the next session may try again
         }
-        let key = (paths.home.clone(), name.clone());
-        let mut existing = SERVERS.lock().unwrap().get(&key).cloned();
-        if let Some(server) = &existing
-            && server.spec != spec
-        {
-            server.stop(); // reconfigured: the old one is meaningless now
-            existing = None;
-        }
-        if let Some(server) = existing.clone()
-            && !server.is_alive()
-        {
-            if server.ready_for_retry() {
-                server.stop();
-                existing = None;
-            } else {
-                continue; // inside the backoff window: the next session may try again
-            }
-        }
-        if let Some(server) = existing.clone()
-            && server.tools_changed()
-        {
-            match server.refresh().await {
-                Ok(()) => {
-                    server.register_tools();
-                }
-                Err(e) => {
-                    tracing::warn!("mcp server {name} could not refresh its tool list: {e}");
-                    server.stop();
-                    existing = None;
-                }
-            }
-        }
-        if let Some(server) = existing
-            && server.is_alive()
-        {
-            connected.insert(name, server.registered_names());
-            continue;
-        }
-        let server = McpServer::new(&name, spec, paths, config);
-        match server.start().await {
-            Ok(()) => {
-                server.register_tools();
-                server.clear_failure();
-                connected.insert(name.clone(), server.registered_names());
-            }
+        match server.prepare().await {
+            Ok(()) => Some((name.clone(), server.registered_names())),
             Err(e) => {
                 tracing::warn!("mcp server {name} is unavailable: {e}");
-                server.stop();
-                let delay = server.mark_failure();
-                tracing::info!("mcp server {name} will not be retried for {:.0}s", delay.as_secs_f64());
+                None
             }
         }
-        SERVERS.lock().unwrap().insert(key, server);
-    }
-    connected
+    });
+    futures::future::join_all(connecting).await.into_iter().flatten().collect()
 }
 
 /// The tools of every live server of this home that is still configured and enabled.
 pub fn mcp_tools(paths: &Paths, config: &Config) -> Vec<Arc<dyn Tool>> {
-    let wanted: Vec<String> = configured_servers(config)
-        .into_iter()
-        .filter(|(_, s)| s.is_object() && enabled(s))
-        .map(|(n, _)| n)
-        .collect();
+    let wanted = enabled_servers(config);
     servers_of(paths)
-        .into_iter()
-        .filter(|s| wanted.contains(&s.name) && s.is_alive())
-        .flat_map(|s| s.registered())
+        .iter()
+        .filter(|s| wanted.iter().any(|(name, _)| *name == s.name) && s.is_alive())
+        .flat_map(McpServer::registered)
         .collect()
 }
 
-/// Stop every server (at exit).
-pub fn shutdown_mcp_servers() {
-    let servers: Vec<Arc<McpServer>> = std::mem::take(&mut *SERVERS.lock().unwrap()).into_values().collect();
-    for server in servers {
-        server.stop();
-    }
+/// Stop every server and wait until they are gone (at exit). Each gets a moment to finish.
+pub async fn shutdown_mcp_servers() {
+    let registry = std::mem::take(&mut *REGISTRY.lock().unwrap());
+    let replaced = registry.replaced.iter().filter_map(Weak::upgrade);
+    let servers: Vec<Arc<McpServer>> = registry.servers.into_values().chain(replaced).collect();
+    futures::future::join_all(servers.iter().map(|s| s.shut_down())).await;
 }
 
 /// One server and its state, for `mcp list` and `/mcp`.
@@ -241,11 +223,12 @@ pub fn server(paths: &Paths, name: &str) -> Option<Arc<McpServer>> {
 
 /// Stop and forget the servers of one home.
 pub fn stop_servers(paths: &Paths) {
-    let mut map = SERVERS.lock().unwrap();
-    let keys: Vec<Key> = map.keys().filter(|(home, _)| home == &paths.home).cloned().collect();
-    for key in keys {
-        if let Some(server) = map.remove(&key) {
+    let mut registry = REGISTRY.lock().unwrap();
+    registry.servers.retain(|(home, _), server| {
+        let keep = home != &paths.home;
+        if !keep {
             server.stop();
         }
-    }
+        keep
+    });
 }

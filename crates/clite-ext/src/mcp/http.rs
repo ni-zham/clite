@@ -1,7 +1,8 @@
 //! Streamable HTTP transport for the MCP client (port of `tools/mcp/http.py`).
 //!
 //! * the first `initialize` POST gets an `Mcp-Session-Id` response header, which every later
-//!   request echoes back;
+//!   request echoes back. A server that no longer knows it (it restarted, the session expired)
+//!   says so with a 404, and a new session is started; at the end it is told with a DELETE;
 //! * a POST whose body is a request returns either a plain `application/json` body or a
 //!   `text/event-stream`, read event by event as it arrives: the server may send requests of
 //!   its own (a ping, a sampling request) before the reply, and waits for their answers;
@@ -10,16 +11,20 @@
 //! `${NAME}` (or `$NAME`) in a header value is read from the environment or `.env`, and the
 //! resolved value is registered as a credential, so it is redacted from what the model reads.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use clite_core::Paths;
+use clite_core::{CancellationToken, Paths};
+use clite_providers::sse::SseParser;
+use futures::future::BoxFuture;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::Value;
 
-use super::client::McpError;
+use super::MAX_MESSAGE_BYTES;
+use super::client::{McpError, McpServer};
+use super::connection::{Inbox, Reply};
 use super::oauth::{self, OAuthSettings};
 
 static REFERENCE: Lazy<Regex> =
@@ -111,8 +116,31 @@ pub fn build_headers(
     Ok(headers)
 }
 
+/// Why a message did not get through.
+#[derive(Debug)]
+pub(super) enum Failure {
+    /// The server no longer knows the session and did not look at the message: it can be sent
+    /// again over a new connection.
+    SessionLost(McpError),
+    Other(McpError),
+}
+
+impl From<McpError> for Failure {
+    fn from(error: McpError) -> Self {
+        Failure::Other(error)
+    }
+}
+
+impl From<Failure> for McpError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::SessionLost(error) | Failure::Other(error) => error,
+        }
+    }
+}
+
 /// JSON-RPC over one Streamable HTTP endpoint.
-pub(crate) struct HttpTransport {
+pub(super) struct HttpTransport {
     name: String,
     spec: Value,
     paths: Paths,
@@ -120,25 +148,17 @@ pub(crate) struct HttpTransport {
     timeout: Duration,
     client: reqwest::Client,
     session_id: Mutex<Option<String>>,
-    pub(crate) protocol_version: Mutex<Option<String>>,
-    closed: AtomicBool,
+    protocol_version: Mutex<Option<String>>,
+    session_lost: AtomicBool,
     reachable: AtomicBool,
-    /// Sampling requests the client is answering: a stream that waits on one is not timed out.
-    sampling_in_flight: Arc<AtomicUsize>,
+    /// The session was ended at the server.
+    pub gone: CancellationToken,
 }
 
-/// Receives each message a reply carries.
-pub(crate) type OnMessage<'a> = &'a (dyn Fn(Value) + Send + Sync);
-
 impl HttpTransport {
-    pub(crate) fn start(
-        name: &str,
-        spec: &Value,
-        paths: &Paths,
-        timeout: Duration,
-        sampling_in_flight: Arc<AtomicUsize>,
-    ) -> Result<Self, McpError> {
-        let url = spec.get("url").map(super::py_str).unwrap_or_default();
+    pub fn new(server: &McpServer) -> Result<Self, McpError> {
+        let name = &server.name;
+        let url = server.spec.get("url").map(super::py_str).unwrap_or_default();
         let url = url.trim_end_matches('/').to_string();
         if url.is_empty() {
             return Err(McpError(format!("mcp server '{name}' has a url/command entry that is empty")));
@@ -147,33 +167,117 @@ impl HttpTransport {
             .build()
             .map_err(|e| McpError(format!("mcp server '{name}': could not build an HTTP client: {e}")))?;
         Ok(HttpTransport {
-            name: name.to_string(),
-            spec: spec.clone(),
-            paths: paths.clone(),
+            name: name.clone(),
+            spec: server.spec.clone(),
+            paths: server.paths().clone(),
             url,
-            timeout,
+            timeout: server.timeout,
             client,
             session_id: Mutex::new(None),
             protocol_version: Mutex::new(None),
-            closed: AtomicBool::new(false),
+            session_lost: AtomicBool::new(false),
             reachable: AtomicBool::new(true),
-            sampling_in_flight,
+            gone: CancellationToken::new(),
         })
     }
 
-    /// Post one message. Every message the reply carries (a JSON body, or each event of a
-    /// `text/event-stream`, read as it arrives) goes to `on_message`; a notification's 202
-    /// carries none.
-    pub(crate) async fn send(&self, message: &Value, on_message: OnMessage<'_>) -> Result<(), McpError> {
+    /// Whether the server said it no longer knows the session.
+    pub fn session_lost(&self) -> bool {
+        self.session_lost.load(Ordering::SeqCst)
+    }
+
+    /// Whether it answered the last time.
+    pub fn is_reachable(&self) -> bool {
+        self.reachable.load(Ordering::SeqCst)
+    }
+
+    pub fn agreed_on(&self, protocol_version: String) {
+        *self.protocol_version.lock().unwrap() = Some(protocol_version);
+    }
+
+    /// Post one message, and hand on every message the reply carries: a JSON body, or each
+    /// event of a `text/event-stream` as it arrives. A notification's 202 carries none. It is
+    /// given up when the connection ends.
+    pub fn post(
+        self: Arc<Self>,
+        message: Value,
+        inbox: Arc<Inbox>,
+    ) -> BoxFuture<'static, Result<(), Failure>> {
+        Box::pin(async move {
+            match inbox.closed.run_until_cancelled(self.exchange(&message, &inbox)).await {
+                Some(outcome) => outcome,
+                None => Err(McpError(format!("mcp server '{}' is not connected", self.name)).into()),
+            }
+        })
+    }
+
+    async fn exchange(self: &Arc<Self>, message: &Value, inbox: &Arc<Inbox>) -> Result<(), Failure> {
         let name = &self.name;
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(McpError(format!("mcp server '{name}' is not connected")));
+        let mut response = self.send(message).await?;
+        let session = response.headers().get("mcp-session-id").and_then(|v| v.to_str().ok());
+        if let Some(id) = session.filter(|id| !id.is_empty()) {
+            *self.session_id.lock().unwrap() = Some(id.to_string());
         }
-        let body = serde_json::to_vec(message).unwrap_or_default();
-        let unreachable = |e: String| {
-            self.reachable.store(false, Ordering::SeqCst);
-            McpError(format!("mcp server '{name}' is unreachable: {e}"))
+        let status = response.status();
+        if status.as_u16() == 202 {
+            return Ok(());
+        }
+        let (http, sender) = (self.clone(), inbox.clone());
+        let reply = Arc::new(Reply {
+            send: Box::new(move |answer| {
+                tokio::spawn(http.clone().post(answer, sender.clone()));
+            }),
+            request: message.get("id").and_then(Value::as_i64),
+        });
+        let content_type = response.headers().get("content-type").and_then(|v| v.to_str().ok());
+        if status.is_success() && content_type.is_some_and(|t| t.contains("text/event-stream")) {
+            return Ok(self.read_stream(&mut response, inbox, &reply).await?);
+        }
+        let mut body = Vec::new();
+        let read = async {
+            while let Some(chunk) = response.chunk().await.map_err(|e| self.unreachable(e))? {
+                if body.len() + chunk.len() > MAX_MESSAGE_BYTES {
+                    return Err(self.too_long());
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(())
         };
+        tokio::time::timeout(self.timeout, read).await.unwrap_or_else(|_| Err(self.no_answer()))?;
+        let body = String::from_utf8_lossy(&body);
+        let body = body.trim();
+        if !status.is_success() {
+            let hint = if body.is_empty() { String::new() } else { format!(": {}", clip(body, 300)) };
+            let code = status.as_u16();
+            return Err(McpError(match code {
+                401 | 403 => format!(
+                    "mcp server '{name}' rejected the request ({code}){hint}. Check the headers and the token in .env."
+                ),
+                _ => format!("mcp server '{name}' returned HTTP {code}{hint}"),
+            })
+            .into());
+        }
+        match serde_json::from_str::<Value>(body) {
+            Ok(Value::Array(batch)) => {
+                batch.into_iter().filter(Value::is_object).for_each(|m| inbox.receive(m, &reply));
+            }
+            Ok(message) if message.is_object() => inbox.receive(message, &reply),
+            Ok(_) => {}
+            Err(_) if body.is_empty() => {}
+            Err(_) => {
+                return Err(McpError(format!(
+                    "mcp server '{name}' sent a non-JSON reply: {}",
+                    clip(body, 200)
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Send one message, with a login where there is one; the head of the reply.
+    async fn send(&self, message: &Value) -> Result<reqwest::Response, Failure> {
+        let name = &self.name;
         // An OAuth login (`clite-rust mcp login`) supplies the bearer token, unless the config
         // sends its own Authorization header or switched OAuth off.
         let use_oauth =
@@ -181,191 +285,180 @@ impl HttpTransport {
         let mut token =
             if use_oauth { oauth::bearer(&self.paths, &self.spec, name, &self.url).await } else { None };
         let mut refreshed = false;
-        let mut response = loop {
-            let mut request = self.client.post(&self.url);
-            for (header, value) in build_headers(&self.paths, &self.spec, name, true)? {
-                request = request.header(header, value);
-            }
-            if let Some(token) = &token {
-                request = request.header("Authorization", format!("Bearer {token}"));
-            }
-            if let Some(id) = self.session_id.lock().unwrap().clone() {
-                request = request.header("mcp-session-id", id);
-            }
-            if let Some(version) = self.protocol_version.lock().unwrap().clone() {
-                request = request.header("mcp-protocol-version", version);
-            }
-            let response = match tokio::time::timeout(self.timeout, request.body(body.clone()).send()).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => return Err(unreachable(e.to_string())),
-                Err(_) => {
-                    return Err(unreachable(format!("no answer within {:.0}s", self.timeout.as_secs_f64())));
-                }
+        loop {
+            let session = self.session_id.lock().unwrap().clone();
+            let request = self.request(reqwest::Method::POST, session.as_deref(), token.as_deref())?;
+            let mut response = match tokio::time::timeout(self.timeout, request.json(message).send()).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(e)) => return Err(self.unreachable(e).into()),
+                Err(_) => return Err(self.no_answer().into()),
             };
-            if response.status().as_u16() != 401 || !use_oauth {
-                break response;
-            }
+            // An answer of any status means the endpoint is up.
             self.reachable.store(true, Ordering::SeqCst);
-            let asks_for_bearer = response
-                .headers()
-                .get_all("www-authenticate")
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .any(|v| v.trim().to_ascii_lowercase().starts_with("bearer"));
-            match (&token, refreshed) {
-                // The token was refused: refresh it once and try again.
-                (Some(old), false) => {
-                    token = Some(oauth::refresh(&self.paths, &self.spec, name, &self.url, Some(old)).await?);
-                    refreshed = true;
+            match response.status().as_u16() {
+                401 if use_oauth => {
+                    let asks_for_bearer = response
+                        .headers()
+                        .get_all("www-authenticate")
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
+                        .any(|v| v.trim().to_ascii_lowercase().starts_with("bearer"));
+                    match (&token, refreshed) {
+                        // The token was refused: refresh it once and try again.
+                        (Some(old), false) => {
+                            token = Some(
+                                oauth::refresh(&self.paths, &self.spec, name, &self.url, Some(old)).await?,
+                            );
+                            refreshed = true;
+                        }
+                        (None, _) if asks_for_bearer => {
+                            return Err(McpError(format!(
+                                "mcp server '{name}' needs a login (OAuth): run `clite-rust mcp login {name}`"
+                            ))
+                            .into());
+                        }
+                        _ => return Ok(response),
+                    }
                 }
-                (None, _) if asks_for_bearer => {
-                    return Err(McpError(format!(
-                        "mcp server '{name}' needs a login (OAuth): run `clite-rust mcp login {name}`"
-                    )));
+                // How a server says that it ended the session; some say it with a 400.
+                code @ (400 | 404) if session.is_some() => {
+                    let body = tokio::time::timeout(self.timeout, response.chunk()).await;
+                    let body = body.ok().and_then(Result::ok).flatten().unwrap_or_default();
+                    let body = String::from_utf8_lossy(&body);
+                    let error = McpError(format!(
+                        "mcp server '{name}' returned HTTP {code}: {}",
+                        clip(body.trim(), 300)
+                    ));
+                    if code == 400 && !body.to_lowercase().contains("session") {
+                        return Err(error.into());
+                    }
+                    self.session_lost.store(true, Ordering::SeqCst);
+                    return Err(Failure::SessionLost(error));
                 }
-                _ => break response,
-            }
-        };
-        if let Some(id) = response.headers().get("mcp-session-id").and_then(|v| v.to_str().ok())
-            && !id.is_empty()
-        {
-            *self.session_id.lock().unwrap() = Some(id.to_string());
-        }
-        let status = response.status();
-        // An answer of any status means the endpoint is up.
-        self.reachable.store(true, Ordering::SeqCst);
-        if status.as_u16() == 202 {
-            return Ok(());
-        }
-        let content_type =
-            response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-        if status.is_success() && content_type.contains("text/event-stream") {
-            return self.read_stream(&mut response, on_message).await;
-        }
-        let raw = match tokio::time::timeout(self.timeout, response.text()).await {
-            Ok(Ok(t)) => t,
-            Ok(Err(e)) => return Err(unreachable(e.to_string())),
-            Err(_) => {
-                return Err(unreachable(format!("no answer within {:.0}s", self.timeout.as_secs_f64())));
-            }
-        };
-        if !status.is_success() {
-            let detail = raw.trim();
-            let hint = if detail.is_empty() { String::new() } else { format!(": {}", clip(detail, 300)) };
-            let code = status.as_u16();
-            if code == 401 || code == 403 {
-                return Err(McpError(format!(
-                    "mcp server '{name}' rejected the request ({code}){hint}. Check the headers and the token in .env."
-                )));
-            }
-            return Err(McpError(format!("mcp server '{name}' returned HTTP {code}{hint}")));
-        }
-        if raw.trim().is_empty() {
-            return Ok(());
-        }
-        match serde_json::from_str::<Value>(&raw) {
-            Ok(v) if v.is_object() => {
-                on_message(v);
-                Ok(())
-            }
-            Ok(Value::Array(batch)) => {
-                batch.into_iter().filter(Value::is_object).for_each(on_message);
-                Ok(())
-            }
-            Ok(_) => Ok(()),
-            Err(_) => {
-                Err(McpError(format!("mcp server '{name}' sent a non-JSON reply: {}", clip(&raw, 200))))
+                _ => return Ok(response),
             }
         }
     }
 
-    /// Read an event stream to its end, handing over each event's JSON as it completes. A
-    /// silence longer than the timeout ends it, unless the server is waiting on a sampling
-    /// answer of ours.
+    fn request(
+        &self,
+        method: reqwest::Method,
+        session: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<reqwest::RequestBuilder, McpError> {
+        let mut request = self.client.request(method, &self.url);
+        for (header, value) in build_headers(&self.paths, &self.spec, &self.name, true)? {
+            request = request.header(header, value);
+        }
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(id) = session {
+            request = request.header("mcp-session-id", id);
+        }
+        if let Some(version) = self.protocol_version.lock().unwrap().as_deref() {
+            request = request.header("mcp-protocol-version", version);
+        }
+        Ok(request)
+    }
+
+    /// Read an event stream to its end, handing on each event as it completes. A silence
+    /// longer than the timeout ends it, unless the server waits for a sampling answer of ours.
     async fn read_stream(
         &self,
         response: &mut reqwest::Response,
-        on_message: OnMessage<'_>,
+        inbox: &Arc<Inbox>,
+        reply: &Arc<Reply>,
     ) -> Result<(), McpError> {
-        let mut buffer = String::new();
-        let mut bytes: Vec<u8> = Vec::new();
+        let mut parser = SseParser::new();
+        // What came since the last event that was complete, and whether there was one.
+        let (mut held, mut answered) = (0, false);
         loop {
             let chunk = match tokio::time::timeout(self.timeout, response.chunk()).await {
-                Ok(Ok(Some(chunk))) => chunk,
-                Ok(Ok(None)) => break,
+                Ok(Ok(chunk)) => chunk,
                 Ok(Err(e)) => {
-                    self.reachable.store(false, Ordering::SeqCst);
-                    return Err(McpError(format!("mcp server '{}' is unreachable: {e}", self.name)));
+                    let error = self.unreachable(e);
+                    self.reachable.store(answered, Ordering::SeqCst);
+                    return Err(error);
                 }
-                Err(_) if self.sampling_in_flight.load(Ordering::SeqCst) > 0 => continue,
+                Err(_) if inbox.sampling() => continue,
                 Err(_) => {
+                    let seconds = self.timeout.as_secs_f64();
                     return Err(McpError(format!(
-                        "mcp server '{}' sent nothing for {:.0}s",
-                        self.name,
-                        self.timeout.as_secs_f64()
+                        "mcp server '{}' sent nothing for {seconds:.0}s",
+                        self.name
                     )));
                 }
             };
-            bytes.extend_from_slice(&chunk);
-            // Keep an incomplete UTF-8 sequence for the next chunk.
-            let valid = match std::str::from_utf8(&bytes) {
-                Ok(_) => bytes.len(),
-                Err(e) => e.valid_up_to(),
+            let events = match &chunk {
+                Some(bytes) => parser.push(bytes),
+                None => parser.finish(),
             };
-            buffer.push_str(&String::from_utf8_lossy(&bytes[..valid]));
-            bytes.drain(..valid);
-            while let Some((event, rest)) = split_event(&buffer) {
-                self.dispatch_event(&event, on_message)?;
-                buffer = rest;
+            held = if events.is_empty() { held + chunk.as_ref().map_or(0, |c| c.len()) } else { 0 };
+            if held > MAX_MESSAGE_BYTES {
+                return Err(self.too_long());
+            }
+            answered |= !events.is_empty();
+            for event in events {
+                let data = event.data.trim();
+                match serde_json::from_str::<Value>(data) {
+                    Ok(message) if message.is_object() => inbox.receive(message, reply),
+                    Ok(_) => {}
+                    Err(_) if data.is_empty() => {}
+                    Err(_) => {
+                        let data = clip(data, 200);
+                        return Err(McpError(format!(
+                            "mcp server '{}' sent a non-JSON event: {data}",
+                            self.name
+                        )));
+                    }
+                }
+            }
+            if chunk.is_none() {
+                return Ok(());
             }
         }
-        if !buffer.trim().is_empty() {
-            self.dispatch_event(&buffer, on_message)?;
-        }
-        Ok(())
     }
 
-    /// One event's `data:` lines, joined, as JSON.
-    fn dispatch_event(&self, event: &str, on_message: OnMessage<'_>) -> Result<(), McpError> {
-        let data: Vec<&str> = event
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(|d| d.strip_prefix(' ').unwrap_or(d))
-            .collect();
-        let payload = data.join("\n");
-        let payload = payload.trim();
-        if payload.is_empty() {
-            return Ok(());
-        }
-        match serde_json::from_str::<Value>(payload) {
-            Ok(v) if v.is_object() => {
-                on_message(v);
-                Ok(())
-            }
-            Ok(_) => Ok(()),
-            Err(_) => Err(McpError(format!(
-                "mcp server '{}' sent a non-JSON event: {}",
-                self.name,
-                clip(payload, 200)
-            ))),
-        }
+    fn unreachable(&self, error: reqwest::Error) -> McpError {
+        self.reachable.store(false, Ordering::SeqCst);
+        McpError(format!("mcp server '{}' is unreachable: {error}", self.name))
     }
 
-    pub(crate) fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+    fn no_answer(&self) -> McpError {
+        self.reachable.store(false, Ordering::SeqCst);
+        let seconds = self.timeout.as_secs_f64();
+        McpError(format!("mcp server '{}' is unreachable: no answer within {seconds:.0}s", self.name))
     }
 
-    /// HTTP has no process to watch: alive until a request fails at the transport level.
-    pub(crate) fn is_alive(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst) && self.reachable.load(Ordering::SeqCst)
+    fn too_long(&self) -> McpError {
+        McpError(format!("mcp server '{}' sent a message that is too long", self.name))
     }
-}
 
-/// The first complete event of an event-stream buffer and what follows it.
-fn split_event(buffer: &str) -> Option<(String, String)> {
-    let normalized = if buffer.contains('\r') { buffer.replace("\r\n", "\n") } else { buffer.to_string() };
-    let at = normalized.find("\n\n")?;
-    Some((normalized[..at].to_string(), normalized[at + 2..].to_string()))
+    /// Tell the server that the session is over, so it need not keep it until it expires.
+    pub fn end_session(self: &Arc<Self>) {
+        let gone = self.gone.clone().drop_guard();
+        let session = self.session_id.lock().unwrap().take();
+        let Some(session) = session.filter(|_| !self.session_lost()) else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let http = self.clone();
+        runtime.spawn(async move {
+            let _gone = gone;
+            let goodbye = async {
+                let own = oauth::has_own_authorization(&http.spec);
+                let login = !own && !OAuthSettings::from_spec(&http.spec).disabled;
+                let token = if login {
+                    oauth::bearer(&http.paths, &http.spec, &http.name, &http.url).await
+                } else {
+                    None
+                };
+                if let Ok(request) = http.request(reqwest::Method::DELETE, Some(&session), token.as_deref()) {
+                    let _ = request.send().await;
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(2), goodbye).await;
+        });
+    }
 }
 
 pub(crate) fn clip(text: &str, max: usize) -> String {

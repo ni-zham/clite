@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use super::*;
 
 pub(crate) const FAKE_ENV: &str = "CLITE_FAKE_MCP";
+/// A file the fake stdio server writes down what happens to it in, one line each.
+pub(crate) const FAKE_LOG: &str = "CLITE_FAKE_MCP_LOG";
 pub(crate) const FAKE_TOKEN: &str = "fake-test-token-not-real";
 
 /// What the fake server answers to one request (None for a notification).
@@ -45,6 +47,9 @@ pub(crate) fn fake_answer(message: &Value) -> Option<Value> {
                     "structuredContent": {"echoed": args},
                 }),
                 "fail" => json!({"content": [{"type": "text", "text": "it broke"}], "isError": true}),
+                "noise" | "helper" | "ask-later" | "take-back" => {
+                    json!({"content": [{"type": "text", "text": "done"}]})
+                }
                 _ => {
                     return Some(
                         json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "no such tool"}}),
@@ -82,9 +87,17 @@ fn fake_stdio_server_entry() {
     if std::env::var(FAKE_ENV).is_err() {
         return;
     }
+    let note = |what: String| {
+        if let Ok(path) = std::env::var(FAKE_LOG) {
+            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+            log.write_all(format!("{what}\n").as_bytes()).unwrap();
+        }
+    };
+    note(format!("start {}", std::process::id()));
     eprintln!("fake server starting");
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
+    let mut helpers = Vec::new();
     let mut ping_sent = false;
     let mut sampling_offered = false;
     let mut asks: std::collections::HashMap<String, Value> = Default::default();
@@ -121,6 +134,34 @@ fn fake_stdio_server_entry() {
             out.flush().unwrap();
             continue;
         }
+        if method.starts_with("notifications/") {
+            note(format!("{method} {}", message.pointer("/params/requestId").unwrap_or(&Value::Null)));
+        }
+        if message.get("id").and_then(Value::as_str) == Some("samp-back") {
+            note("answered samp-back".into());
+        }
+        if method == "tools/call" && tool == "ask-later" {
+            // Ask the client's model, and do not wait for it.
+            let request = super::sampling_tests::sampling_request("samp-back", &json!({}));
+            writeln!(out, "{request}").unwrap();
+        }
+        if method == "tools/call" && tool == "take-back" {
+            let params = json!({"requestId": "samp-back"});
+            let back = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params});
+            writeln!(out, "{back}").unwrap();
+        }
+        if method == "tools/call" && tool == "silent" {
+            note(format!("silent {}", message["id"]));
+            continue;
+        }
+        if method == "tools/call" && tool == "noise" {
+            std::io::stderr().write_all(b"\xff\xfe not text\n").unwrap();
+            out.write_all(b"\xff\xfe not text\n").unwrap();
+        }
+        if method == "tools/call" && tool == "helper" {
+            helpers.push(std::process::Command::new("sleep").arg("600").spawn().unwrap());
+            note(format!("helper {}", helpers[0].id()));
+        }
         if method == "tools/call" && tool == "crash" {
             eprintln!("fatal: crash requested");
             std::process::exit(3);
@@ -145,6 +186,7 @@ fn fake_stdio_server_entry() {
             out.flush().unwrap();
         }
     }
+    note("end".into());
     std::process::exit(0);
 }
 
@@ -162,23 +204,23 @@ pub(crate) fn fake_stdio_spec(extra: Value) -> Value {
     spec
 }
 
-fn home() -> (tempfile::TempDir, Paths) {
+pub(crate) fn home() -> (tempfile::TempDir, Paths) {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::at(dir.path());
     paths.ensure().unwrap();
     (dir, paths)
 }
 
-fn config_with(servers: Value) -> Config {
+pub(crate) fn config_with(servers: Value) -> Config {
     let yaml = serde_yaml::to_string(&json!({"mcp_servers": servers})).unwrap();
     Config::from_yaml(&yaml).unwrap()
 }
 
-fn ctx(paths: &Paths) -> ToolContext {
+pub(crate) fn ctx(paths: &Paths) -> ToolContext {
     ToolContext::for_test(paths.home.clone(), paths.clone())
 }
 
-fn find<'a>(tools: &'a [Arc<dyn Tool>], name: &str) -> &'a Arc<dyn Tool> {
+pub(crate) fn find<'a>(tools: &'a [Arc<dyn Tool>], name: &str) -> &'a Arc<dyn Tool> {
     tools.iter().find(|t| t.name() == name).unwrap_or_else(|| panic!("no tool {name}"))
 }
 

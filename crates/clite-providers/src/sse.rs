@@ -24,14 +24,17 @@ impl SseParser {
 
     /// Feed bytes; returns the events completed by them.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
+        // What is held was looked through before: a long line comes in many pieces.
+        let mut from = self.buf.len();
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
         let mut start = 0;
-        while let Some(pos) = self.buf[start..].iter().position(|b| *b == b'\n') {
-            let end = start + pos;
+        while let Some(pos) = self.buf[from..].iter().position(|b| *b == b'\n') {
+            let end = from + pos;
             let line = String::from_utf8_lossy(&self.buf[start..end]).into_owned();
             self.line(&line, &mut out);
             start = end + 1;
+            from = start;
         }
         self.buf.drain(..start);
         out

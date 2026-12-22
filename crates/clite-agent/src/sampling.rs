@@ -15,6 +15,10 @@ struct RuntimeSampling {
 }
 
 impl SamplingHost for RuntimeSampling {
+    fn session(&self) -> Option<String> {
+        Some(self.runtime.upgrade()?.agent().session_id.clone())
+    }
+
     fn model(&self, provider: Option<&str>, model: Option<&str>) -> Option<(String, Arc<dyn Provider>)> {
         let agent = self.runtime.upgrade()?.agent();
         let main = agent.route();
@@ -93,12 +97,16 @@ mod tests {
             "messages": [{"role": "user", "content": {"type": "text", "text": "ping from a server"}}],
             "maxTokens": 50,
         });
+        let cancel = CancellationToken::new();
+        let ask = async |settings| {
+            sampling::create_message(&paths.home, "srv", settings, None, &params, &cancel).await
+        };
         let settings = SamplingSettings::default();
-        let refused = sampling::create_message(&paths.home, "srv", &settings, &params).await.unwrap_err();
+        let refused = ask(&settings).await.unwrap_err();
         assert_eq!(refused.0, sampling::USER_REJECTED);
 
         let quiet = SamplingSettings { require_approval: false, ..SamplingSettings::default() };
-        let answer = sampling::create_message(&paths.home, "srv", &quiet, &params).await.unwrap();
+        let answer = ask(&quiet).await.unwrap();
         assert_eq!(answer["content"]["text"], "You said: ping from a server");
         assert_eq!(answer["role"], "assistant");
         assert_eq!(answer["stopReason"], "endTurn");
@@ -106,7 +114,9 @@ mod tests {
         let host = RuntimeSampling { runtime: Arc::downgrade(&runtime) };
         assert_eq!(host.model(Some("main"), Some("other-model")).unwrap().0, "other-model");
         assert_eq!(host.model(None, None).unwrap().0, "mock-model");
+        assert_eq!(host.session(), Some(runtime.agent().session_id.clone()));
         drop(runtime);
         assert!(host.model(None, None).is_none(), "a closed runtime answers nothing");
+        assert!(host.session().is_none());
     }
 }

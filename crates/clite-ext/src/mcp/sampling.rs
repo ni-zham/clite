@@ -45,7 +45,7 @@ pub const DEFAULT_SAMPLING_MAX_REQUESTS: u32 = 25;
 /// The JSON-RPC error code the MCP specification uses for a request the user declined.
 pub const USER_REJECTED: i64 = -1;
 const INVALID_PARAMS: i64 = -32602;
-const INTERNAL_ERROR: i64 = -32603;
+pub(super) const INTERNAL_ERROR: i64 = -32603;
 /// How much of each message the approval card shows.
 const CARD_CHARS: usize = 600;
 
@@ -116,8 +116,10 @@ impl SamplingSettings {
     }
 }
 
-/// What answers sampling requests: the live session of a home, registered by the agent runtime.
+/// What answers sampling requests: a live session of a home, registered by the agent runtime.
 pub trait SamplingHost: Send + Sync {
+    /// The id of the session; None once it is over.
+    fn session(&self) -> Option<String>;
     /// The model and provider to use. `provider`/`model` are the server's overrides; None keeps
     /// the conversation's own.
     fn model(&self, provider: Option<&str>, model: Option<&str>) -> Option<(String, Arc<dyn Provider>)>;
@@ -125,19 +127,30 @@ pub trait SamplingHost: Send + Sync {
     fn context(&self) -> Option<ToolContext>;
 }
 
-static HOSTS: Lazy<Mutex<HashMap<PathBuf, Arc<dyn SamplingHost>>>> = Lazy::new(Default::default);
+/// The tool call of ours the server is working on when it asks: its session's approver and
+/// permission mode decide.
+pub type Caller = Arc<ToolContext>;
 
-/// Let `host` answer the sampling requests of the servers of `home` (the newest session wins).
+type Hosts = HashMap<PathBuf, Vec<Arc<dyn SamplingHost>>>;
+static HOSTS: Lazy<Mutex<Hosts>> = Lazy::new(Default::default);
+
+/// Let `host` answer the sampling requests its session's calls lead to, and, as the newest
+/// session of `home`, those no call explains.
 pub fn set_sampling_host(home: &Path, host: Arc<dyn SamplingHost>) {
-    HOSTS.lock().unwrap().insert(home.to_path_buf(), host);
+    let mut hosts = HOSTS.lock().unwrap();
+    let hosts = hosts.entry(home.to_path_buf()).or_default();
+    hosts.retain(|h| h.session().is_some());
+    hosts.push(host);
 }
 
 pub fn clear_sampling_host(home: &Path) {
     HOSTS.lock().unwrap().remove(home);
 }
 
-fn host_of(home: &Path) -> Option<Arc<dyn SamplingHost>> {
-    HOSTS.lock().unwrap().get(home).cloned()
+fn host_of(home: &Path, session: Option<&str>) -> Option<Arc<dyn SamplingHost>> {
+    let hosts = HOSTS.lock().unwrap().get(home).cloned().unwrap_or_default();
+    let own = session.and_then(|s| hosts.iter().rfind(|h| h.session().as_deref() == Some(s)));
+    own.or_else(|| hosts.iter().rfind(|h| h.session().is_some())).cloned()
 }
 
 /// A JSON-RPC error: `(code, message)`.
@@ -148,7 +161,9 @@ pub async fn create_message(
     home: &Path,
     server: &str,
     settings: &SamplingSettings,
+    caller: Option<&ToolContext>,
     params: &Value,
+    cancel: &CancellationToken,
 ) -> Result<Value, SamplingError> {
     let messages = convert_messages(params)?;
     let system = params.get("systemPrompt").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
@@ -156,14 +171,14 @@ pub async fn create_message(
     let max_tokens = asked.unwrap_or(settings.max_tokens).min(settings.max_tokens);
     let temperature = params.get("temperature").and_then(Value::as_f64);
 
-    let Some(host) = host_of(home) else {
+    let Some(host) = host_of(home, caller.map(|c| c.session_id.as_str())) else {
         return Err((INTERNAL_ERROR, "no clite-rust session is open to answer sampling requests".into()));
     };
     let Some((model, provider)) = host.model(settings.provider.as_deref(), settings.model.as_deref()) else {
         return Err((INTERNAL_ERROR, "no model is available for sampling".into()));
     };
     if settings.require_approval {
-        let Some(mut ctx) = host.context() else {
+        let Some(mut ctx) = caller.cloned().or_else(|| host.context()) else {
             return Err((
                 INTERNAL_ERROR,
                 "no clite-rust session is open to approve sampling requests".into(),
@@ -195,10 +210,9 @@ pub async fn create_message(
         tools: Vec::new(),
         params: RequestParams { max_tokens: Some(max_tokens), temperature, ..Default::default() },
     };
-    let cancel = CancellationToken::new();
     let noop = |_c: StreamChunk| {};
     let response = provider
-        .complete(&request, &noop, &cancel)
+        .complete(&request, &noop, cancel)
         .await
         .map_err(|e| (INTERNAL_ERROR, format!("the model could not answer: {e}")))?;
     let text = response.content.clone().unwrap_or_default();

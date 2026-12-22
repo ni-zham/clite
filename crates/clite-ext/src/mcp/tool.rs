@@ -67,11 +67,11 @@ impl Tool for McpTool {
     fn read_only(&self) -> bool {
         !matches!(self.kind, ToolKind::Call(_))
     }
-    async fn call(&self, args: Value, _ctx: &ToolContext) -> String {
+    async fn call(&self, args: Value, ctx: &ToolContext) -> String {
         match &self.kind {
             ToolKind::Call(remote) => {
                 let args = if args.is_object() { args } else { Value::Object(Default::default()) };
-                self.server.call_tool(remote, args).await
+                self.server.call_tool_for(Some(Arc::new(ctx.clone())), remote, args).await
             }
             ToolKind::ListResources => self.server.list_resources().await,
             ToolKind::ReadResource => {

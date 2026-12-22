@@ -1,26 +1,28 @@
-//! One MCP server (a process or an HTTP endpoint) and the request/response plumbing around it
-//! (port of `McpServer` and `_StdioTransport` in `tools/mcp/client.py`).
+//! One MCP server (a process or an HTTP endpoint): starting it, what it offers, and asking it
+//! (port of `McpServer` in `tools/mcp/client.py`).
+//!
+//! The sessions of a home share one [`McpServer`], and it outlives its [`Connection`]: a
+//! server that crashed, or forgot its HTTP session, is started again by the next call, for
+//! every session that has its tools. One that does not start is left alone for a while.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clite_core::{Config, Paths, Tool, ToolContext, tool_error, tool_result};
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
 
-use super::http::{DEFAULT_HTTP_TIMEOUT_SECONDS, HttpTransport, clip};
-use super::sampling::{self, SamplingSettings};
+use super::connection::Connection;
+use super::http::{DEFAULT_HTTP_TIMEOUT_SECONDS, Failure};
+use super::sampling::{Caller, SamplingSettings};
 use super::tool::{McpTool, ToolKind};
 use super::{McpPrompt, PROTOCOL_VERSION, py_str, tool_name, truthy};
 
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_CALL_TIMEOUT_SECONDS: f64 = 60.0;
-/// A dead server is revived on the next connect; repeated failures back off.
+/// A server that does not start is tried again after this long, and after twice as long each
+/// time it fails again.
 pub const RECONNECT_BASE_DELAY_SECONDS: f64 = 5.0;
 pub const RECONNECT_MAX_DELAY_SECONDS: f64 = 300.0;
 
@@ -36,310 +38,37 @@ impl std::fmt::Display for McpError {
 
 impl std::error::Error for McpError {}
 
-type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>;
-type Reply = Arc<dyn Fn(Value) + Send + Sync>;
-
-/// State the transports' reader tasks share with the server.
-struct Shared {
-    name: String,
-    home: PathBuf,
-    pending: Pending,
-    tools_changed: AtomicBool,
-    resources_stale: AtomicBool,
-    sampling: SamplingSettings,
-    /// Sampling requests answered (or refused) on this connection.
-    sampling_used: AtomicU32,
-    /// Sampling requests being answered now: a request of ours that waits on the server is not
-    /// timed out while the server waits on us (the user may be reading an approval card).
-    sampling_in_flight: Arc<AtomicUsize>,
-    sampling_last: Mutex<Option<Instant>>,
-}
-
-impl Shared {
-    /// Whether a sampling request is being answered, or was answered within `window`.
-    fn sampling_busy(&self, window: Duration) -> bool {
-        self.sampling_in_flight.load(Ordering::SeqCst) > 0
-            || self.sampling_last.lock().unwrap().is_some_and(|at| at.elapsed() < window)
-    }
-
-    /// A message from the server: a reply, a request, or a notification.
-    fn handle_incoming(self: &Arc<Self>, message: Value, reply: &Reply) {
-        if message.get("method").is_some() {
-            self.handle_server_message(message, reply);
-            return;
-        }
-        let Some(id) = message.get("id").and_then(Value::as_i64) else { return };
-        if let Some(waiter) = self.pending.lock().unwrap().remove(&id) {
-            let _ = waiter.send(message);
-        }
-    }
-
-    fn handle_server_message(self: &Arc<Self>, message: Value, reply: &Reply) {
-        let method = message.get("method").map(py_str).unwrap_or_default();
-        let Some(id) = message.get("id").cloned() else {
-            if method == "notifications/tools/list_changed" {
-                // The running session keeps the tools it was built with; the next one re-reads.
-                self.tools_changed.store(true, Ordering::SeqCst);
-                tracing::info!(
-                    "mcp server {} changed its tool list; it applies to the next session",
-                    self.name
-                );
-            } else if method == "notifications/resources/list_changed" {
-                self.resources_stale.store(true, Ordering::SeqCst);
-            }
-            return;
-        };
-        if method == "ping" {
-            reply(json!({"jsonrpc": "2.0", "id": id, "result": {}}));
-        } else if method == "sampling/createMessage" && self.sampling.enabled {
-            self.answer_sampling(id, message.get("params").cloned().unwrap_or_else(|| json!({})), reply);
-        } else {
-            // sampling, roots, elicitation: capabilities this client did not announce
-            reply(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {"code": -32601, "message": format!("{method} is not supported by this client")},
-            }));
-        }
-    }
-
-    /// Answer a sampling request in the background: the model call (and the user's approval)
-    /// must not hold up the reader, which also carries the replies we wait for.
-    fn answer_sampling(self: &Arc<Self>, id: Value, params: Value, reply: &Reply) {
-        let error = |code: i64, message: String| json!({"jsonrpc": "2.0", "id": id.clone(), "error": {"code": code, "message": message}});
-        if self.sampling_used.fetch_add(1, Ordering::SeqCst) >= self.sampling.max_requests {
-            reply(error(
-                -32603,
-                format!(
-                    "this client answers at most {} sampling requests per connection",
-                    self.sampling.max_requests
-                ),
-            ));
-            return;
-        }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            reply(error(-32603, "sampling is not available right now".into()));
-            return;
-        };
-        self.sampling_in_flight.fetch_add(1, Ordering::SeqCst);
-        let shared = self.clone();
-        let reply = reply.clone();
-        handle.spawn(async move {
-            let outcome =
-                sampling::create_message(&shared.home, &shared.name, &shared.sampling, &params).await;
-            *shared.sampling_last.lock().unwrap() = Some(Instant::now());
-            let answer = match outcome {
-                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-                Err((code, message)) => {
-                    tracing::info!("mcp server {}: sampling request refused: {message}", shared.name);
-                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
-                }
-            };
-            reply(answer);
-            shared.sampling_in_flight.fetch_sub(1, Ordering::SeqCst);
-        });
-    }
-
-    fn fail_pending(&self) {
-        self.pending.lock().unwrap().clear();
-    }
-}
-
-/// One server process and the line-delimited JSON-RPC around it.
-struct StdioTransport {
-    outgoing: mpsc::UnboundedSender<String>,
-    alive: Arc<AtomicBool>,
-    child: Mutex<Option<tokio::process::Child>>,
-    stderr_tail: Arc<Mutex<Vec<String>>>,
-    stderr_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-}
-
-impl StdioTransport {
-    fn start(server: &McpServer, shared: Arc<Shared>) -> Result<Self, McpError> {
-        let name = &server.name;
-        let spec = &server.spec;
-        let command = spec.get("command").map(py_str).filter(|c| !c.is_empty() && c != "None");
-        let Some(command) = command else {
-            return Err(McpError(format!("mcp server '{name}' has no command and no url")));
-        };
-        let args: Vec<String> = spec
-            .get("args")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().map(py_str).collect())
-            .unwrap_or_default();
-        let child_env = server.child_env()?;
-        let mut cmd = tokio::process::Command::new(clite_tools::env::program(&command));
-        cmd.args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .env_clear()
-            .envs(child_env);
-        if let Some(cwd) = spec.get("cwd").map(py_str).filter(|c| !c.is_empty() && c != "None") {
-            cmd.current_dir(cwd);
-        }
-        let mut child =
-            cmd.spawn().map_err(|e| McpError(format!("could not start mcp server '{name}': {e}")))?;
-        let stdin = child.stdin.take().ok_or_else(|| McpError(format!("mcp server '{name}': no stdin")))?;
-        let stdout =
-            child.stdout.take().ok_or_else(|| McpError(format!("mcp server '{name}': no stdout")))?;
-        let stderr = child.stderr.take();
-        let alive = Arc::new(AtomicBool::new(true));
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-
-        // Writer: one JSON message per line.
-        let writer_alive = alive.clone();
-        tokio::spawn(async move {
-            let mut stdin = stdin;
-            while let Some(line) = rx.recv().await {
-                if stdin.write_all(line.as_bytes()).await.is_err()
-                    || stdin.write_all(b"\n").await.is_err()
-                    || stdin.flush().await.is_err()
-                {
-                    writer_alive.store(false, Ordering::SeqCst);
-                    break;
-                }
-            }
-            // Dropping stdin closes the server's input.
-        });
-
-        // Reader: replies, requests and notifications.
-        let reader_alive = alive.clone();
-        let reply_tx = tx.clone();
-        let reply: Reply = Arc::new(move |message: Value| {
-            let _ = reply_tx.send(message.to_string());
-        });
-        let reader_name = name.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<Value>(line) {
-                    Ok(message) if message.is_object() => shared.handle_incoming(message, &reply),
-                    Ok(_) => {}
-                    Err(_) => {
-                        tracing::debug!("mcp server {reader_name} wrote a non-JSON line: {}", clip(line, 200))
-                    }
-                }
-            }
-            // The server is gone: wake everything still waiting.
-            reader_alive.store(false, Ordering::SeqCst);
-            shared.fail_pending();
-        });
-
-        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
-        let stderr_task = stderr.map(|stderr| {
-            let tail = stderr_tail.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let mut t = tail.lock().unwrap();
-                    t.push(line.trim_end().to_string());
-                    if t.len() > 20 {
-                        t.remove(0);
-                    }
-                }
-            })
-        });
-        Ok(StdioTransport {
-            outgoing: tx,
-            alive,
-            child: Mutex::new(Some(child)),
-            stderr_tail,
-            stderr_task: Mutex::new(stderr_task),
-        })
-    }
-
-    fn send(&self, message: &Value, name: &str) -> Result<(), McpError> {
-        if !self.is_alive() {
-            return Err(McpError(format!("mcp server '{name}' is not running")));
-        }
-        self.outgoing
-            .send(message.to_string())
-            .map_err(|_| McpError(format!("mcp server '{name}' closed its input")))
-    }
-
-    fn is_alive(&self) -> bool {
-        if !self.alive.load(Ordering::SeqCst) {
-            return false;
-        }
-        let mut guard = self.child.lock().unwrap();
-        match guard.as_mut().map(|c| c.try_wait()) {
-            Some(Ok(None)) => true,
-            _ => {
-                self.alive.store(false, Ordering::SeqCst);
-                false
-            }
-        }
-    }
-
-    async fn stderr_hint(&self) -> String {
-        // stdout EOF can precede the stderr reader's last lines.
-        let task = self.stderr_task.lock().unwrap().take();
-        if let Some(task) = task {
-            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
-        }
-        let tail = self.stderr_tail.lock().unwrap();
-        if tail.is_empty() {
-            return String::new();
-        }
-        let start = tail.len().saturating_sub(3);
-        format!(" (stderr: {})", tail[start..].join(" | "))
-    }
-
-    fn close(&self) {
-        self.alive.store(false, Ordering::SeqCst);
-        let child = self.child.lock().unwrap().take();
-        if let Some(mut child) = child {
-            // Closing stdin (the writer ends when every sender is gone) lets a polite server exit;
-            // a server still running two seconds later is killed.
-            match tokio::runtime::Handle::try_current() {
-                Ok(handle) => {
-                    handle.spawn(async move {
-                        if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
-                            let _ = child.kill().await;
-                        }
-                    });
-                }
-                Err(_) => {
-                    let _ = child.start_kill();
-                }
-            }
-        }
-    }
-}
-
-enum Transport {
-    Stdio(StdioTransport),
-    Http(HttpTransport),
+/// What a server offers.
+#[derive(Default)]
+struct Offer {
+    capabilities: Map<String, Value>,
+    server_info: Map<String, Value>,
+    tools: Vec<Value>,
+    resources: Vec<Value>,
+    prompts: Vec<McpPrompt>,
 }
 
 #[derive(Default)]
 struct ServerState {
-    tools: Vec<Value>,
-    resources: Vec<Value>,
-    prompts: Vec<McpPrompt>,
-    capabilities: Map<String, Value>,
-    server_info: Map<String, Value>,
-    registered: Vec<Arc<dyn Tool>>,
+    offer: Offer,
+    /// Somebody wants it to run: a call may start it again.
+    wanted: bool,
     failures: u32,
     retry_after: Option<Instant>,
+    last_error: String,
 }
 
-/// One MCP server and the request/response plumbing around it.
+/// One MCP server (see the module docs).
 pub struct McpServer {
     pub name: String,
     pub spec: Value,
     pub timeout: Duration,
     paths: Paths,
     config: Config,
-    shared: Arc<Shared>,
-    transport: Mutex<Option<Arc<Transport>>>,
-    next_id: AtomicI64,
+    sampling: SamplingSettings,
+    connection: Mutex<Option<Arc<Connection>>>,
+    /// Held while it is started: who needs it meanwhile waits for that start.
+    starting: tokio::sync::Mutex<()>,
     state: Mutex<ServerState>,
 }
 
@@ -357,20 +86,10 @@ impl McpServer {
             timeout: clite_core::seconds(seconds),
             paths: paths.clone(),
             config: config.clone(),
-            shared: Arc::new(Shared {
-                name: name.to_string(),
-                home: paths.home.clone(),
-                pending: Arc::default(),
-                tools_changed: AtomicBool::new(false),
-                resources_stale: AtomicBool::new(false),
-                sampling: SamplingSettings::from_spec(&spec),
-                sampling_used: AtomicU32::new(0),
-                sampling_in_flight: Arc::new(AtomicUsize::new(0)),
-                sampling_last: Mutex::new(None),
-            }),
-            transport: Mutex::new(None),
-            next_id: AtomicI64::new(0),
-            state: Mutex::new(ServerState::default()),
+            sampling: SamplingSettings::from_spec(&spec),
+            connection: Mutex::new(None),
+            starting: tokio::sync::Mutex::new(()),
+            state: Mutex::default(),
             spec,
         })
     }
@@ -420,90 +139,160 @@ impl McpServer {
         Ok(env)
     }
 
-    // ── process and wire ─────────────────────────────────────────────────────────────────
+    // ── connecting ───────────────────────────────────────────────────────────────────────
 
-    /// Connect, shake hands and read the tools, resources and prompts.
-    pub async fn start(self: &Arc<Self>) -> Result<(), McpError> {
-        let transport = if self.is_http() {
-            Transport::Http(HttpTransport::start(
-                &self.name,
-                &self.spec,
-                &self.paths,
-                self.timeout,
-                self.shared.sampling_in_flight.clone(),
-            )?)
-        } else {
-            Transport::Stdio(StdioTransport::start(self, self.shared.clone())?)
-        };
-        *self.transport.lock().unwrap() = Some(Arc::new(transport));
-        let result = self
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": self.client_capabilities(),
-                    "clientInfo": {"name": "clite", "version": clite_core::VERSION},
-                }),
-                Some(STARTUP_TIMEOUT),
-            )
-            .await?;
-        {
-            let mut st = self.state.lock().unwrap();
-            st.server_info = result.get("serverInfo").and_then(Value::as_object).cloned().unwrap_or_default();
-            st.capabilities =
-                result.get("capabilities").and_then(Value::as_object).cloned().unwrap_or_default();
-        }
-        if let Some(Transport::Http(http)) = self.transport().as_deref() {
-            let version = result.get("protocolVersion").map(py_str).filter(|v| !v.is_empty());
-            *http.protocol_version.lock().unwrap() = Some(version.unwrap_or_else(|| PROTOCOL_VERSION.into()));
-        }
-        self.notify("notifications/initialized", None).await?;
-        self.refresh().await
+    /// Connect, shake hands and read the tools, resources and prompts. A connection it already
+    /// has is given up.
+    pub async fn start(&self) -> Result<(), McpError> {
+        let _one = self.starting.lock().await;
+        self.state.lock().unwrap().wanted = true;
+        self.connect().await
     }
 
-    /// Re-read the tools, resources and prompts (after a change announcement).
-    pub async fn refresh(&self) -> Result<(), McpError> {
-        let tools = self.list_paginated("tools/list", "tools").await?;
-        let resources = if self.supports("resources") {
-            self.list_paginated("resources/list", "resources").await?
-        } else {
-            vec![]
+    /// Make it ready for a session that is being built: start it unless it runs, and read its
+    /// tools again if it announced that they changed.
+    pub(super) async fn prepare(&self) -> Result<(), McpError> {
+        let _one = self.starting.lock().await;
+        self.state.lock().unwrap().wanted = true;
+        if self.is_alive() {
+            if !self.tools_changed() {
+                return Ok(());
+            }
+            match self.refresh().await {
+                Ok(()) => return Ok(()),
+                Err(e) => tracing::warn!("mcp server {} could not refresh its tool list: {e}", self.name),
+            }
+        }
+        self.connect().await
+    }
+
+    /// The connection to ask over. A server that is gone is started again first.
+    async fn connected(&self) -> Result<Arc<Connection>, McpError> {
+        if let Some(connection) = self.usable() {
+            return Ok(connection);
+        }
+        let _one = self.starting.lock().await;
+        if let Some(connection) = self.usable() {
+            return Ok(connection); // somebody else started it meanwhile
+        }
+        {
+            let state = self.state.lock().unwrap();
+            if !state.wanted {
+                return Err(McpError(format!("mcp server '{}' is not connected", self.name)));
+            }
+            if let Some(at) = state.retry_after.filter(|at| Instant::now() < *at) {
+                return Err(McpError(format!(
+                    "mcp server '{}' is down; it is tried again in {:.0}s ({})",
+                    self.name,
+                    at.saturating_duration_since(Instant::now()).as_secs_f64().ceil(),
+                    state.last_error
+                )));
+            }
+        }
+        tracing::info!("mcp server {} is gone; starting it again", self.name);
+        self.connect().await?;
+        self.usable().ok_or_else(|| McpError(format!("mcp server '{}' exited", self.name)))
+    }
+
+    fn usable(&self) -> Option<Arc<Connection>> {
+        self.connection.lock().unwrap().clone().filter(|c| c.is_usable())
+    }
+
+    /// Open a new connection in place of the one so far, and keep count of failures. The
+    /// caller holds `starting`.
+    async fn connect(&self) -> Result<(), McpError> {
+        let opened = self.open().await;
+        let mut state = self.state.lock().unwrap();
+        match opened {
+            Ok((connection, offer)) if state.wanted => {
+                state.offer = offer;
+                state.failures = 0;
+                state.retry_after = None;
+                drop(state);
+                // Requests that are out on the old one still get their answer over it.
+                *self.connection.lock().unwrap() = Some(connection);
+                Ok(())
+            }
+            Ok(_) => Err(McpError(format!("mcp server '{}' was stopped", self.name))),
+            Err(e) => {
+                state.failures += 1;
+                let delay = clite_core::seconds(backoff_seconds(state.failures));
+                state.retry_after = Some(Instant::now() + delay);
+                state.last_error = e.0.clone();
+                Err(e)
+            }
+        }
+    }
+
+    async fn open(&self) -> Result<(Arc<Connection>, Offer), McpError> {
+        let connection = Arc::new(Connection::open(self)?);
+        let hello = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": self.client_capabilities(),
+            "clientInfo": {"name": "clite", "version": clite_core::VERSION},
+        });
+        let answer = connection.request("initialize", &hello, STARTUP_TIMEOUT, None).await?;
+        let answer = result_of(answer)?;
+        let object = |key: &str| answer.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
+        let version = answer.get("protocolVersion").map(py_str).filter(|v| !v.is_empty());
+        connection.agreed_on(version.unwrap_or_else(|| PROTOCOL_VERSION.into()));
+        connection.notify("notifications/initialized").await?;
+        let offer = self.read_offer(&connection, object("capabilities"), object("serverInfo")).await?;
+        Ok((connection, offer))
+    }
+
+    async fn read_offer(
+        &self,
+        connection: &Connection,
+        capabilities: Map<String, Value>,
+        server_info: Map<String, Value>,
+    ) -> Result<Offer, McpError> {
+        let supports = |capability: &str| capabilities.get(capability).is_some_and(Value::is_object);
+        let tools = list_all(connection, "tools/list", "tools").await?;
+        let resources = match supports("resources") {
+            true => list_all(connection, "resources/list", "resources").await?,
+            false => vec![],
         };
-        let prompts = if self.supports("prompts") {
-            self.list_paginated("prompts/list", "prompts")
-                .await?
-                .into_iter()
-                .filter(|e| e.get("name").is_some_and(truthy))
-                .map(|e| self.to_prompt(&e))
-                .collect()
-        } else {
-            vec![]
+        let prompts = match supports("prompts") {
+            true => list_all(connection, "prompts/list", "prompts").await?,
+            false => vec![],
         };
-        let mut st = self.state.lock().unwrap();
-        st.tools = tools;
-        st.resources = resources;
-        st.prompts = prompts;
-        self.shared.tools_changed.store(false, Ordering::SeqCst);
-        self.shared.resources_stale.store(false, Ordering::SeqCst);
+        let prompts =
+            prompts.iter().filter(|e| e.get("name").is_some_and(truthy)).map(|e| self.to_prompt(e)).collect();
+        Ok(Offer { capabilities, server_info, tools, resources, prompts })
+    }
+
+    /// Read the tools, resources and prompts again (after a change announcement).
+    async fn refresh(&self) -> Result<(), McpError> {
+        let connection =
+            self.usable().ok_or_else(|| McpError(format!("mcp server '{}' is not connected", self.name)))?;
+        // One announced from here on is another change.
+        connection.inbox.tools_changed.store(false, Ordering::SeqCst);
+        let (capabilities, server_info) = {
+            let offer = &self.state.lock().unwrap().offer;
+            (offer.capabilities.clone(), offer.server_info.clone())
+        };
+        let offer = self.read_offer(&connection, capabilities, server_info).await?;
+        self.state.lock().unwrap().offer = offer;
         Ok(())
     }
 
     /// What this client offers the server: sampling, when it is enabled for the server.
     pub fn client_capabilities(&self) -> Value {
-        if self.shared.sampling.enabled { json!({"sampling": {}}) } else { json!({}) }
+        if self.sampling.enabled { json!({"sampling": {}}) } else { json!({}) }
     }
 
     /// The server's `sampling:` settings.
     pub fn sampling_settings(&self) -> &SamplingSettings {
-        &self.shared.sampling
+        &self.sampling
     }
 
-    fn transport(&self) -> Option<Arc<Transport>> {
-        self.transport.lock().unwrap().clone()
+    pub(super) fn paths(&self) -> &Paths {
+        &self.paths
     }
 
-    fn supports(&self, capability: &str) -> bool {
-        self.state.lock().unwrap().capabilities.get(capability).is_some_and(Value::is_object)
+    pub(super) fn home(&self) -> &Path {
+        &self.paths.home
     }
 
     fn to_prompt(&self, entry: &Value) -> McpPrompt {
@@ -519,125 +308,32 @@ impl McpServer {
         }
     }
 
-    async fn list_paginated(&self, method: &str, key: &str) -> Result<Vec<Value>, McpError> {
-        let mut items = Vec::new();
-        let mut cursor: Option<Value> = None;
-        for _ in 0..50 {
-            // a server that never stops paginating must not hang startup
-            let params = match &cursor {
-                Some(c) => json!({"cursor": c}),
-                None => json!({}),
-            };
-            let result = self.request(method, params, Some(STARTUP_TIMEOUT)).await?;
-            if let Some(list) = result.get(key).and_then(Value::as_array) {
-                items.extend(list.iter().filter(|i| i.is_object()).cloned());
-            }
-            cursor = result.get("nextCursor").filter(|c| truthy(c)).cloned();
-            if cursor.is_none() {
-                break;
-            }
-        }
-        Ok(items)
-    }
-
-    async fn send(&self, message: Value) -> Result<(), McpError> {
-        let Some(transport) = self.transport() else {
-            return Err(McpError(format!("mcp server '{}' is not connected", self.name)));
-        };
-        match transport.as_ref() {
-            Transport::Stdio(stdio) => match stdio.send(&message, &self.name) {
-                Ok(()) => Ok(()),
-                Err(e) => Err(McpError(format!("{e}{}", stdio.stderr_hint().await))),
-            },
-            Transport::Http(http) => {
-                let answer_transport = transport.clone();
-                let reply_fn: Reply = Arc::new(move |answer: Value| {
-                    let transport = answer_transport.clone();
-                    tokio::spawn(async move {
-                        if let Transport::Http(http) = transport.as_ref() {
-                            let _ = http.send(&answer, &|_| {}).await;
-                        }
-                    });
-                });
-                let shared = self.shared.clone();
-                // Every message the reply carries (a stream may hold server requests before the
-                // answer) is handled as it arrives.
-                http.send(&message, &move |incoming| shared.handle_incoming(incoming, &reply_fn)).await
-            }
-        }
-    }
-
-    pub async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
-        let mut message = json!({"jsonrpc": "2.0", "method": method});
-        if let Some(p) = params.filter(truthy) {
-            message["params"] = p;
-        }
-        self.send(message).await
-    }
-
     /// One request; its `result` object (empty when the server sent something else).
-    pub async fn request(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Option<Duration>,
-    ) -> Result<Value, McpError> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let (tx, rx) = oneshot::channel();
-        self.shared.pending.lock().unwrap().insert(id, tx);
-        let params = if params.is_null() { json!({}) } else { params };
-        let wait = timeout.unwrap_or(self.timeout);
-        let outcome = async {
-            self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
-            let mut rx = rx;
-            loop {
-                match tokio::time::timeout(wait, &mut rx).await {
-                    // The server is waiting on a sampling answer of ours: keep waiting too.
-                    Err(_) if self.shared.sampling_busy(wait) => continue,
-                    Err(_) => {
-                        break Err(McpError(format!(
-                            "mcp server '{}' did not answer {method} within {:.0}s",
-                            self.name,
-                            wait.as_secs_f64()
-                        )));
-                    }
-                    Ok(Err(_)) => {
-                        break Err(McpError(format!(
-                            "mcp server '{}' exited{}",
-                            self.name,
-                            self.stderr_hint().await
-                        )));
-                    }
-                    Ok(Ok(message)) => break Ok(message),
-                }
+    async fn request(&self, method: &str, params: Value, caller: Option<Caller>) -> Result<Value, McpError> {
+        let connection = self.connected().await?;
+        let answer = match connection.request(method, &params, self.timeout, caller.clone()).await {
+            Err(Failure::SessionLost(_)) => {
+                self.connected().await?.request(method, &params, self.timeout, caller).await?
             }
-        }
-        .await;
-        self.shared.pending.lock().unwrap().remove(&id);
-        let message = outcome?;
-        if let Some(error) = message.get("error") {
-            let text = error.get("message").map(py_str).unwrap_or_else(|| "error".into());
-            let code = error.get("code").map(py_str).unwrap_or_else(|| "None".into());
-            return Err(McpError(format!("{text} (code {code})")));
-        }
-        Ok(message.get("result").filter(|r| r.is_object()).cloned().unwrap_or_else(|| json!({})))
-    }
-
-    async fn stderr_hint(&self) -> String {
-        match self.transport().as_deref() {
-            Some(Transport::Stdio(stdio)) => stdio.stderr_hint().await,
-            _ => String::new(),
-        }
+            answer => answer?,
+        };
+        result_of(answer)
     }
 
     // ── tools ────────────────────────────────────────────────────────────────────────────
 
     pub async fn call_tool(&self, tool: &str, arguments: Value) -> String {
-        let result =
-            match self.request("tools/call", json!({"name": tool, "arguments": arguments}), None).await {
-                Ok(r) => r,
-                Err(e) => return tool_error(e),
-            };
+        self.call_tool_for(None, tool, arguments).await
+    }
+
+    /// Call a tool for the session of `caller`: what the server asks our model meanwhile is
+    /// that session's to allow and to answer.
+    pub(super) async fn call_tool_for(&self, caller: Option<Caller>, tool: &str, arguments: Value) -> String {
+        let params = json!({"name": tool, "arguments": arguments});
+        let result = match self.request("tools/call", params, caller).await {
+            Ok(r) => r,
+            Err(e) => return tool_error(e),
+        };
         let mut parts = Vec::new();
         for block in result.get("content").and_then(Value::as_array).into_iter().flatten() {
             if !block.is_object() {
@@ -663,11 +359,15 @@ impl McpServer {
 
     /// The server's resources as a tool result, re-read live so it is never stale.
     pub async fn list_resources(&self) -> String {
-        let resources = match self.list_paginated("resources/list", "resources").await {
+        let resources = match self.connected().await {
+            Ok(connection) => list_all(&connection, "resources/list", "resources").await,
+            Err(e) => Err(e),
+        };
+        let resources = match resources {
             Ok(r) => r,
             Err(e) => return tool_error(e),
         };
-        self.state.lock().unwrap().resources = resources.clone();
+        self.state.lock().unwrap().offer.resources = resources.clone();
         if resources.is_empty() {
             return tool_result(json!({"resources": [], "note": "this server exposes no resources"}));
         }
@@ -719,9 +419,9 @@ impl McpServer {
         tool_result(json!({"uri": uri, "contents": contents}))
     }
 
-    /// Build this server's tools. Called when a session is built or refreshed, never from a
-    /// notification: the tool list a session was created with stays fixed.
-    pub fn register_tools(self: &Arc<Self>) -> Vec<Arc<dyn Tool>> {
+    /// This server's tools, for a session that is being built. The session keeps them: a tool
+    /// list that changes later is for the next one.
+    pub fn registered(self: &Arc<Self>) -> Vec<Arc<dyn Tool>> {
         let selection = self.spec.get("tools");
         let names = |k: &str| -> Vec<String> {
             selection
@@ -732,7 +432,10 @@ impl McpServer {
         };
         let (include, exclude) = (names("include"), names("exclude"));
         let toolset = format!("mcp-{}", self.name);
-        let tools = self.state.lock().unwrap().tools.clone();
+        let (tools, has_resources) = {
+            let offer = &self.state.lock().unwrap().offer;
+            (offer.tools.clone(), offer.capabilities.get("resources").is_some_and(Value::is_object))
+        };
         let mut registered: Vec<Arc<dyn Tool>> = Vec::new();
         for tool in &tools {
             let name = tool.get("name").map(py_str).unwrap_or_default();
@@ -755,7 +458,7 @@ impl McpServer {
                 ToolKind::Call(name),
             )));
         }
-        if self.supports("resources") {
+        if has_resources {
             let list_name = tool_name(&self.name, "list_resources");
             let read_name = tool_name(&self.name, "read_resource");
             registered.push(Arc::new(McpTool::new(
@@ -782,46 +485,33 @@ impl McpServer {
                 ToolKind::ReadResource,
             )));
         }
-        self.state.lock().unwrap().registered = registered.clone();
         registered
     }
 
-    /// The tools registered for the sessions this server serves.
-    pub fn registered(&self) -> Vec<Arc<dyn Tool>> {
-        self.state.lock().unwrap().registered.clone()
-    }
-    pub fn registered_names(&self) -> Vec<String> {
+    pub fn registered_names(self: &Arc<Self>) -> Vec<String> {
         self.registered().iter().map(|t| t.name().to_string()).collect()
     }
     /// The tools as the server listed them (name, description, inputSchema).
     pub fn tools(&self) -> Vec<Value> {
-        self.state.lock().unwrap().tools.clone()
+        self.state.lock().unwrap().offer.tools.clone()
     }
     pub fn resources(&self) -> Vec<Value> {
-        self.state.lock().unwrap().resources.clone()
+        self.state.lock().unwrap().offer.resources.clone()
     }
     pub fn prompts(&self) -> Vec<McpPrompt> {
-        self.state.lock().unwrap().prompts.clone()
+        self.state.lock().unwrap().offer.prompts.clone()
     }
     pub fn server_info(&self) -> Map<String, Value> {
-        self.state.lock().unwrap().server_info.clone()
+        self.state.lock().unwrap().offer.server_info.clone()
     }
     /// Whether the server announced a new tool list since the tools were read.
     pub fn tools_changed(&self) -> bool {
-        self.shared.tools_changed.load(Ordering::SeqCst)
+        let connection = self.connection.lock().unwrap();
+        connection.as_ref().is_some_and(|c| c.inbox.tools_changed.load(Ordering::SeqCst))
     }
 
     pub fn is_alive(&self) -> bool {
-        if let Some(at) = self.state.lock().unwrap().retry_after
-            && Instant::now() < at
-        {
-            return false;
-        }
-        match self.transport().as_deref() {
-            Some(Transport::Stdio(t)) => t.is_alive(),
-            Some(Transport::Http(t)) => t.is_alive(),
-            None => false,
-        }
+        self.connection.lock().unwrap().as_ref().is_some_and(|c| c.is_alive())
     }
 
     /// Fetch a prompt's messages as text. Errors become text.
@@ -834,47 +524,61 @@ impl McpServer {
         }
     }
 
-    // ── lifecycle ────────────────────────────────────────────────────────────────────────
+    // ── the end ──────────────────────────────────────────────────────────────────────────
 
+    /// Stop it for good: no call starts it again. Its process gets a moment to finish.
     pub fn stop(&self) {
-        let transport = self.transport.lock().unwrap().take();
-        if let Some(t) = transport {
-            match t.as_ref() {
-                Transport::Stdio(s) => s.close(),
-                Transport::Http(h) => h.close(),
-            }
+        self.disconnect();
+    }
+
+    /// Stop it, and wait until it is gone.
+    pub async fn shut_down(&self) {
+        if let Some(connection) = self.disconnect() {
+            connection.gone().await;
         }
-        self.shared.fail_pending();
     }
 
-    /// Record a failure and back off before the next attempt. Returns the delay.
-    pub fn mark_failure(&self) -> Duration {
-        let mut st = self.state.lock().unwrap();
-        st.failures += 1;
-        let delay = backoff_seconds(st.failures);
-        st.retry_after = Some(Instant::now() + clite_core::seconds(delay));
-        clite_core::seconds(delay)
+    fn disconnect(&self) -> Option<Arc<Connection>> {
+        self.state.lock().unwrap().wanted = false;
+        let connection = self.connection.lock().unwrap().take();
+        if let Some(connection) = &connection {
+            connection.close();
+        }
+        connection
     }
 
-    pub fn clear_failure(&self) {
-        let mut st = self.state.lock().unwrap();
-        st.failures = 0;
-        st.retry_after = None;
-    }
-
-    /// True when the backoff window has passed and the server may be dialed again.
+    /// Whether it may be started: it did not fail to a moment ago.
     pub fn ready_for_retry(&self) -> bool {
         self.state.lock().unwrap().retry_after.is_none_or(|at| Instant::now() >= at)
     }
+}
 
-    pub fn retry_seconds_left(&self) -> f64 {
-        self.state
-            .lock()
-            .unwrap()
-            .retry_after
-            .map(|at| at.saturating_duration_since(Instant::now()).as_secs_f64())
-            .unwrap_or(0.0)
+/// Every entry of a listing, over all its pages.
+async fn list_all(connection: &Connection, method: &str, key: &str) -> Result<Vec<Value>, McpError> {
+    let mut items = Vec::new();
+    let mut params = json!({});
+    for _ in 0..50 {
+        // a server that never stops paginating must not hang startup
+        let answer = result_of(connection.request(method, &params, STARTUP_TIMEOUT, None).await?)?;
+        if let Some(list) = answer.get(key).and_then(Value::as_array) {
+            items.extend(list.iter().filter(|i| i.is_object()).cloned());
+        }
+        match answer.get("nextCursor").filter(|c| truthy(c)) {
+            Some(cursor) => params = json!({"cursor": cursor}),
+            None => break,
+        }
     }
+    Ok(items)
+}
+
+/// The `result` of an answer, or the error it carries.
+fn result_of(answer: Value) -> Result<Value, McpError> {
+    if let Some(error) = answer.get("error") {
+        let text = error.get("message").map(py_str).unwrap_or_else(|| "error".into());
+        let code = error.get("code").map(py_str).unwrap_or_else(|| "None".into());
+        return Err(McpError(format!("{text} (code {code})")));
+    }
+    Ok(answer.get("result").filter(|r| r.is_object()).cloned().unwrap_or_else(|| json!({})))
 }
 
 /// The delay before the next attempt: base * 2^(failures-1), capped.

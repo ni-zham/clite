@@ -1,7 +1,9 @@
 //! Sampling against fake servers (the stdio fake in `tests.rs`, and an axum endpoint that asks
 //! inside an event stream) with a fake model and a fake session. Nothing leaves 127.0.0.1.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use clite_core::{
@@ -74,17 +76,33 @@ impl Provider for FakeModel {
 struct CardApprover {
     answer: ApprovalChoice,
     cards: Mutex<Vec<ApprovalRequest>>,
+    /// Never answers instead; counts the cards that were withdrawn.
+    asleep: bool,
+    withdrawn: Arc<AtomicUsize>,
+}
+
+struct Withdrawn(Arc<AtomicUsize>);
+
+impl Drop for Withdrawn {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
 impl Approver for CardApprover {
     async fn approve(&self, request: ApprovalRequest) -> ApprovalChoice {
         self.cards.lock().unwrap().push(request);
+        if self.asleep {
+            let _withdrawn = Withdrawn(self.withdrawn.clone());
+            std::future::pending::<()>().await;
+        }
         self.answer
     }
 }
 
 struct FakeHost {
+    session: &'static str,
     model: Arc<FakeModel>,
     approver: Arc<CardApprover>,
     paths: Paths,
@@ -93,12 +111,16 @@ struct FakeHost {
 }
 
 impl SamplingHost for FakeHost {
+    fn session(&self) -> Option<String> {
+        Some(self.session.to_string())
+    }
     fn model(&self, provider: Option<&str>, model: Option<&str>) -> Option<(String, Arc<dyn Provider>)> {
         assert!(provider.is_none_or(|p| p == "main"));
         Some((model.unwrap_or("main-model").to_string(), self.model.clone()))
     }
     fn context(&self) -> Option<ToolContext> {
         let mut ctx = ToolContext::for_test(self.paths.home.clone(), self.paths.clone());
+        ctx.session_id = self.session.into();
         ctx.approver = self.approver.clone();
         ctx.mode = self.mode;
         ctx.platform = self.platform.into();
@@ -116,6 +138,10 @@ fn home() -> (tempfile::TempDir, Paths) {
     (dir, paths)
 }
 
+fn approver(answer: ApprovalChoice, asleep: bool) -> Arc<CardApprover> {
+    Arc::new(CardApprover { answer, cards: Mutex::default(), asleep, withdrawn: Arc::default() })
+}
+
 fn host(
     paths: &Paths,
     answer: ApprovalChoice,
@@ -123,8 +149,9 @@ fn host(
     platform: &'static str,
 ) -> Arc<FakeHost> {
     let host = Arc::new(FakeHost {
+        session: "newest",
         model: Arc::default(),
-        approver: Arc::new(CardApprover { answer, cards: Mutex::default() }),
+        approver: approver(answer, false),
         paths: paths.clone(),
         mode,
         platform,
@@ -191,6 +218,7 @@ async fn a_declined_card_and_the_request_limit_refuse_the_server() {
 
 fn host_with_mode(host: &Arc<FakeHost>, mode: PermissionMode) -> Arc<FakeHost> {
     Arc::new(FakeHost {
+        session: host.session,
         model: host.model.clone(),
         approver: host.approver.clone(),
         paths: host.paths.clone(),
@@ -207,7 +235,11 @@ async fn unattended_runs_follow_the_gate_and_approval_can_be_switched_off() {
     let host = host(&paths, ApprovalChoice::Deny, PermissionMode::Auto, "cron");
     let settings = SamplingSettings::default();
     let params = sampling_request("x", &json!({}))["params"].clone();
-    let err = sampling::create_message(&paths.home, "notes", &settings, &params).await.unwrap_err();
+    let cancel = CancellationToken::new();
+    let ask = async |settings| {
+        sampling::create_message(&paths.home, "notes", settings, None, &params, &cancel).await
+    };
+    let err = ask(&settings).await.unwrap_err();
     assert_eq!(err.0, sampling::USER_REJECTED);
     assert_eq!(
         host.approver.cards.lock().unwrap()[0].choices,
@@ -215,13 +247,89 @@ async fn unattended_runs_follow_the_gate_and_approval_can_be_switched_off() {
     );
     // require_approval: false answers without a card.
     let quiet = SamplingSettings { require_approval: false, ..SamplingSettings::default() };
-    let result = sampling::create_message(&paths.home, "notes", &quiet, &params).await.unwrap();
+    let result = ask(&quiet).await.unwrap();
     assert_eq!(result["content"]["text"], "blue");
     assert_eq!(host.approver.cards.lock().unwrap().len(), 1);
     // No session: refused, not hung.
     clear_sampling_host(&paths.home);
-    let err = sampling::create_message(&paths.home, "notes", &quiet, &params).await.unwrap_err();
+    let err = ask(&quiet).await.unwrap_err();
     assert!(err.1.contains("no clite-rust session"), "{}", err.1);
+}
+
+#[tokio::test]
+async fn the_session_whose_call_it_is_gets_the_card_and_answers() {
+    let (_dir, paths) = home();
+    let caller = host(&paths, ApprovalChoice::Once, PermissionMode::Normal, "cli");
+    let caller = Arc::new(FakeHost {
+        session: "caller",
+        model: Arc::default(),
+        approver: caller.approver.clone(),
+        paths: paths.clone(),
+        mode: PermissionMode::Normal,
+        platform: "cli",
+    });
+    set_sampling_host(&paths.home, caller.clone());
+    let newest = host(&paths, ApprovalChoice::Deny, PermissionMode::Normal, "cli");
+    let config = super::tests::config_with(json!({"notes": super::tests::fake_stdio_spec(json!({}))}));
+    connect_mcp_servers(&paths, &config).await;
+    let server = server(&paths, "notes").unwrap();
+    let ctx = Arc::new(caller.context().unwrap());
+    let out = server.call_tool_for(Some(ctx), "ask", json!({"text": "whose?"})).await;
+    assert!(out.contains("sampled: blue"), "{out}");
+    assert_eq!(caller.approver.cards.lock().unwrap().len(), 1);
+    assert_eq!(caller.model.seen.lock().unwrap().len(), 1);
+    assert!(newest.approver.cards.lock().unwrap().is_empty() && newest.model.seen.lock().unwrap().is_empty());
+    stop_servers(&paths);
+    clear_sampling_host(&paths.home);
+}
+
+#[tokio::test]
+async fn a_request_the_server_takes_back_is_not_answered() {
+    let (dir, paths) = home();
+    let log = dir.path().join("log");
+    let sleepy = |session| {
+        Arc::new(FakeHost {
+            session,
+            model: Arc::default(),
+            approver: approver(ApprovalChoice::Once, true),
+            paths: paths.clone(),
+            mode: PermissionMode::Normal,
+            platform: "cli",
+        })
+    };
+    let host = sleepy("newest");
+    set_sampling_host(&paths.home, host.clone());
+    let env = json!({super::tests::FAKE_ENV: "1", super::tests::FAKE_LOG: log});
+    let spec = super::tests::fake_stdio_spec(json!({"env": env}));
+    let server = McpServer::new("notes", spec, &paths, &clite_core::Config::default());
+    server.start().await.unwrap();
+    // How many cards were put up, and how many were taken down again.
+    let cards = async |up: usize, down: usize| {
+        let now =
+            || (host.approver.cards.lock().unwrap().len(), host.approver.withdrawn.load(Ordering::SeqCst));
+        for _ in 0..500 {
+            if now() == (up, down) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("cards: {:?} instead of {:?}", now(), (up, down));
+    };
+    assert_eq!(server.call_tool("ask-later", json!({})).await, r#"{"result":"done"}"#);
+    cards(1, 0).await;
+    server.call_tool("take-back", json!({})).await;
+    cards(1, 1).await;
+    server.call_tool("echo", json!({})).await;
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(!log.contains("answered samp-back"), "{log}");
+    // The same when the connection ends.
+    let (asking, ()) = tokio::join!(server.call_tool("ask", json!({})), async {
+        cards(2, 1).await;
+        server.stop();
+    });
+    assert!(asking.contains("exited"), "{asking}");
+    cards(2, 2).await;
+    clear_sampling_host(&paths.home);
 }
 
 #[tokio::test]

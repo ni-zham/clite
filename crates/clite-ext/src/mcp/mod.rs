@@ -16,7 +16,10 @@
 //! commands named `mcp-<server>-<prompt>`. Platform toolsets include every `mcp-*` toolset.
 //!
 //! A server that announces a new tool list mid-session does not change the running session's
-//! tools: the change is remembered and applies when the next session connects.
+//! tools: the change is remembered and applies when the next session connects. The sessions of
+//! a home share its servers. One that crashed is started again by the next call; one whose
+//! config changed is started anew for the next session, and goes on as it was for those that
+//! have its tools.
 //!
 //! Config (same shape as C-lite):
 //!
@@ -44,10 +47,12 @@
 //! see [`oauth`].
 
 mod client;
+mod connection;
 mod http;
 mod manager;
 pub mod oauth;
 pub mod sampling;
+mod stdio;
 mod tool;
 
 pub use client::{McpError, McpServer, render_prompt_messages};
@@ -64,6 +69,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
+/// A server that sends a longer message than this is given up.
+const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// OpenAI-style APIs take a tool name of at most 64 characters.
 pub const MAX_TOOL_NAME: usize = 64;
 
@@ -147,6 +154,8 @@ pub(crate) fn py_str(v: &Value) -> String {
     }
 }
 
+#[cfg(test)]
+mod connection_tests;
 #[cfg(test)]
 mod oauth_tests;
 #[cfg(test)]
