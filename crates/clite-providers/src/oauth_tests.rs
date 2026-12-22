@@ -20,6 +20,19 @@ struct Fake {
     /// Scripted token-endpoint answers, first to last (the last one repeats).
     answers: Mutex<Vec<(u16, Value)>>,
     device_answer: Mutex<Value>,
+    /// Each refresh token is good for one use: the number of the one that is valid now.
+    rotating: Mutex<Option<u32>>,
+    /// How long the token endpoint takes, after it has used the refresh token up.
+    slow: Mutex<std::time::Duration>,
+}
+
+/// A login whose access token is about to expire.
+fn expiring(refresh: &str) -> Map<String, Value> {
+    let mut data = Map::new();
+    data.insert("access_token".into(), json!("fake-access-0"));
+    data.insert("refresh_token".into(), json!(refresh));
+    data.insert("expires_at".into(), json!(now() + 30.0));
+    data
 }
 
 fn form(body: &str) -> Vec<(String, String)> {
@@ -56,7 +69,21 @@ async fn token(State(fake): State<Arc<Fake>>, body: String) -> (StatusCode, axum
             );
         }
     }
+    let refresh = get(&pairs, "refresh_token").map(str::to_string);
     fake.bodies.lock().unwrap().push(pairs);
+    if let Some(valid) = fake.rotating.lock().unwrap().as_mut() {
+        if refresh != Some(format!("fake-refresh-{valid}")) {
+            return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "invalid_grant"})));
+        }
+        *valid += 1;
+        *fake.answers.lock().unwrap() = vec![(
+            200,
+            json!({"access_token": format!("fake-access-{valid}"), "expires_in": 3600,
+                   "refresh_token": format!("fake-refresh-{valid}")}),
+        )];
+    }
+    let slow = *fake.slow.lock().unwrap();
+    tokio::time::sleep(slow).await;
     let mut answers = fake.answers.lock().unwrap();
     let (status, body) = if answers.len() > 1 { answers.remove(0) } else { answers[0].clone() };
     (StatusCode::from_u16(status).unwrap(), axum::Json(body))
@@ -339,6 +366,87 @@ async fn tokens_are_refreshed_before_they_expire_and_dropped_when_revoked() {
     assert_eq!(err.code, "token_revoked");
     assert!(provider_tokens(dir.path(), "lab").is_none());
     assert!(valid_token(dir.path(), &p).await.is_none());
+}
+
+/// A turn, its subagents and another process all notice at once that the token expires.
+#[tokio::test]
+async fn a_rotating_refresh_token_is_used_once_however_many_ask() {
+    let (base, fake) = fake_server(vec![]).await;
+    *fake.rotating.lock().unwrap() = Some(0);
+    *fake.slow.lock().unwrap() = Duration::from_millis(100);
+    let dir = tempfile::tempdir().unwrap();
+    let p = profile(&base, OAuthStyle::Standard);
+    save_provider_tokens(dir.path(), "lab", expiring("fake-refresh-0")).unwrap();
+    let asked = futures::future::join_all((0..5).map(|_| valid_token(dir.path(), &p))).await;
+    assert_eq!(asked, vec![Some("fake-access-1".to_string()); 5]);
+    assert_eq!(fake.bodies.lock().unwrap().len(), 1);
+    assert_eq!(provider_tokens(dir.path(), "lab").unwrap()["refresh_token"], "fake-refresh-1");
+}
+
+#[tokio::test]
+async fn a_refresh_that_nobody_waits_for_any_more_is_still_stored() {
+    let (base, fake) = fake_server(vec![]).await;
+    *fake.rotating.lock().unwrap() = Some(0);
+    *fake.slow.lock().unwrap() = Duration::from_millis(200);
+    let dir = tempfile::tempdir().unwrap();
+    let p = profile(&base, OAuthStyle::Standard);
+    save_provider_tokens(dir.path(), "lab", expiring("fake-refresh-0")).unwrap();
+    // The user stops the turn while the request is on its way.
+    let given_up = tokio::time::timeout(Duration::from_millis(100), valid_token(dir.path(), &p)).await;
+    assert!(given_up.is_err());
+    assert_eq!(valid_token(dir.path(), &p).await.as_deref(), Some("fake-access-1"));
+    assert_eq!(fake.bodies.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_server_that_is_down_does_not_end_the_login() {
+    let (base, _fake) = fake_server(vec![(503, json!({"error": "temporarily_unavailable"}))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let p = profile(&base, OAuthStyle::Standard);
+    save_provider_tokens(dir.path(), "lab", expiring("fake-refresh-0")).unwrap();
+    assert_eq!(refresh_token(dir.path(), &p).await.unwrap_err().code, "refresh_failed");
+    assert!(stored_token(dir.path(), "lab").is_some());
+}
+
+#[tokio::test]
+async fn a_logout_or_a_new_login_during_a_refresh_wins() {
+    let (base, fake) = fake_server(vec![]).await;
+    *fake.slow.lock().unwrap() = Duration::from_millis(150);
+    let dir = tempfile::tempdir().unwrap();
+    let p = profile(&base, OAuthStyle::Standard);
+    let refresh = async |meanwhile: &dyn Fn()| {
+        *fake.rotating.lock().unwrap() = Some(0);
+        save_provider_tokens(dir.path(), "lab", expiring("fake-refresh-0")).unwrap();
+        let running = tokio::spawn({
+            let (home, p) = (dir.path().to_path_buf(), p.clone());
+            async move { refresh_token(&home, &p).await }
+        });
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        meanwhile();
+        running.await.unwrap()
+    };
+    let refused = refresh(&|| assert!(delete_provider_tokens(dir.path(), "lab").unwrap())).await;
+    assert_eq!(refused.unwrap_err().code, "logged_out");
+    assert!(provider_tokens(dir.path(), "lab").is_none());
+
+    let mut other = expiring("fake-refresh-other");
+    other.insert("access_token".into(), json!("fake-access-other"));
+    let kept = refresh(&|| save_provider_tokens(dir.path(), "lab", other.clone()).unwrap()).await;
+    assert_eq!(kept.unwrap(), "fake-access-other");
+    assert_eq!(provider_tokens(dir.path(), "lab").unwrap()["refresh_token"], "fake-refresh-other");
+}
+
+#[test]
+fn saving_a_login_keeps_a_damaged_store_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(auth_file(dir.path()), r#"{"version": 1, "providers": {"x": {"acc"#).unwrap();
+    save_provider_tokens(dir.path(), "lab", expiring("fake-refresh-0")).unwrap();
+    assert!(provider_tokens(dir.path(), "lab").is_some());
+    let kept = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("auth.json.corrupt-"))
+        .count();
+    assert_eq!(kept, 1);
 }
 
 #[test]

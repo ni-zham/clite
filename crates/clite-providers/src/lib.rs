@@ -22,6 +22,7 @@ pub mod embeddings;
 pub mod endpoint;
 pub mod errors;
 pub mod http;
+pub mod loopback;
 pub mod mock;
 pub mod oauth;
 pub mod pricing;

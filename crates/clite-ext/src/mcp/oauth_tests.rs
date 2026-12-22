@@ -33,6 +33,8 @@ struct Fake {
     token_forms: Vec<HashMap<String, String>>,
     /// Bearer values the MCP endpoint saw.
     bearers: Vec<String>,
+    /// How long the token endpoint takes, after it has used the refresh token up.
+    slow: Duration,
     /// Leave `resource_metadata` out of the 401 (the client then tries the well-known URL).
     bare_challenge: bool,
 }
@@ -114,7 +116,13 @@ async fn start() -> (Shared, String) {
                 let fake = f(&fake);
                 move |body: String| async move {
                     let url = reqwest::Url::parse(&format!("http://form.invalid/?{body}")).unwrap();
-                    token(&fake, url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect())
+                    let answer = token(
+                        &fake,
+                        url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect(),
+                    );
+                    let slow = fake.lock().unwrap().slow;
+                    tokio::time::sleep(slow).await;
+                    answer
                 }
             }),
         );
@@ -295,6 +303,25 @@ async fn login_discovers_registers_and_the_token_is_used_and_refreshed() {
     assert!(oauth::delete_server_tokens(&paths.home, "notes").unwrap());
     assert!(oauth::server_record(&paths.home, "notes").is_none());
     assert!(!oauth::delete_server_tokens(&paths.home, "notes").unwrap());
+}
+
+/// Several calls at once find the token refused, here and in another process.
+#[tokio::test]
+async fn one_refresh_serves_everybody_and_survives_an_interrupted_call() {
+    let (_dir, paths) = home();
+    let (fake, url) = start().await;
+    let spec = json!({"url": url, "timeout": 10});
+    let open = browser(|location| location);
+    let options = LoginOptions { on_auth_url: &open, timeout: Duration::from_secs(10) };
+    oauth::login(&paths, "notes", &spec, &options).await.unwrap();
+    fake.lock().unwrap().slow = Duration::from_millis(200);
+    let refresh = || oauth::refresh(&paths, &spec, "notes", &url, Some(ACCESS_1));
+    // The user stops the turn while the first request is on its way.
+    assert!(tokio::time::timeout(Duration::from_millis(100), refresh()).await.is_err());
+    let all = futures::future::join_all((0..4).map(|_| refresh())).await;
+    assert!(all.iter().all(|token| token.as_ref().unwrap() == ACCESS_2), "{all:?}");
+    let refreshes = |form: &&HashMap<String, String>| form["grant_type"] == "refresh_token";
+    assert_eq!(fake.lock().unwrap().token_forms.iter().filter(refreshes).count(), 1);
 }
 
 #[tokio::test]

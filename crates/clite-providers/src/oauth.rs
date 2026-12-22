@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use clite_core::InstanceLock;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::registry::Profile;
@@ -92,93 +92,92 @@ pub fn auth_file(home: &Path) -> PathBuf {
     home.join("auth.json")
 }
 
-static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn read_store(home: &Path) -> Map<String, Value> {
-    let parsed = std::fs::read_to_string(auth_file(home))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| match v {
-            Value::Object(m) if m.get("version").and_then(Value::as_u64) == Some(AUTH_STORE_VERSION) => {
-                Some(m)
-            }
-            _ => None,
-        });
-    let mut store = parsed.unwrap_or_default();
+/// This build's store: one of another version counts as empty.
+fn tidy(store: &mut Map<String, Value>) {
+    if store.get("version").and_then(Value::as_u64) != Some(AUTH_STORE_VERSION) {
+        store.clear();
+    }
     clite_core::credentials::register_oauth_store(&Value::Object(store.clone()));
     store.insert("version".into(), json!(AUTH_STORE_VERSION));
     if !store.get("providers").is_some_and(Value::is_object) {
         store.insert("providers".into(), json!({}));
     }
+}
+
+fn read_store(home: &Path) -> Map<String, Value> {
+    let mut store: Map<String, Value> = clite_core::io::read_json(&auth_file(home))
+        .unwrap_or_else(|e| {
+            tracing::warn!("the stored logins could not be read: {e}");
+            None
+        })
+        .unwrap_or_default();
+    tidy(&mut store);
     store
 }
 
-fn write_store(home: &Path, store: &Map<String, Value>) -> std::io::Result<()> {
-    let path = auth_file(home);
-    let text = serde_json::to_string_pretty(store).map_err(std::io::Error::other)?;
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".auth.json.{}.tmp", uuid::Uuid::new_v4().simple()));
-    {
-        use std::io::Write;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut f = options.open(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, &path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+/// Change the store, one process at a time; `change` says what it did and whether to write.
+fn change_store<R>(
+    home: &Path,
+    change: impl FnOnce(&mut Map<String, Value>) -> (R, bool),
+) -> std::io::Result<R> {
+    clite_core::io::update_json(
+        &auth_file(home),
+        &home.join(".auth.json.lock"),
+        |store: &mut Map<String, Value>| {
+            tidy(store);
+            change(store)
+        },
+    )
 }
 
 /// Stored tokens and metadata for `provider`.
 pub fn provider_tokens(home: &Path, provider: &str) -> Option<Map<String, Value>> {
-    let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     read_store(home)["providers"].get(provider).and_then(Value::as_object).cloned()
 }
 
-pub fn save_provider_tokens(home: &Path, provider: &str, data: Map<String, Value>) -> std::io::Result<()> {
-    let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut store = read_store(home);
-    for token in clite_core::credentials::oauth_tokens(&data) {
+/// The refresh token of a stored login.
+fn refresh_token_of(login: Option<&Value>) -> Option<&str> {
+    login?.get("refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty())
+}
+
+fn register(data: &Map<String, Value>) {
+    for token in clite_core::credentials::oauth_tokens(data) {
         clite_core::credentials::register(&token);
     }
-    store["providers"][provider] = Value::Object(data);
-    write_store(home, &store)
+}
+
+pub fn save_provider_tokens(home: &Path, provider: &str, data: Map<String, Value>) -> std::io::Result<()> {
+    register(&data);
+    change_store(home, |store| {
+        store["providers"][provider] = Value::Object(data);
+        ((), true)
+    })
 }
 
 /// Forget `provider`'s tokens. True when there were any.
 pub fn delete_provider_tokens(home: &Path, provider: &str) -> std::io::Result<bool> {
-    let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut store = read_store(home);
-    let removed = store["providers"].as_object_mut().and_then(|p| p.remove(provider));
+    forget(home, provider, |_| true)
+}
+
+/// Forget `provider`'s tokens when `which` says so of the login that is stored.
+fn forget(home: &Path, provider: &str, which: impl FnOnce(&Value) -> bool) -> std::io::Result<bool> {
+    let removed = change_store(home, |store| {
+        let providers = store["providers"].as_object_mut();
+        let removed =
+            providers.filter(|p| p.get(provider).is_some_and(which)).and_then(|p| p.remove(provider));
+        let changed = removed.is_some();
+        (removed, changed)
+    })?;
     if let Some(Value::Object(old)) = &removed {
         for token in clite_core::credentials::oauth_tokens(old) {
             clite_core::credentials::unregister(&token);
         }
     }
-    let removed = removed.is_some();
-    if removed {
-        write_store(home, &store)?;
-    }
-    Ok(removed)
+    Ok(removed.is_some())
 }
 
 /// Every logged-in provider: whether its token expired, whether it can be refreshed.
 pub fn list_auth_statuses(home: &Path) -> BTreeMap<String, Value> {
-    let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let store = read_store(home);
     let now = now();
     let mut out = BTreeMap::new();
@@ -225,7 +224,7 @@ pub async fn valid_token(home: &Path, profile: &Profile) -> Option<String> {
     if !needs_refresh {
         return Some(token);
     }
-    match refresh_token(home, profile).await {
+    match refresh_alone(home, profile, true).await {
         Ok(fresh) => Some(fresh),
         Err(e) => {
             tracing::warn!("could not refresh the OAuth token for {}: {e}", profile.name);
@@ -426,29 +425,6 @@ impl Default for LoginOptions<'_> {
     }
 }
 
-const CALLBACK_PAGE: &str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Signed in</title>\
-<style>body{font-family:system-ui,sans-serif;margin:4rem auto;max-width:32rem;padding:0 1rem;\
-background:#f4f1ea;color:#2b2a27}h2{font-weight:600}</style></head><body>\
-<h2>Signed in</h2><p>You can close this tab and go back to the terminal.</p></body></html>";
-
-/// One HTTP request on the loopback callback: its path and query parameters.
-async fn read_callback(sock: &mut tokio::net::TcpStream) -> Option<(String, Vec<(String, String)>)> {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 2048];
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16 * 1024 {
-        let n = sock.read(&mut tmp).await.ok()?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    }
-    let head = String::from_utf8_lossy(&buf);
-    let target = head.lines().next()?.split(' ').nth(1)?.to_string();
-    let url = reqwest::Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
-    let pairs = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-    Some((url.path().to_string(), pairs))
-}
-
 /// Log in with PKCE: a one-shot server on 127.0.0.1 takes the redirect.
 pub async fn login_pkce(
     home: &Path,
@@ -474,41 +450,22 @@ pub async fn login_pkce(
     let redirect_uri = format!("http://127.0.0.1:{port}{path}");
     (options.on_auth_url)(&authorize_url(&config, &redirect_uri, &challenge, &state));
 
-    let wait = async {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else { continue };
-            let Some((got_path, params)) = read_callback(&mut sock).await else { continue };
-            if got_path != path {
-                let _ = sock
-                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-                continue;
-            }
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{CALLBACK_PAGE}",
-                CALLBACK_PAGE.len()
-            );
-            let _ = sock.write_all(reply.as_bytes()).await;
-            let _ = sock.shutdown().await;
-            let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
-            if get("code").is_some() || get("error").is_some() {
-                return (get("code"), get("state"), get("error"));
-            }
-        }
-    };
     let timeout = options.timeout.unwrap_or(DEFAULT_PKCE_TIMEOUT);
-    let (code, got_state, error) = tokio::time::timeout(timeout, wait).await.map_err(|_| {
-        AuthError::new(format!("OAuth authorization timed out for {}.", profile.name), "timeout")
-    })?;
-    drop(listener);
-    if let Some(error) = error {
+    let signed_in = "You can close this tab and go back to the terminal.";
+    let Some(redirect) = crate::loopback::redirect(listener, &path, signed_in, timeout).await else {
+        return Err(AuthError::new(
+            format!("OAuth authorization timed out for {}.", profile.name),
+            "timeout",
+        ));
+    };
+    if let Some(error) = redirect.get("error") {
         return Err(AuthError::new(format!("OAuth authorization error: {error}"), "authorization_error"));
     }
-    let code = code.unwrap_or_default();
-    if got_state.as_deref().is_some_and(|s| s != state) {
+    if redirect.get("state").is_some_and(|s| s != state) {
         return Err(AuthError::new("OAuth state parameter mismatch.", "state_mismatch"));
     }
-    let response = exchange_code(home, &config, &code, &verifier, &redirect_uri).await?;
+    let code = redirect.get("code").unwrap_or_default();
+    let response = exchange_code(home, &config, code, &verifier, &redirect_uri).await?;
     if let Some((code, desc)) = failure(&response, "token_exchange_failed") {
         return Err(AuthError::new(format!("OAuth code exchange failed: {desc}"), &code));
     }
@@ -659,10 +616,36 @@ fn store_tokens(
 /// Trade the stored refresh token for a new access token. A refused refresh forgets the
 /// tokens: the user has to log in again.
 pub async fn refresh_token(home: &Path, profile: &Profile) -> Result<String, AuthError> {
+    refresh_alone(home, profile, false).await
+}
+
+/// How long to wait for another refresh: longer than its request may take.
+const REFRESH_WAIT: Duration = Duration::from_secs(HTTP_TIMEOUT.as_secs() + 5);
+
+/// Refresh, one at a time over every process, and `only_if_due` when nobody else did it
+/// meanwhile. A refresh token is often good for one use: a second one sent at the same time is
+/// refused, which looks just like a login that was revoked. On a task of its own, because a
+/// request given up halfway (the user stops the turn) has used the token up all the same, and
+/// the next one must be stored.
+async fn refresh_alone(home: &Path, profile: &Profile, only_if_due: bool) -> Result<String, AuthError> {
+    let (home, profile) = (home.to_path_buf(), profile.clone());
+    let task = tokio::spawn(async move {
+        // Without the lock (somebody hangs on to it) the refresh still goes ahead.
+        let _alone = InstanceLock::acquire_within(&home.join(".auth-refresh.lock"), REFRESH_WAIT).await;
+        if only_if_due && let Some((token, false)) = stored_token(&home, &profile.name) {
+            return Ok(token);
+        }
+        trade_refresh_token(&home, &profile).await
+    });
+    let ended = |e| AuthError::new(format!("the token refresh did not finish: {e}"), "refresh_failed");
+    task.await.unwrap_or_else(|e| Err(ended(e)))
+}
+
+async fn trade_refresh_token(home: &Path, profile: &Profile) -> Result<String, AuthError> {
     let config = oauth_of(profile)?;
     let name = &profile.name;
-    let data = provider_tokens(home, name).unwrap_or_default();
-    let Some(refresh) = data.get("refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty()) else {
+    let data = Value::Object(provider_tokens(home, name).unwrap_or_default());
+    let Some(refresh) = refresh_token_of(Some(&data)) else {
         return Err(AuthError::new(
             format!(
                 "No refresh token available for {name}. Run `clite-rust auth login {name}` to log in again."
@@ -681,6 +664,13 @@ pub async fn refresh_token(home: &Path, profile: &Profile) -> Result<String, Aut
     }
     let resp = post(&config.token_url, Body::Form(form)).await?;
     if let Some((_, desc)) = failure(&resp, "refresh_failed") {
+        // Down or busy is no word about the login: it stays, and the next request tries again.
+        if matches!(status_of(&resp), 408 | 429 | 500..) {
+            return Err(AuthError::new(
+                format!("The OAuth token for {name} could not be refreshed now: {desc}."),
+                "refresh_failed",
+            ));
+        }
         // Built (and scrubbed) while the tokens are still registered: a server may echo them.
         let error = AuthError::new(
             format!(
@@ -688,7 +678,8 @@ pub async fn refresh_token(home: &Path, profile: &Profile) -> Result<String, Aut
             ),
             "token_revoked",
         );
-        let _ = delete_provider_tokens(home, name);
+        // A login made meanwhile is not the one that was refused.
+        let _ = forget(home, name, |login| refresh_token_of(Some(login)) == Some(refresh));
         return Err(error);
     }
     let Some(access) = access_token(&resp)
@@ -727,9 +718,25 @@ pub async fn refresh_token(home: &Path, profile: &Profile) -> Result<String, Aut
     } else if let Some(old) = data.get("expires_at") {
         updated.insert("expires_at".into(), old.clone());
     }
-    save_provider_tokens(home, name, updated)
-        .map_err(|e| AuthError::new(format!("could not save {}: {e}", auth_file(home).display()), "store"))?;
-    Ok(access)
+    register(&updated);
+    let stored = change_store(home, |store| {
+        // Logged out, or in again, meanwhile: that is what counts.
+        let ours = refresh_token_of(store["providers"].get(name)) == Some(refresh);
+        if ours {
+            store["providers"][name] = Value::Object(updated);
+        }
+        (ours, ours)
+    })
+    .map_err(|e| AuthError::new(format!("could not save {}: {e}", auth_file(home).display()), "store"))?;
+    if stored {
+        return Ok(access);
+    }
+    stored_token(home, name).map(|(token, _)| token).ok_or_else(|| {
+        AuthError::new(
+            format!("The login for {name} was removed while its token was refreshed."),
+            "logged_out",
+        )
+    })
 }
 
 #[cfg(test)]

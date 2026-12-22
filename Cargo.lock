@@ -803,6 +803,7 @@ dependencies = [
  "chrono",
  "clite-core",
  "clite-cron",
+ "clite-providers",
  "clite-state",
  "clite-tools",
  "dirs 6.0.0",

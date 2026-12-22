@@ -36,10 +36,10 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use clite_core::Paths;
+use clite_core::{InstanceLock, Paths};
+use clite_providers::loopback;
+use clite_providers::oauth::pkce_pair;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::client::McpError;
@@ -138,80 +138,68 @@ pub fn auth_file(home: &Path) -> PathBuf {
     home.join(MCP_AUTH_FILE)
 }
 
-static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// One refresh at a time: a rotating refresh token is good for one use.
-static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn read_store(home: &Path) -> Map<String, Value> {
-    let parsed = std::fs::read_to_string(auth_file(home))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| match v {
-            Value::Object(m) if m.get("version").and_then(Value::as_u64) == Some(STORE_VERSION) => Some(m),
-            _ => None,
-        });
-    let mut store = parsed.unwrap_or_default();
+/// This build's store: one of another version counts as empty.
+fn tidy(store: &mut Map<String, Value>) {
+    if store.get("version").and_then(Value::as_u64) != Some(STORE_VERSION) {
+        store.clear();
+    }
     clite_core::credentials::register_mcp_oauth_store(&Value::Object(store.clone()));
     store.insert("version".into(), json!(STORE_VERSION));
     if !store.get("servers").is_some_and(Value::is_object) {
         store.insert("servers".into(), json!({}));
     }
-    store
 }
 
-fn write_store(home: &Path, store: &Map<String, Value>) -> Result<(), McpError> {
+/// Change the store, one process at a time; `change` says what it did and whether to write.
+fn change_store<R>(
+    home: &Path,
+    change: impl FnOnce(&mut Map<String, Value>) -> (R, bool),
+) -> Result<R, McpError> {
     let path = auth_file(home);
-    let text = serde_json::to_string_pretty(store).map_err(|e| fail(e.to_string()))?;
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let io = |e: std::io::Error| fail(format!("could not write {}: {e}", path.display()));
-    std::fs::create_dir_all(dir).map_err(io)?;
-    let tmp = dir.join(format!(".{MCP_AUTH_FILE}.{}.tmp", std::process::id()));
-    {
-        use std::io::Write;
-        let _ = std::fs::remove_file(&tmp);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut f = options.open(&tmp).map_err(io)?;
-        f.write_all(text.as_bytes()).map_err(io)?;
-        f.sync_all().map_err(io)?;
-    }
-    std::fs::rename(&tmp, &path)
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
-        .map_err(io)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(io)?;
-    }
-    Ok(())
+    let lock = home.join(".mcp-auth.json.lock");
+    clite_core::io::update_json(&path, &lock, |store: &mut Map<String, Value>| {
+        tidy(store);
+        change(store)
+    })
+    .map_err(|e| fail(format!("could not write {}: {e}", path.display())))
 }
 
 /// The stored record of server `name` (tokens, client, endpoints).
 pub fn server_record(home: &Path, name: &str) -> Option<Map<String, Value>> {
-    let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    read_store(home)["servers"].get(name).and_then(Value::as_object).cloned()
+    let mut store: Map<String, Value> = clite_core::io::read_json(&auth_file(home))
+        .unwrap_or_else(|e| {
+            tracing::warn!("the stored MCP logins could not be read: {e}");
+            None
+        })
+        .unwrap_or_default();
+    tidy(&mut store);
+    store["servers"].get(name).and_then(Value::as_object).cloned()
 }
 
-fn save_record(home: &Path, name: &str, record: Map<String, Value>) -> Result<(), McpError> {
-    let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut store = read_store(home);
+/// Store `record`, when `still` says so of what is stored for the server now.
+fn save_record(
+    home: &Path,
+    name: &str,
+    record: Map<String, Value>,
+    still: impl FnOnce(Option<&Value>) -> bool,
+) -> Result<bool, McpError> {
     clite_core::credentials::register_mcp_oauth_store(&json!({"servers": {name: record.clone()}}));
-    store["servers"][name] = Value::Object(record);
-    write_store(home, &store)
+    change_store(home, |store| {
+        let ours = still(store["servers"].get(name));
+        if ours {
+            store["servers"][name] = Value::Object(record);
+        }
+        (ours, ours)
+    })
 }
 
 /// Forget server `name`'s tokens. True when there were any.
 pub fn delete_server_tokens(home: &Path, name: &str) -> Result<bool, McpError> {
-    let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut store = read_store(home);
-    let removed = store["servers"].as_object_mut().and_then(|s| s.remove(name));
+    let removed = change_store(home, |store| {
+        let removed = store["servers"].as_object_mut().and_then(|s| s.remove(name));
+        let changed = removed.is_some();
+        (removed, changed)
+    })?;
     if let Some(Value::Object(old)) = &removed {
         for field in ["access_token", "refresh_token", "client_secret"] {
             if let Some(v) = old.get(field).and_then(Value::as_str) {
@@ -220,11 +208,7 @@ pub fn delete_server_tokens(home: &Path, name: &str) -> Result<bool, McpError> {
             }
         }
     }
-    let removed = removed.is_some();
-    if removed {
-        write_store(home, &store)?;
-    }
-    Ok(removed)
+    Ok(removed.is_some())
 }
 
 /// For listings: whether `name` is logged in for `url`, and whether the token expired.
@@ -264,8 +248,19 @@ pub async fn bearer(paths: &Paths, spec: &Value, name: &str, url: &str) -> Optio
     Some(token)
 }
 
+/// How long to wait for another refresh: longer than its request may take.
+const REFRESH_WAIT: Duration = Duration::from_secs(HTTP_TIMEOUT.as_secs() + 5);
+
+fn refresh_token_of(record: Option<&Value>) -> Option<&str> {
+    record?.get("refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty())
+}
+
 /// Trade the refresh token for a new access token. `failed` is the token the server just
-/// refused: when another task already replaced it, that newer token is returned instead.
+/// refused: when somebody else already replaced it, that newer token is returned instead.
+///
+/// One at a time, over every process: a rotating refresh token is good for one use. On a task
+/// of its own: a call given up halfway has used the token up all the same, and the next one
+/// must be stored.
 pub async fn refresh(
     paths: &Paths,
     spec: &Value,
@@ -273,7 +268,24 @@ pub async fn refresh(
     url: &str,
     failed: Option<&str>,
 ) -> Result<String, McpError> {
-    let _turn = REFRESH_LOCK.lock().await;
+    let (paths, spec) = (paths.clone(), spec.clone());
+    let (name, url, failed) = (name.to_string(), url.to_string(), failed.map(str::to_string));
+    let task = tokio::spawn(async move {
+        // Without the lock (somebody hangs on to it) the refresh still goes ahead.
+        let lock = paths.home.join(".mcp-auth-refresh.lock");
+        let _alone = InstanceLock::acquire_within(&lock, REFRESH_WAIT).await;
+        trade_refresh_token(&paths, &spec, &name, &url, failed.as_deref()).await
+    });
+    task.await.unwrap_or_else(|e| Err(fail(format!("the token refresh did not finish: {e}"))))
+}
+
+async fn trade_refresh_token(
+    paths: &Paths,
+    spec: &Value,
+    name: &str,
+    url: &str,
+    failed: Option<&str>,
+) -> Result<String, McpError> {
     let relogin =
         || fail(format!("the login for mcp server '{name}' expired: run `clite-rust mcp login {name}`"));
     let Some(mut record) = usable_record(&paths.home, name, url) else { return Err(relogin()) };
@@ -282,10 +294,8 @@ pub async fn refresh(
     {
         return Ok(current);
     }
-    let Some(refresh_token) = record.get("refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty())
-    else {
-        return Err(relogin());
-    };
+    let before = Value::Object(record.clone());
+    let Some(refresh_token) = refresh_token_of(Some(&before)) else { return Err(relogin()) };
     let token_endpoint = record.get("token_endpoint").and_then(Value::as_str).unwrap_or("").to_string();
     if !secure_endpoint(&token_endpoint) {
         return Err(relogin());
@@ -300,14 +310,24 @@ pub async fn refresh(
     if let Some(scope) = record.get("scope").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         form.push(("scope".into(), scope.to_string()));
     }
-    let response = client.token_request(&token_endpoint, form).await?;
+    let (status, response) = client.token_request(&token_endpoint, form).await?;
     if let Some(error) = response.get("error") {
         tracing::warn!("mcp server {name}: token refresh refused: {}", py_str(error));
-        return Err(relogin());
+        // Down or busy is no word about the login.
+        return Err(match status {
+            408 | 429 | 500.. => fail(format!(
+                "the login for mcp server '{name}' could not be refreshed now ({}); try again later",
+                py_str(error)
+            )),
+            _ => relogin(),
+        });
     }
     let token = apply_tokens(&mut record, &response).ok_or_else(relogin)?;
-    save_record(&paths.home, name, record)?;
-    Ok(token)
+    // Logged out, or in again, meanwhile: that is what counts.
+    if save_record(&paths.home, name, record, |now| refresh_token_of(now) == Some(refresh_token))? {
+        return Ok(token);
+    }
+    usable_record(&paths.home, name, url).as_ref().and_then(access_token).ok_or_else(relogin)
 }
 
 /// Copy a token response into the record; the new access token.
@@ -393,7 +413,7 @@ impl Client {
         &self,
         url: &str,
         mut form: Vec<(String, String)>,
-    ) -> Result<Map<String, Value>, McpError> {
+    ) -> Result<(u16, Map<String, Value>), McpError> {
         let mut request = http()?.post(url).header("Accept", "application/json");
         if !self.secret.is_empty() && self.auth_method == "client_secret_basic" {
             request = request.basic_auth(&self.id, Some(&self.secret));
@@ -417,7 +437,7 @@ impl Client {
         if status >= 400 && !out.contains_key("error") {
             out.insert("error".into(), json!(format!("HTTP {status}")));
         }
-        Ok(out)
+        Ok((status, out))
     }
 }
 
@@ -655,16 +675,6 @@ pub async fn discover(url: &str) -> Result<(Challenge, ServerMetadata), McpError
 
 // ── login ────────────────────────────────────────────────────────────────────────────────
 
-/// `(code_verifier, code_challenge)` for S256.
-pub fn pkce_pair() -> (String, String) {
-    let mut bytes = [0u8; 32];
-    bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    let verifier = URL_SAFE_NO_PAD.encode(bytes);
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    (verifier, challenge)
-}
-
 /// Knobs for a login.
 pub struct LoginOptions<'a> {
     /// Shown the authorization URL; the caller may open a browser with it.
@@ -678,68 +688,18 @@ impl Default for LoginOptions<'_> {
     }
 }
 
-const CALLBACK_PAGE: &str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Signed in</title>\
-<style>body{font-family:system-ui,sans-serif;margin:4rem auto;max-width:32rem;padding:0 1rem;\
-background:#f4f1ea;color:#2b2a27}h2{font-weight:600}</style></head><body>\
-<h2>Signed in</h2><p>The MCP server is connected. You can close this tab and go back to the terminal.</p>\
-</body></html>";
-
-/// One request on the loopback listener: its path and query parameters.
-async fn read_callback(sock: &mut tokio::net::TcpStream) -> Option<(String, Vec<(String, String)>)> {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 2048];
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16 * 1024 {
-        let n = tokio::time::timeout(Duration::from_secs(10), sock.read(&mut tmp)).await.ok()?.ok()?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    }
-    let head = String::from_utf8_lossy(&buf);
-    let target = head.lines().next()?.split(' ').nth(1)?.to_string();
-    let url = reqwest::Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
-    let pairs = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-    Some((url.path().to_string(), pairs))
-}
-
 /// Wait for the redirect; `(code, state)`.
 async fn wait_for_code(listener: TcpListener, timeout: Duration) -> Result<(String, String), McpError> {
-    let wait = async {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else { continue };
-            let Some((path, params)) = read_callback(&mut sock).await else { continue };
-            if path != CALLBACK_PATH {
-                let _ = sock
-                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-                continue;
-            }
-            let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
-            let (page, status) = match get("error") {
-                Some(_) => (
-                    "<!DOCTYPE html><title>Not signed in</title><p>The sign-in did not complete.</p>",
-                    "400 Bad Request",
-                ),
-                None => (CALLBACK_PAGE, "200 OK"),
-            };
-            let reply = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
-                page.len()
-            );
-            let _ = sock.write_all(reply.as_bytes()).await;
-            let _ = sock.shutdown().await;
-            if let Some(error) = get("error") {
-                let detail = get("error_description").map(|d| format!(": {d}")).unwrap_or_default();
-                return Err(fail(format!("the authorization server refused the login ({error}){detail}")));
-            }
-            if let Some(code) = get("code") {
-                return Ok((code, get("state").unwrap_or_default()));
-            }
-        }
+    let signed_in = "The MCP server is connected. You can close this tab and go back to the terminal.";
+    let Some(redirect) = loopback::redirect(listener, CALLBACK_PATH, signed_in, timeout).await else {
+        return Err(fail(format!("no sign-in arrived within {:.0}s", timeout.as_secs_f64())));
     };
-    tokio::time::timeout(timeout, wait)
-        .await
-        .map_err(|_| fail(format!("no sign-in arrived within {:.0}s", timeout.as_secs_f64())))?
+    if let Some(error) = redirect.get("error") {
+        let detail = redirect.get("error_description").map(|d| format!(": {d}")).unwrap_or_default();
+        return Err(fail(format!("the authorization server refused the login ({error}){detail}")));
+    }
+    let of = |key| redirect.get(key).unwrap_or_default().to_string();
+    Ok((of("code"), of("state")))
 }
 
 /// Register a client dynamically (RFC 7591) for `redirect_uri`.
@@ -874,7 +834,7 @@ pub async fn login(
         ("code_verifier".into(), verifier),
         ("resource".into(), resource.clone()),
     ];
-    let response = client.token_request(&meta.token_endpoint, form).await?;
+    let (_, response) = client.token_request(&meta.token_endpoint, form).await?;
     if let Some(error) = response.get("error") {
         let why = response.get("error_description").map(py_str).unwrap_or_else(|| py_str(error));
         return Err(fail(format!("the authorization server did not issue a token: {why}")));
@@ -894,5 +854,5 @@ pub async fn login(
     if apply_tokens(&mut record, &response).is_none() {
         return Err(fail("the token answer holds no access token"));
     }
-    save_record(&paths.home, name, record)
+    save_record(&paths.home, name, record, |_| true).map(drop)
 }
