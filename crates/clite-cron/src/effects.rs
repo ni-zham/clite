@@ -64,7 +64,6 @@ fn local_hm(ts: f64) -> String {
 /// The outward actions of one task, across its runs.
 pub struct EffectLedger {
     pub task_id: String,
-    worker: String,
     queue: TaskQueue,
     guard: Guard,
     clock: Clock,
@@ -76,7 +75,7 @@ pub struct EffectLedger {
 }
 
 impl EffectLedger {
-    pub fn new(task: &Task, worker: &str, queue: TaskQueue, guard: Guard, clock: Clock) -> Self {
+    pub fn new(task: &Task, queue: TaskQueue, guard: Guard, clock: Clock) -> Self {
         let run = match int(task, "runs") {
             0 => match int(task, "attempts") {
                 0 => 1,
@@ -107,7 +106,6 @@ impl EffectLedger {
             .unwrap_or_default();
         EffectLedger {
             task_id: id(task).to_string(),
-            worker: worker.to_string(),
             queue,
             guard,
             clock,
@@ -153,7 +151,6 @@ impl EffectLedger {
         }
         self.queue.record_effect(
             &self.task_id,
-            &self.worker,
             &effect_key(name, args),
             json!({"tool": name, "run": self.run, "at": (self.clock)(), "result": clip(result, 500)}),
         );
@@ -219,13 +216,13 @@ mod tests {
         let (_d, queue, guard, clock) = setup();
         let task = queue.add(NewTask::new("x"), 1.0).unwrap().unwrap();
         let claimed = queue.claim("w", 600.0, 2.0).unwrap().unwrap();
-        let ledger = EffectLedger::new(&claimed, "w", queue.clone(), guard.clone(), clock.clone());
+        let ledger = EffectLedger::new(&claimed, queue.clone(), guard.clone(), clock.clone());
         let args = json!({"target": "telegram:7", "text": "hello"});
         ledger.complete("send_message", &args, r#"{"ok": true}"#);
         assert!(ledger.gate("send_message", &args).is_none());
         let mut stored = queue.get(id(&task)).unwrap();
         stored.insert("runs".into(), json!(2));
-        let resumed = EffectLedger::new(&stored, "w", queue.clone(), guard.clone(), clock);
+        let resumed = EffectLedger::new(&stored, queue.clone(), guard.clone(), clock);
         assert!(resumed.gate("send_message", &args).unwrap().contains("Already done in run 1"));
         assert_eq!(resumed.skipped(), 1);
         let other = json!({"target": "telegram:7", "text": "a different message"});
@@ -239,7 +236,7 @@ mod tests {
         let (_d, queue, guard, clock) = setup();
         let task = queue.add(NewTask::new("x"), 1.0).unwrap().unwrap();
         let claimed = queue.claim("w", 600.0, 2.0).unwrap().unwrap();
-        let ledger = EffectLedger::new(&claimed, "w", queue.clone(), guard, clock);
+        let ledger = EffectLedger::new(&claimed, queue.clone(), guard, clock);
         ledger.complete("send_message", &json!({"text": "hi"}), r#"{"error": "no such chat"}"#);
         ledger.complete("read_file", &json!({"path": "x"}), "content");
         assert!(queue.get(id(&task)).unwrap().get("effects").is_none());
@@ -251,7 +248,7 @@ mod tests {
         let task = queue.add(NewTask::new("x"), 1.0).unwrap().unwrap();
         let first = queue.claim("w", 600.0, 2.0).unwrap().unwrap();
         let args = json!({"target": "t", "text": "hi"});
-        EffectLedger::new(&first, "w", queue.clone(), guard.clone(), clock.clone()).complete(
+        EffectLedger::new(&first, queue.clone(), guard.clone(), clock.clone()).complete(
             "send_message",
             &args,
             r#"{"ok": true}"#,
@@ -260,7 +257,7 @@ mod tests {
         let second = queue.claim("w", 600.0, 4.0).unwrap().unwrap();
         assert_eq!(int(&second, "attempts"), int(&first, "attempts"));
         assert_eq!(int(&second, "runs"), 2);
-        let ledger = EffectLedger::new(&second, "w", queue, guard, clock);
+        let ledger = EffectLedger::new(&second, queue, guard, clock);
         assert!(ledger.gate("send_message", &args).unwrap().contains("Already done in run 1"));
     }
 }

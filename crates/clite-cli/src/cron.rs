@@ -19,6 +19,8 @@ use crate::cli::{CronCommand, GlobalArgs, GoalsCommand};
 
 /// How long an interrupted run may take to wind down before it is left behind.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(30);
+/// The same when clite stops, or the task was taken away.
+const STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// Runs each scheduled job in a fresh `cron` session: no one to ask (every approval is
 /// refused), the `clite-cron` toolset unless the job names its own, and a watchdog that
@@ -99,7 +101,15 @@ impl AgentRunner {
             resume: None,
             max_turns: self.max_turns.or(request.max_turns),
         };
-        let runtime = Runtime::new(options, approver).await?;
+        let begun = request.cancel.run_until_cancelled(Runtime::new(options, approver)).await;
+        let Some(runtime) = begun.filter(|_| !request.cancel.is_cancelled()) else {
+            return Ok(RunResult {
+                interrupted: true,
+                error: Some("stopped before it began".into()),
+                ..RunResult::default()
+            });
+        };
+        let runtime = runtime?;
         runtime.agent().set_title(&request.label);
         runtime.agent().set_tool_gate(request.gate.as_ref().map(|g| g.0.clone()));
         let session_id = runtime.session_id();
@@ -126,14 +136,16 @@ impl AgentRunner {
                 });
             }
         };
-        let mut cancelled = false;
         let outcome = loop {
             tokio::select! {
                 done = &mut turn => break done,
-                _ = request.cancel.cancelled(), if !cancelled => {
-                    cancelled = true;
+                _ = request.cancel.cancelled() => {
                     tracing::info!("run {} was asked to stop; interrupting", request.id);
                     runtime.interrupt();
+                    match tokio::time::timeout(STOP_GRACE, &mut turn).await {
+                        Ok(done) => break done,
+                        Err(_) => anyhow::bail!("the run did not stop within {}s", STOP_GRACE.as_secs()),
+                    }
                 }
                 event = rx.recv() => {
                     record(&mut tools, &event);
@@ -312,13 +324,29 @@ impl JobRunner for AgentRunner {
     }
 }
 
-/// The background scheduler of a long-running process. With `gateway`, outputs go to chats
-/// through the gateway running in this process.
-pub fn spawn_scheduler(paths: Paths, global: &GlobalArgs, gateway: bool, stop: CancellationToken) {
+/// What runs by the clock beside a gateway: the scheduler, the initiative and the autonomous loop.
+pub struct Background(Vec<tokio::task::JoinHandle<()>>);
+
+impl Background {
+    /// Once it was told to stop: wait until the interrupted runs are on record.
+    pub async fn ended(self) {
+        let limit = STOP_GRACE + Duration::from_secs(5);
+        let all = async {
+            for task in self.0 {
+                let _ = task.await;
+            }
+        };
+        if tokio::time::timeout(limit, all).await.is_err() {
+            tracing::warn!("a scheduled run is left behind: it did not stop in time");
+        }
+    }
+}
+
+/// Start it, until `stop`; outputs go to chats through the gateway running in this process.
+pub fn spawn_background(paths: Paths, global: &GlobalArgs, stop: CancellationToken) -> Background {
     let runner = Arc::new(AgentRunner::new(paths.clone(), global));
-    let deliver: Option<Arc<dyn Deliverer>> =
-        gateway.then(|| Arc::new(GatewayDeliverer) as Arc<dyn Deliverer>);
-    Scheduler::new(paths.clone(), runner.clone(), deliver.clone()).spawn(stop.clone());
+    let deliver: Option<Arc<dyn Deliverer>> = Some(Arc::new(GatewayDeliverer));
+    let scheduler = Scheduler::new(paths.clone(), runner.clone(), deliver.clone()).spawn(stop.clone());
     // What other processes write (a TUI session's journal, a file in the inbox) becomes a
     // signal here, so the loops below wake for it instead of waiting for their clock.
     clite_cron::wake::watch_files(
@@ -327,19 +355,19 @@ pub fn spawn_scheduler(paths: Paths, global: &GlobalArgs, gateway: bool, stop: C
         std::time::Duration::from_secs(5),
         stop.child_token(),
     );
-    if gateway {
-        // C-lite may open a conversation in the operator's chat (`initiative.*`), through the
-        // gateway so the message joins that chat's session and its answers are recorded.
-        let post = Arc::new(clite_cron::initiative::GatewayPost);
+    // C-lite may open a conversation in the operator's chat (`initiative.*`), through the gateway
+    // so the message joins that chat's session and its answers are recorded.
+    let post = Arc::new(clite_cron::initiative::GatewayPost);
+    let initiative =
         clite_cron::initiative::InitiativeLoop { paths: paths.clone(), runner: runner.clone(), post }
             .spawn(stop.clone());
-    }
     // The plugins' own discoverers join the autonomous loop when the plugins load.
     let config = Config::load(&paths.config_file()).unwrap_or_default();
     let cwd = std::env::current_dir().unwrap_or_else(|_| paths.home.clone());
     clite_ext::plugins::ensure_loaded(&paths, &config, &cwd);
     // The autonomous task loop reads `autonomy.enabled` on every tick: off, it does nothing.
-    clite_cron::AutonomyLoop::new(paths, runner, deliver).spawn(stop);
+    let autonomy = clite_cron::AutonomyLoop::new(paths, runner, deliver).spawn(stop);
+    Background(vec![scheduler, initiative, autonomy])
 }
 
 fn print_error(e: impl std::fmt::Display) -> i32 {
@@ -443,7 +471,9 @@ pub async fn command(
                 }
             }
             let runner = AgentRunner::new(paths.clone(), global);
-            let outcomes = clite_cron::tick(&store, &runner, None, &options, now).await;
+            let stop = CancellationToken::new();
+            crate::gateway::stop_on_signal(stop.clone());
+            let outcomes = clite_cron::tick(&store, &runner, None, &options, now, &stop).await;
             for o in &outcomes {
                 let error = o["error"]
                     .as_str()
@@ -580,8 +610,11 @@ pub async fn command(
         }
         CronCommand::Initiative { silence, unsilence } => {
             let state = clite_cron::initiative::InitiativeState::for_home(&paths);
+            let not_saved = || Ok(print_error(format!("{} could not be written", state.path().display())));
             if unsilence {
-                state.resume();
+                if !state.resume() {
+                    return not_saved();
+                }
                 println!("C-lite may start conversations again.");
                 return Ok(0);
             }
@@ -593,7 +626,9 @@ pub async fn command(
                         None => return Ok(print_error(format!("not a duration: {text}"))),
                     },
                 };
-                state.silence(until);
+                if !state.silence(until) {
+                    return not_saved();
+                }
                 match until {
                     Some(at) => println!("No conversations started until {}.", local_when(Some(at))),
                     None => println!("No conversations started until resumed."),
@@ -876,6 +911,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_run_that_is_told_to_stop_ends_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runner = AgentRunner::new(Paths::at(dir.path()), &mock_global());
+        runner.cwd = Some(dir.path().to_path_buf());
+        let request = RunRequest {
+            id: "stop".into(),
+            prompt: "!sleep 30".into(),
+            inactivity_timeout: Duration::from_secs(60),
+            ..RunRequest::default()
+        };
+        let started = Instant::now();
+        let (cancel, soon) = (request.cancel.clone(), request.clone());
+        let (result, ()) = tokio::join!(runner.run(soon), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel.cancel();
+        });
+        let result = result.unwrap();
+        assert!(result.interrupted && !result.completed, "{result:?}");
+        assert!(started.elapsed() < STOP_GRACE);
+        // Told before it began, it makes no session at all.
+        let result = runner.run(request).await.unwrap();
+        assert!(result.interrupted && result.session_id.is_none(), "{result:?}");
+    }
+
+    #[tokio::test]
     async fn a_tick_runs_a_job_end_to_end_with_the_mock_provider() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::at(dir.path());
@@ -890,7 +950,8 @@ mod tests {
         store.trigger(&job.id, now).unwrap();
         let mut runner = AgentRunner::new(paths.clone(), &mock_global());
         runner.cwd = Some(dir.path().to_path_buf());
-        let outcomes = clite_cron::tick(&store, &runner, None, &TickOptions::default(), now).await;
+        let stop = CancellationToken::new();
+        let outcomes = clite_cron::tick(&store, &runner, None, &TickOptions::default(), now, &stop).await;
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0]["status"], "ok", "{}", outcomes[0]);
         let stored = store.get(&job.id).unwrap().unwrap();
@@ -919,9 +980,8 @@ mod tests {
         runner.cwd = Some(dir.path().to_path_buf());
         // The cron tick leaves goals alone: their reviews are tasks of the autonomous loop.
         let store = JobStore::for_home(&paths, &config);
-        assert!(
-            clite_cron::tick(&store, &runner, None, &TickOptions::from_config(&config), now).await.is_empty()
-        );
+        let (options, stop) = (TickOptions::from_config(&config), CancellationToken::new());
+        assert!(clite_cron::tick(&store, &runner, None, &options, now, &stop).await.is_empty());
         let ctx = clite_cron::LoopContext::for_home(&paths, &config, Arc::new(runner), None);
         let outcomes = clite_cron::autonomy_tick(&ctx, false).await;
         assert_eq!(outcomes.len(), 1);

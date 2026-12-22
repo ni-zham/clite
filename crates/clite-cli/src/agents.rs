@@ -784,13 +784,8 @@ mod tests {
 
         // Left by a process that died: closed when the work goes on.
         let task = format!("a2a-{}", &asking.task_id[..8]);
-        clite_cron::Autonomy::for_home(&runner.paths, &runner.config).broker.request(
-            &task,
-            "x",
-            "run `rm`",
-            "is destructive",
-            1.0,
-        );
+        let broker = clite_cron::Autonomy::for_home(&runner.paths, &runner.config).broker;
+        broker.request(&task, "x", "run `rm`", "is destructive", 1.0).unwrap();
         runner.approver(&asking);
         assert_eq!(pending(&runner), 1);
         runner.approver(&InboundJob { restarted: true, ..asking });

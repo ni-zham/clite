@@ -309,7 +309,7 @@ mod tests {
     fn chat_answers_only_known_ids() {
         let (_d, a) = home();
         assert_eq!(a.handle_operator_message("ok abc123", "op", 1.0), None);
-        let entry = a.broker.request("t1", "x", "run `rm -rf build`", "is destructive", 1.0);
+        let entry = a.broker.request("t1", "x", "run `rm -rf build`", "is destructive", 1.0).unwrap();
         let id = entry["id"].as_str().unwrap().to_string();
         assert_eq!(
             a.handle_operator_message(&format!("ya {id}"), "op", 2.0).unwrap(),

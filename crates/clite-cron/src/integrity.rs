@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use clite_core::{Config, Paths};
+use clite_core::{Config, FileLock, Paths};
 use once_cell::sync::Lazy;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -83,7 +83,7 @@ impl Integrity {
 
     /// The running executable, sealed in `<home>/integrity.json`.
     pub fn for_home(paths: &Paths) -> Self {
-        let exe = std::env::current_exe().unwrap_or_default();
+        let exe = clite_core::process::own_program().unwrap_or_default();
         Integrity::new(paths.home.join(SEAL_FILE), vec![(EXECUTABLE.to_string(), exe)])
     }
 
@@ -97,11 +97,7 @@ impl Integrity {
 
     /// The seal record (`sealed_at`, `by`, `pid`, `files`); empty when not sealed.
     pub fn read_seal(&self) -> Map<String, Value> {
-        std::fs::read_to_string(&self.seal_path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default()
+        crate::load(&self.seal_path)
     }
 
     /// When the machine was sealed (a deploy), if it was.
@@ -122,16 +118,17 @@ impl Integrity {
     /// Every way the crucial code differs from its seal; empty when intact.
     pub fn check(&self) -> Vec<String> {
         let sealed = self.sealed_hashes();
+        if sealed.is_empty() {
+            // Nothing to compare with: an update that is being put in place is no alarm either.
+            return vec!["not sealed on this machine yet (run: clite-rust integrity seal)".into()];
+        }
         let mut problems = Vec::new();
         for (name, digest) in self.fingerprints() {
             if digest == "missing" {
                 problems.push(format!("{name} is missing"));
-            } else if !sealed.is_empty() && sealed.get(&name) != Some(&digest) {
+            } else if sealed.get(&name) != Some(&digest) {
                 problems.push(format!("{name} changed since it was sealed"));
             }
-        }
-        if sealed.is_empty() {
-            problems.push("not sealed on this machine yet (run: clite-rust integrity seal)".into());
         }
         problems
     }
@@ -162,6 +159,43 @@ fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Look, and stop the loop when crucial code changed: what changed, and whether it is this call
+/// that has to announce it.
+fn look(integrity: &Integrity, guard: &Guard, now: f64) -> (Vec<String>, bool) {
+    if !tampered(&integrity.check()) {
+        return (Vec::new(), false);
+    }
+    // Once more, under the lock that `resealed` takes too: hashing took a moment, and a person may
+    // have sealed the new code meanwhile. That must not be stopped again.
+    let lock = FileLock::acquire(&guard.directory.join(INTEGRITY_LOCK));
+    let _lock = lock.inspect_err(|e| tracing::warn!("the integrity check works without its lock: {e}"));
+    let mut real: Vec<String> = integrity.check().into_iter().filter(|p| !p.contains("not sealed")).collect();
+    if real.is_empty() {
+        return (real, false);
+    }
+    real.sort();
+    let signature = sha256_hex(&real.join("\n"));
+    let short: Vec<&str> = real.iter().take(3).map(String::as_str).collect();
+    let reason = format!("CRITICAL: crucial code changed ({})", short.join("; "));
+    let marker = guard.directory.join(INTEGRITY_ALERT);
+    let mut alert: Map<String, Value> = crate::load(&marker);
+    let by_this = |stop: Value| stop["by"] == INTEGRITY_STOPPER && stop["reason"] == reason.as_str();
+    if alert.get("signature").and_then(Value::as_str) == Some(&signature)
+        || guard.stopped().is_some_and(by_this)
+    {
+        return (real, false); // already stopped and announced for this change
+    }
+    // Stopped before it is noted: a crash in between must not leave the loop running.
+    guard.engage(&reason, INTEGRITY_STOPPER, now);
+    alert.insert("signature".into(), json!(signature));
+    alert.insert("at".into(), json!(now));
+    alert.insert("problems".into(), json!(real));
+    if let Err(e) = crate::write_json(&marker, &alert) {
+        tracing::warn!("the integrity alarm was not noted: {e}");
+    }
+    (real, true)
+}
+
 /// Crucial code changed: stop unattended work, raise the alarm through the fallback channels
 /// and the operator's chat, audit it, and answer the problems. Each distinct change is
 /// announced once; the loop stays stopped until a person checks and seals again. A machine
@@ -173,29 +207,16 @@ pub async fn enforce_integrity(
     now: f64,
 ) -> Vec<String> {
     let guard = guard_of(channels);
-    let marker = channels.directory.join(INTEGRITY_ALERT);
-    let real = {
-        let _ = std::fs::create_dir_all(&channels.directory);
-        let Ok(_lock) = clite_core::FileLock::acquire(&channels.directory.join(INTEGRITY_LOCK)) else {
-            return Vec::new();
-        };
-        let problems = integrity.check();
-        if !tampered(&problems) {
-            return Vec::new();
-        }
-        let mut real: Vec<String> = problems.into_iter().filter(|p| !p.contains("not sealed")).collect();
-        real.sort();
-        let signature = sha256_hex(&real.join("\n"));
-        let announced = std::fs::read_to_string(&marker)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.get("signature").and_then(Value::as_str).map(str::to_string));
-        if announced.as_deref() == Some(signature.as_str()) {
-            return real; // already stopped and announced for this change
-        }
-        let _ = crate::write_json(&marker, &json!({"signature": signature, "at": now, "problems": real}));
-        real
-    };
+    // Hashing the executable takes a moment.
+    let (files, stops) = (integrity.clone(), guard.clone());
+    let looked = tokio::task::spawn_blocking(move || look(&files, &stops, now)).await;
+    let (real, announce) = looked.unwrap_or_else(|e| {
+        tracing::warn!("the crucial code was not checked: {e}");
+        (Vec::new(), false)
+    });
+    if !announce {
+        return real;
+    }
     let lines: Vec<&str> = real.iter().take(10).map(String::as_str).collect();
     let text = format!(
         "CRITICAL: crucial C-lite code changed outside a deploy:\n- {}\nThe autonomous loop and cron jobs are \
@@ -203,15 +224,12 @@ pub async fn enforce_integrity(
          `clite-rust integrity seal`, then `clite-rust tasks start`.",
         lines.join("\n- ")
     );
-    let short: Vec<&str> = real.iter().take(3).map(String::as_str).collect();
-    guard.engage(&format!("CRITICAL: crucial code changed ({})", short.join("; ")), INTEGRITY_STOPPER, now);
     let audited: Vec<&String> = real.iter().take(20).collect();
     guard.audit("integrity_violation", now, json!({"problems": audited}));
     channels.send_fallback("C-lite CRITICAL: crucial code changed", &text, true).await;
     let target = channels.operator.as_str();
     if let Some(deliver) = deliver
-        && !target.is_empty()
-        && !matches!(target, "local" | "cli")
+        && crate::settings::is_chat(target)
     {
         let job = json!({"id": "integrity", "name": "CRITICAL", "deliver": target});
         if let Err(e) = deliver.deliver(&job, &text).await {
@@ -236,6 +254,7 @@ pub async fn enforce_for_home(
 /// again), and start the loop again when the integrity alarm is what stopped it and nothing is
 /// wrong any more. Answers whether the loop was started.
 pub fn resealed(integrity: &Integrity, guard: &Guard, by: &str, now: f64) -> bool {
+    let _lock = FileLock::acquire(&guard.directory.join(INTEGRITY_LOCK));
     let _ = std::fs::remove_file(guard.directory.join(INTEGRITY_ALERT));
     if tampered(&integrity.check()) {
         return false;
@@ -399,6 +418,46 @@ mod tests {
         );
         assert!(guard.stopped().is_none());
         assert!(!channels.directory.join(INTEGRITY_ALERT).exists());
+    }
+
+    #[tokio::test]
+    async fn an_update_on_an_unsealed_machine_is_no_alarm() {
+        let (_d, integrity, channels, binary) = world();
+        std::fs::remove_file(&binary).unwrap(); // the moment between the old file and the new one
+        assert!(enforce_integrity(&integrity, &channels, None, NOW).await.is_empty());
+        assert!(guard_of(&channels).stopped().is_none());
+    }
+
+    #[test]
+    fn code_sealed_while_it_was_checked_is_not_stopped_afterwards() {
+        let (_d, integrity, channels, binary) = world();
+        let guard = guard_of(&channels);
+        integrity.seal("tester", NOW).unwrap();
+        change(&binary, b"fake-binary-not-real v2, deployed");
+        // The check sees the change, and waits for the lock while the person seals.
+        let sealing = FileLock::acquire(&guard.directory.join(INTEGRITY_LOCK)).unwrap();
+        std::thread::scope(|scope| {
+            let check = scope.spawn(|| look(&integrity, &guard, NOW + 1.0));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            integrity.seal("tester", NOW + 1.0).unwrap();
+            drop(sealing);
+            assert_eq!(check.join().unwrap(), (Vec::new(), false));
+        });
+        assert!(guard.stopped().is_none());
+    }
+
+    #[test]
+    fn a_change_seen_by_two_processes_is_announced_by_one() {
+        let (_d, integrity, channels, binary) = world();
+        let guard = guard_of(&channels);
+        integrity.seal("tester", NOW).unwrap();
+        change(&binary, b"fake-binary-not-real v2, tampered");
+        let announced = std::thread::scope(|scope| {
+            let looks: Vec<_> = (0..4).map(|_| scope.spawn(|| look(&integrity, &guard, NOW + 1.0))).collect();
+            looks.into_iter().map(|l| l.join().unwrap().1).filter(|a| *a).count()
+        });
+        assert_eq!(announced, 1);
+        assert_eq!(guard.stopped().unwrap()["by"], INTEGRITY_STOPPER);
     }
 
     #[test]

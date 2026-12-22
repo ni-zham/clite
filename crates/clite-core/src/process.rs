@@ -5,8 +5,9 @@
 //! console's Ctrl+C does not reach it), and stopping it ends its whole process tree.
 
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
@@ -16,6 +17,17 @@ use tokio_util::sync::CancellationToken;
 const LAST_OUTPUT: Duration = Duration::from_secs(2);
 /// A program that writes more than this is ended.
 const MAX_OUTPUT: usize = 64 * 1024 * 1024;
+
+/// This program's file. It is asked for at the start and remembered: once an update has put
+/// another file in its place, Linux names the old one, `<path> (deleted)`.
+pub fn own_program() -> io::Result<PathBuf> {
+    static OWN: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(path) = OWN.get() {
+        return Ok(path.clone());
+    }
+    let path = std::env::current_exe()?;
+    Ok(OWN.get_or_init(|| path).clone())
+}
 
 /// Wait until this process is asked to stop: Ctrl+C, or SIGTERM where there is one (what a
 /// service manager and `kill` send).

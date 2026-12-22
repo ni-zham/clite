@@ -728,10 +728,7 @@ impl Runner {
                 format!("Set this chat as the home channel for {}.", source.platform)
             }
             "diam" | "quiet" => crate::operator::silence_initiative(&self.paths, args, now_seconds()),
-            "bicara" | "talk" => {
-                clite_cron::initiative::InitiativeState::for_home(&self.paths).resume();
-                "Oke, aku boleh memulai percakapan lagi (paling banyak sesuai initiative.max_per_day).".into()
-            }
+            "bicara" | "talk" => crate::operator::end_silence(&self.paths),
             _ => return None,
         })
     }

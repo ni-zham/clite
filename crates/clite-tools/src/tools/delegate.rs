@@ -121,7 +121,9 @@ impl Tool for DelegateTaskTool {
                 "At most {MAX_TASKS_PER_CALL} tasks per call; split the work into several calls."
             ));
         }
-        if truthy(args.get("background")) {
+        // A run that ends with its answer has nobody to come back to later: it waits.
+        let ends = ctx.unattended() || ctx.platform == "a2a" || ctx.depth > 0;
+        if truthy(args.get("background")) && !ends {
             let mut ids = Vec::new();
             for (index, (goal, context, toolsets)) in tasks.into_iter().enumerate() {
                 match delegator.delegate_background(index, goal, context, toolsets, ctx) {

@@ -68,12 +68,45 @@ fn corrupt_file_is_kept_not_replaced() {
     let (_d, q) = queue();
     std::fs::create_dir_all(&q.directory).unwrap();
     std::fs::write(&q.path, "{not json").unwrap();
+    let kept = || {
+        let names = std::fs::read_dir(&q.directory).unwrap().map(|e| e.unwrap().file_name());
+        names.filter(|n| n.to_string_lossy().starts_with("tasks.json.corrupt-")).count()
+    };
+    // Who only looks leaves it alone; the first change keeps it aside.
     assert!(q.list(None).is_empty());
-    let kept = std::fs::read_dir(&q.directory)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .any(|e| e.file_name().to_string_lossy().starts_with("tasks.json.corrupt-"));
-    assert!(kept);
+    assert_eq!(kept(), 0);
+    assert_eq!(std::fs::read_to_string(&q.path).unwrap(), "{not json");
+    add(&q, "x", 1.0);
+    add(&q, "y", 2.0);
+    assert_eq!((kept(), q.list(None).len()), (1, 2));
+}
+
+#[test]
+fn what_changes_nothing_writes_nothing() {
+    let (_d, q) = queue();
+    assert!(q.claim("w", 60.0, 1.0).unwrap().is_none());
+    assert!(!q.path.exists(), "an idle queue makes no file");
+    let t = add(&q, "x", 1.0);
+    q.claim("w", 100.0, 2.0).unwrap();
+    let before = std::fs::metadata(&q.path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    // Nothing to claim, no such task, a lease that is still fresh.
+    assert!(q.claim("w2", 100.0, 3.0).unwrap().is_none());
+    assert!(q.cancel("nope", 3.0).is_err());
+    assert!(q.renew(id(&t), "w", 100.0, 10.0).unwrap());
+    assert_eq!(std::fs::metadata(&q.path).unwrap().modified().unwrap(), before);
+    // A quarter of the lease is gone: it is renewed.
+    assert!(q.renew(id(&t), "w", 100.0, 30.0).unwrap());
+    assert_eq!(num(&q.get(id(&t)).unwrap(), "lease_until"), 130.0);
+}
+
+#[test]
+fn a_queue_that_cannot_be_written_fails_and_forgets_nothing() {
+    let (_d, q) = queue();
+    std::fs::create_dir_all(&q.path).unwrap(); // a directory where the file belongs
+    let error = q.add(NewTask::new("x"), 1.0).unwrap_err().0;
+    assert!(error.contains("cannot be changed"), "{error}");
+    assert!(q.renew("x", "w", 60.0, 1.0).is_err(), "nobody knows, which is not a no");
 }
 
 #[test]
@@ -97,8 +130,8 @@ fn fencing_and_lease_expiry() {
     let t = add(&q, "do it", 0.0);
     let tid = id(&t).to_string();
     q.claim("w1", 100.0, 0.0).unwrap().unwrap();
-    assert!(q.renew(&tid, "w1", 100.0, 50.0));
-    assert!(!q.renew(&tid, "someone", 100.0, 50.0));
+    assert!(q.renew(&tid, "w1", 100.0, 50.0).unwrap());
+    assert!(!q.renew(&tid, "someone", 100.0, 50.0).unwrap());
     // w1 stalls past its lease; w2 takes the task back.
     let taken = q.claim("w2", 100.0, 200.0).unwrap().unwrap();
     assert_eq!((text(&taken, "lease_owner").as_str(), int(&taken, "attempts")), ("w2", 2));
@@ -123,6 +156,97 @@ fn stalling_runs_out_of_attempts() {
     let t = q.get(id(&t)).unwrap();
     assert_eq!(status(&t), ESCALATED);
     assert!(text(&t, "escalation").contains("kept stalling"));
+    assert!(given_up(&t));
+    assert_eq!(t["history"].as_array().unwrap().last().unwrap()["event"], "escalated");
+}
+
+#[test]
+fn giving_up_is_no_question_and_takes_no_default() {
+    let (_d, q) = queue();
+    let t = q.add(NewTask { max_attempts: 1, ..NewTask::new("deploy") }, 0.0).unwrap().unwrap();
+    q.claim("w", 600.0, 0.0).unwrap();
+    q.escalate(id(&t), "w", "Which host?", "", "staging", 1.0).unwrap();
+    assert!(!given_up(&q.get(id(&t)).unwrap()));
+    q.reply(id(&t), "web1", 2.0).unwrap();
+    q.claim("w", 600.0, 3.0).unwrap().unwrap();
+    let after = q.fail(id(&t), "w", Failure::new("no route"), 4.0).unwrap();
+    assert!(given_up(&after));
+    assert_eq!((text(&after, "escalation_default").as_str(), num(&after, "escalated_at")), ("", 0.0));
+    assert_eq!(escalated_at(&after), 4.0);
+}
+
+#[test]
+fn what_waits_for_a_person_is_signalled_once() {
+    let (_d, q) = queue();
+    let mut heard = clite_core::signals::subscribe();
+    let asks = add(&q, "ask", 0.0);
+    q.claim("w", 600.0, 1.0).unwrap();
+    q.escalate(id(&asks), "w", "Which?", "", "", 2.0).unwrap();
+    q.set_priority(id(&asks), &json!("high")).unwrap();
+    let idea = q.add(NewTask { proposed: true, ..NewTask::new("idea") }, 3.0).unwrap().unwrap();
+    let stalls = q.add(NewTask { max_attempts: 1, ..NewTask::new("stall") }, 4.0).unwrap().unwrap();
+    q.claim("w", 10.0, 5.0).unwrap().unwrap();
+    q.claim("w", 10.0, 60.0).unwrap();
+    let mine = [id(&asks), id(&idea), id(&stalls)];
+    let mut signals = Vec::new();
+    while let Ok(signal) = heard.try_recv() {
+        if signal.kind == SignalKind::TaskChanged && mine.contains(&signal.detail.as_str()) {
+            signals.push(signal.detail);
+        }
+    }
+    assert_eq!(signals, mine);
+}
+
+#[test]
+fn tasks_are_taken_when_their_turn_comes() {
+    let (_d, q) = queue();
+    let ids: Vec<String> = (1..4).map(|n| id(&add(&q, &format!("t{n}"), f64::from(n))).to_string()).collect();
+    assert_eq!(q.next(2, 10.0).unwrap(), ids[..2]);
+    assert!(q.list(None).iter().all(|t| status(t) == PENDING), "only looked at");
+    assert_eq!(id(&q.claim_one(&ids[1], "w", 60.0, 11.0).unwrap().unwrap()), ids[1]);
+    assert!(q.claim_one(&ids[1], "w2", 60.0, 12.0).unwrap().is_none(), "somebody has it");
+    q.cancel(&ids[0], 12.0).unwrap();
+    assert!(q.claim_one(&ids[0], "w", 60.0, 13.0).unwrap().is_none(), "cancelled meanwhile");
+    assert_eq!(q.next(5, 13.0).unwrap(), ids[2..]);
+}
+
+#[test]
+fn a_task_is_claimed_by_one_of_many_workers() {
+    let (_d, q) = queue();
+    for n in 0..5 {
+        add(&q, &format!("t{n}"), f64::from(n));
+    }
+    let taken: Vec<String> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|w| {
+                let q = &q;
+                scope.spawn(move || {
+                    let name = format!("w{w}");
+                    let claims = std::iter::from_fn(|| q.claim(&name, 600.0, 10.0).unwrap());
+                    claims.map(|t| id(&t).to_string()).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+    });
+    assert_eq!((taken.len(), taken.iter().collect::<HashSet<_>>().len()), (5, 5));
+}
+
+#[test]
+fn agents_queue_no_more_than_they_may_even_at_once() {
+    let (_d, q) = queue();
+    add(&q, "the user's own", 0.0);
+    let new = || NewTask { source: "agent".into(), max_by_agents: Some(3), ..NewTask::new("more work") };
+    let added = std::thread::scope(|scope| {
+        let agents: Vec<_> = (0..8).map(|_| scope.spawn(|| q.add(new(), 1.0).is_ok())).collect();
+        agents.into_iter().filter_map(|a| a.join().unwrap().then_some(())).count()
+    });
+    assert_eq!((added, q.list(None).len()), (3, 4));
+    assert!(q.add(new(), 2.0).unwrap_err().0.contains("open task limit reached (3)"));
+    // A finished one makes room.
+    let one = q.list(None).into_iter().find(|t| text(t, "source") == "agent").unwrap();
+    q.cancel(id(&one), 3.0).unwrap();
+    assert!(q.add(new(), 4.0).is_ok());
 }
 
 #[test]
@@ -305,25 +429,66 @@ fn cancelling_a_plan_cancels_its_subtasks() {
     assert!(q.cancel(id(&p), 3.0).unwrap_err().0.contains("already cancelled"));
 }
 
-#[test]
-fn finished_tasks_are_pruned() {
-    let (_d, q) = queue();
-    for n in 0..(KEEP_FINISHED + 5) {
-        let t = add(&q, &format!("t{n}"), n as f64);
-        q.cancel(id(&t), n as f64).unwrap();
-    }
-    assert_eq!(q.list(None).len(), KEEP_FINISHED);
-    assert!(q.list(None).iter().all(|t| !text(t, "title").ends_with("t0")));
+/// Add this many finished tasks, `old0` the oldest.
+fn finished_before(q: &TaskQueue, many: usize) {
+    let mut stored: Stored = crate::load(&q.path);
+    let old = |n: usize| json!({"id": format!("old{n}"), "status": DONE, "finished_at": 10.0 + n as f64});
+    stored.tasks.extend((0..many).map(old));
+    crate::write_json(&q.path, &stored).unwrap();
 }
 
 #[test]
-fn effects_are_recorded_for_the_lease_holder() {
+fn finished_tasks_are_pruned() {
+    let (_d, q) = queue();
+    finished_before(&q, KEEP_FINISHED + 4);
+    let t = add(&q, "the last one", 1000.0);
+    q.cancel(id(&t), 1001.0).unwrap();
+    let left = q.list(None);
+    assert_eq!(left.len(), KEEP_FINISHED);
+    assert!(left.iter().any(|x| id(x) == id(&t)));
+    for (n, kept) in [(0, false), (4, false), (5, true)] {
+        assert_eq!(left.iter().any(|x| id(x) == format!("old{n}")), kept, "old{n}");
+    }
+}
+
+#[test]
+fn a_finished_task_that_is_still_needed_is_not_pruned() {
+    let (_d, q) = queue();
+    // A step of a plan and a prerequisite, both done long ago.
+    let p = q.add(NewTask { plan: true, ..NewTask::new("big job") }, 0.0).unwrap().unwrap();
+    q.claim("w", 1e9, 0.0).unwrap();
+    let kids = q.wait_for_plan(id(&p), "w", &steps(), 1.0).unwrap().unwrap();
+    q.claim("w", 1e9, 2.0).unwrap().unwrap();
+    q.complete(id(&kids[0]), "w", "part one", Value::Null, None, 3.0).unwrap();
+    let first = add(&q, "first", 4.0);
+    let then = q
+        .add(
+            NewTask { depends_on: vec![id(&first).into()], not_before: Some(1e9), ..NewTask::new("then") },
+            4.0,
+        )
+        .unwrap()
+        .unwrap();
+    q.claim_one(id(&first), "w", 1e9, 5.0).unwrap().unwrap();
+    q.complete(id(&first), "w", "ok", Value::Null, None, 6.0).unwrap();
+    finished_before(&q, KEEP_FINISHED + 5);
+    add(&q, "one more", 1000.0);
+    let left = q.list(None);
+    assert_eq!(left.iter().filter(|t| finished(t)).count(), KEEP_FINISHED);
+    for needed in [id(&kids[0]), id(&first), id(&then), "old304"] {
+        assert!(left.iter().any(|t| id(t) == needed), "{needed}");
+    }
+    assert!(!left.iter().any(|t| id(t) == "old0"));
+}
+
+#[test]
+fn effects_are_recorded_even_for_a_run_that_lost_its_lease() {
     let (_d, q) = queue();
     let t = add(&q, "send", 0.0);
     q.claim("w", 600.0, 0.0).unwrap();
-    assert!(q.record_effect(id(&t), "w", "send_message:abc", json!({"at": 1.0, "run": 1})));
-    assert!(!q.record_effect(id(&t), "other", "x", json!({})));
+    assert!(q.record_effect(id(&t), "send_message:abc", json!({"at": 1.0, "run": 1})));
+    assert!(!q.record_effect("gone", "x", json!({})));
     assert!(q.annotate(id(&t), "w", json!({"model_tier": 1})));
+    assert!(!q.annotate(id(&t), "other", json!({"model_tier": 2})));
     let t = q.get(id(&t)).unwrap();
     assert_eq!(
         (t["effects"]["send_message:abc"]["run"].clone(), t["model_tier"].clone()),

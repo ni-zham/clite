@@ -15,10 +15,14 @@
 //! attempts run out the task is escalated rather than silently dropped.
 //!
 //! Runaway protection: the loop is off unless `autonomy.enabled`; at most
-//! `autonomy.max_tasks_per_tick` tasks are claimed per tick; follow-up chains stop at
-//! `autonomy.max_depth`; the queue refuses work past `autonomy.max_open_tasks`; the guard's
-//! stop switch, budget levels and tripwires apply. A run's risky operations go to the
-//! operator ([`crate::operator`]): the run itself can never approve them.
+//! `autonomy.max_tasks_per_tick` tasks are claimed per tick, and `autonomy.max_concurrent` run
+//! at a time; follow-up chains stop at `autonomy.max_depth`; the queue refuses work past
+//! `autonomy.max_open_tasks`; the guard's stop switch, budget levels and tripwires apply. A
+//! run's risky operations go to the operator ([`crate::operator`]): the run itself can never
+//! approve them.
+//!
+//! A task is leased for as long as somebody works on it, from the claim until its next state is
+//! written ([`Lease`]). One that takes long does not hold up the others or the loop itself.
 //!
 //! Each run is assessed first ([`crate::metacog`]), retries skip outward actions already
 //! done ([`crate::effects`]), finished runs leave lessons ([`crate::learning`]), each tick
@@ -26,12 +30,18 @@
 //! ideas ([`crate::ideas`]).
 
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use clite_core::signals::SignalKind;
 use clite_core::{Config, Paths};
+use futures::StreamExt;
 use serde_json::{Value, json};
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::answers::Autonomy;
@@ -42,8 +52,8 @@ use crate::goals::GoalStore;
 use crate::jobs::JobStore;
 use crate::learning::{Ended, Learning, learn, lessons_for};
 use crate::metacog::{Assessment, assess, critic, record_calibration};
-use crate::operator::{OperatorChannel, guardrail_text, question_buttons};
-use crate::reports::{Deliver, daily_digest, notify, question_text, settle_escalations};
+use crate::operator::{OperatorChannel, guardrail_text};
+use crate::reports::{Deliver, daily_digest, notify, settle_escalations, tell_escalation};
 use crate::scheduler::{Deliverer, JobRunner, RunGate, RunRequest, RunResult, Tally, ToolUse};
 use crate::settings::AutonomySettings;
 use crate::spending::{announce_budget_level, climb_ladder, model_for_run};
@@ -51,7 +61,7 @@ use crate::task_prompt::{
     Followup, build_task_prompt, parse_default, parse_directives, parse_plan, plan_instructions, step_budget,
     strip_directives,
 };
-use crate::tasks::{DONE, ESCALATED, Failure, NewTask, Task, clip, id, int, num, text};
+use crate::tasks::{DONE, ESCALATED, Failure, NewTask, Task, clip, id, int, num, status, text};
 use crate::verify::{Verdict, add_judgement, verify_output};
 
 /// How a refused operation reads in a tool result, whichever path refused it.
@@ -231,6 +241,85 @@ impl LoopContext {
     }
 }
 
+// ── the lease ────────────────────────────────────────────────────────────────────────────
+
+/// A claimed task, for as long as somebody works on it.
+struct Lease<'a> {
+    ctx: &'a LoopContext,
+    task: &'a str,
+    worker: &'a str,
+    /// Cancelled when the work should end: the task is not ours any more, or the loop stops.
+    cancel: CancellationToken,
+    /// A person cancelled the task, or another worker took it over.
+    lost: AtomicBool,
+    stopped: AtomicBool,
+}
+
+impl<'a> Lease<'a> {
+    fn new(ctx: &'a LoopContext, task: &'a str, worker: &'a str) -> Self {
+        let cancel = ctx.shutdown.child_token();
+        Lease { ctx, task, worker, cancel, lost: AtomicBool::new(false), stopped: AtomicBool::new(false) }
+    }
+
+    fn lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
+    }
+
+    /// Whether the loop stops, or stopped this task.
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst) || self.ctx.stopping()
+    }
+
+    /// Renew the lease, and see whether the work may go on.
+    fn look(&self) {
+        let (ctx, seconds) = (self.ctx, self.ctx.settings.lease_seconds);
+        match ctx.home.queue.renew(self.task, self.worker, seconds, ctx.now()) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!("task {} is no longer ours; interrupting its run", self.task);
+                self.lost.store(true, Ordering::SeqCst);
+                self.cancel.cancel();
+            }
+            // The lease still stands as it was, and the next look tries again.
+            Err(e) => tracing::warn!("the lease of task {} was not renewed: {e}", self.task),
+        }
+        if ctx.stopping() && !self.cancel.is_cancelled() {
+            tracing::info!("autonomous loop stopping; interrupting task {}", self.task);
+            self.stopped.store(true, Ordering::SeqCst);
+            self.cancel.cancel();
+        }
+    }
+
+    /// Do `work` with the lease kept. It ends by itself when `cancel` is cancelled.
+    async fn during<T>(&self, work: impl Future<Output = T>) -> T {
+        let third = clite_core::seconds((self.ctx.settings.lease_seconds / 3.0).clamp(1.0, 60.0));
+        let every = self.ctx.poll.min(third);
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                done = &mut work => return done,
+                _ = tokio::time::sleep(every) => self.look(),
+            }
+        }
+    }
+
+    /// [`Lease::during`] for work that does not hear `cancel`: it is given up then.
+    async fn unless_over<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        self.cancel.run_until_cancelled(self.during(work)).await
+    }
+
+    /// The work was cut short: the task goes back to the queue, and no attempt is spent. One that
+    /// is not ours any more is left alone. The outcome's status.
+    fn hand_back(&self) -> &'static str {
+        if self.lost() {
+            return "stale";
+        }
+        let queue = &self.ctx.home.queue;
+        let released = queue.release(self.task, self.worker, "the loop was stopped", self.ctx.now());
+        if released.is_some() { "stopped" } else { "stale" }
+    }
+}
+
 // ── one run ──────────────────────────────────────────────────────────────────────────────
 
 fn set(outcome: &mut Value, pairs: Value) {
@@ -239,28 +328,21 @@ fn set(outcome: &mut Value, pairs: Value) {
     }
 }
 
-async fn escalate(
-    ctx: &LoopContext,
-    task: &Task,
-    worker: &str,
-    question: &str,
-    answer: &str,
-    default: &str,
-    outcome: &mut Value,
-) {
-    let now = ctx.now();
-    let updated = ctx.home.queue.escalate(id(task), worker, question, answer, default, now);
+async fn escalate(lease: &Lease<'_>, question: &str, answer: &str, default: &str, outcome: &mut Value) {
+    let (ctx, now) = (lease.ctx, lease.ctx.now());
+    let updated = ctx.home.queue.escalate(lease.task, lease.worker, question, answer, default, now);
     set(
         outcome,
         json!({"status": if updated.is_some() { "escalated" } else { "stale" }, "question": question}),
     );
     if let Some(updated) = updated {
-        let buttons = question_buttons(id(task), !default.is_empty());
-        let message = question_text(&updated, ctx.settings.escalation_timeout_hours, false);
-        if notify(&updated, &message, &ctx.deliver, &ctx.settings, "needs you", Some(buttons)).await {
-            ctx.home.queue.mark_notified(id(task), "escalation_notified_at", now);
-        }
+        tell_escalation(&ctx.home, &updated, &ctx.deliver, &ctx.settings, now).await;
     }
+}
+
+/// The status of a transition, for the outcome: `stale` when the task was not ours any more.
+fn new_status(updated: &Option<Task>) -> String {
+    updated.as_ref().map_or("stale", status).to_string()
 }
 
 fn queue_followups(ctx: &LoopContext, task: &Task, followups: &[Followup]) -> Vec<String> {
@@ -325,21 +407,27 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
     let mut outcome = json!({"task_id": id(&task), "title": text(&task, "title"), "status": "failed"});
     let settings = &ctx.settings;
     let home = &ctx.home;
+    let task_id = id(&task).to_string();
+    let lease = Lease::new(ctx, &task_id, worker);
     let phase = match text(&task, "phase") {
         p if p.is_empty() => "work".to_string(),
         p => p,
     };
     // Side calls (assessment, critic, lesson) count toward the budgets as much as the run does.
     let side = side_model(ctx);
-    let (assessment, phase, early) = think_first(ctx, &mut task, worker, phase, side.as_deref()).await;
+    let thought = lease.unless_over(think_first(ctx, &mut task, worker, phase, side.as_deref())).await;
+    let Some((assessment, phase, early)) = thought else {
+        outcome["status"] = json!(lease.hand_back());
+        after_run(ctx, &task, &mut outcome, &RunNotes::default(), side.as_deref()).await;
+        return outcome;
+    };
     if let Some(question) = early {
-        escalate(ctx, &task, worker, &question, "", "", &mut outcome).await;
+        escalate(&lease, &question, "", "", &mut outcome).await;
         after_run(ctx, &task, &mut outcome, &RunNotes::default(), side.as_deref()).await;
         return outcome;
     }
     let difficulty = assessment.as_ref().map(|a| a.difficulty.clone());
     let mode = settings.mode().to_string();
-    let cancel = ctx.shutdown.child_token();
     let mut channel = OperatorChannel::new(
         &mode,
         id(&task),
@@ -351,12 +439,12 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
         clite_core::seconds((settings.approval_timeout_minutes * 60.0).max(1.0)),
     );
     channel.poll = ctx.poll;
-    channel.stop = cancel.clone();
+    channel.stop = lease.cancel.clone();
     channel.degraded = crate::channels::degraded(&home.guard.directory).is_some();
     let channel = Arc::new(channel);
 
     let ledger =
-        Arc::new(EffectLedger::new(&task, worker, home.queue.clone(), home.guard.clone(), ctx.clock.clone()));
+        Arc::new(EffectLedger::new(&task, home.queue.clone(), home.guard.clone(), ctx.clock.clone()));
     let choice = model_for_run(&task, settings, difficulty.as_deref(), home.guard.budget_level(ctx.now()));
     if let Some(tier) = choice.keep_tier {
         task.insert("model_tier".into(), json!(tier));
@@ -399,51 +487,30 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
         run_seconds: Some(settings.run_seconds),
         // The gate's own timeout must not cut the operator's answer short.
         approval_timeout: Some(clite_core::seconds(settings.approval_timeout_minutes * 60.0 + 60.0)),
-        cancel: cancel.clone(),
+        cancel: lease.cancel.clone(),
         // An outward action an earlier run already did is skipped before anyone is asked.
         gate: Some(RunGate(ledger.clone())),
     };
 
-    // Renew the lease while the run is alive; a refused renewal means the task was cancelled
-    // or taken over, and the stop switch or a shutdown stops the run too.
-    let renew_every = ctx.poll.min(clite_core::seconds((settings.lease_seconds / 3.0).clamp(1.0, 60.0)));
-    let run = ctx.runner.run_with(request, channel.clone());
-    tokio::pin!(run);
-    let result = loop {
-        tokio::select! {
-            result = &mut run => break result,
-            _ = tokio::time::sleep(renew_every) => {
-                if !home.queue.renew(id(&task), worker, settings.lease_seconds, ctx.now()) {
-                    tracing::info!("task {} is no longer ours; interrupting its run", id(&task));
-                    cancel.cancel();
-                }
-                if ctx.stopping() {
-                    tracing::info!("autonomous loop stopping; interrupting task {}", id(&task));
-                    cancel.cancel();
-                }
-            }
-        }
-    };
+    let result = lease.during(ctx.runner.run_with(request, channel.clone())).await;
     let mut notes = RunNotes { lesson_ids, ..RunNotes::default() };
     match result {
+        // Cut short by us: that says nothing about the task.
+        Err(e) if lease.lost() || lease.stopped() => {
+            set(&mut outcome, json!({"status": lease.hand_back(), "error": format!("{e:#}")}));
+        }
         Err(e) => {
             let error = format!("{e:#}");
-            let updated = home.queue.fail(
-                id(&task),
-                worker,
-                Failure {
-                    attempt_note: Some(format!("crashed: {}", clip(&error, 200))),
-                    retry_base: settings.retry_base,
-                    retry_cap: settings.retry_cap,
-                    ..Failure::new(error.clone())
-                },
-                ctx.now(),
-            );
-            set(
-                &mut outcome,
-                json!({"status": updated.map_or("stale".to_string(), |t| crate::tasks::status(&t).to_string()), "error": error}),
-            );
-            notes.denied = u64::from(channel.refused.load(std::sync::atomic::Ordering::SeqCst));
+            let failure = Failure {
+                attempt_note: Some(format!("crashed: {}", clip(&error, 200))),
+                retry_base: settings.retry_base,
+                retry_cap: settings.retry_cap,
+                ..Failure::new(error.clone())
+            };
+            let updated = home.queue.fail(id(&task), worker, failure, ctx.now());
+            set(&mut outcome, json!({"status": new_status(&updated), "error": error}));
+            tell_if_given_up(ctx, updated).await;
+            notes.denied = u64::from(channel.refused.load(Ordering::SeqCst));
         }
         Ok(result) => {
             notes.tools = result.tools.clone();
@@ -452,12 +519,18 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
             notes.tokens = result.usage.input_tokens + result.usage.output_tokens;
             notes.cost = result.cost_usd;
             let judging = Judging { side: side.as_deref(), assessment: assessment.as_ref() };
-            settle(ctx, &task, worker, &phase, result, &record, channel.question(), &judging, &mut outcome)
-                .await;
+            settle(&lease, &task, &phase, result, &record, channel.question(), &judging, &mut outcome).await;
         }
     }
     after_run(ctx, &task, &mut outcome, &notes, side.as_deref()).await;
     outcome
+}
+
+/// A task that ran out of attempts waits for a person: they are told, once.
+async fn tell_if_given_up(ctx: &LoopContext, updated: Option<Task>) {
+    if let Some(task) = updated.filter(|t| status(t) == ESCALATED) {
+        tell_escalation(&ctx.home, &task, &ctx.deliver, &ctx.settings, ctx.now()).await;
+    }
 }
 
 /// What a finished run spent and did, for the bookkeeping after it.
@@ -555,7 +628,8 @@ async fn after_run(
         summary: RunRecord { tools: &notes.tools }.summary(12),
         lesson_ids: &notes.lesson_ids,
     };
-    if let Some(lesson) = learn(task, &ended, &learning, ctx.now()).await {
+    let lesson = ctx.shutdown.run_until_cancelled(learn(task, &ended, &learning, ctx.now())).await;
+    if let Some(lesson) = lesson.flatten() {
         outcome["lesson"] = json!(lesson);
     }
     let (side_tokens, side_cost) = side.map(Tally::spent).unwrap_or_default();
@@ -585,9 +659,8 @@ struct Judging<'a> {
 /// Take a finished run to the task's next state.
 #[allow(clippy::too_many_arguments)]
 async fn settle(
-    ctx: &LoopContext,
+    lease: &Lease<'_>,
     task: &Task,
-    worker: &str,
     phase: &str,
     result: RunResult,
     record: &RunRecord<'_>,
@@ -595,6 +668,7 @@ async fn settle(
     judging: &Judging<'_>,
     outcome: &mut Value,
 ) {
+    let (ctx, worker) = (lease.ctx, lease.worker);
     let home = &ctx.home;
     let settings = &ctx.settings;
     let full = result.text.trim().to_string();
@@ -602,15 +676,14 @@ async fn settle(
     let question = question.or(asked); // clarify during the run is an escalation too
     let answer = strip_directives(&full);
     set(outcome, json!({"session_id": result.session_id, "tools_used": record.tools.len()}));
-    if !result.completed && ctx.stopping() {
-        // Interrupted by the stop switch or a shutdown: not the task's failure, so no attempt
-        // is spent and it runs again later.
-        let released = home.queue.release(id(task), worker, "the loop was stopped", ctx.now());
-        outcome["status"] = json!(if released.is_some() { "stopped" } else { "stale" });
+    if lease.lost() || (!result.completed && lease.stopped()) {
+        // Taken away meanwhile, or interrupted by the stop switch or a shutdown: not the task's
+        // failure, so nothing is judged and no attempt is spent.
+        outcome["status"] = json!(lease.hand_back());
         return;
     }
     if let Some(question) = question {
-        escalate(ctx, task, worker, &question, &answer, &parse_default(&full), outcome).await;
+        escalate(lease, &question, &answer, &parse_default(&full), outcome).await;
         return;
     }
     if phase == "plan" {
@@ -634,17 +707,21 @@ async fn settle(
                     ..Failure::new(format!("unusable plan: {e}"))
                 };
                 let updated = home.queue.fail(id(task), worker, failure, ctx.now());
-                set(
-                    outcome,
-                    json!({"status": updated.map_or("stale".into(), |t| crate::tasks::status(&t).to_string()), "error": e}),
-                );
+                set(outcome, json!({"status": new_status(&updated), "error": e}));
+                tell_if_given_up(ctx, updated).await;
             }
         }
         return;
     }
     let mut verdict = verify_output(&answer, task.get("verify").unwrap_or(&Value::Null), false);
     if let Some(side) = judging.side.filter(|_| settings.critic) {
-        add_judgement(&mut verdict, critic(task, &answer, side).await);
+        // Stopped meanwhile: the answer is here, and stands without the second opinion.
+        let judged = lease.unless_over(critic(task, &answer, side)).await;
+        add_judgement(&mut verdict, judged.unwrap_or_else(|| Err("the loop was stopped".into())));
+        if lease.lost() {
+            outcome["status"] = json!("stale");
+            return;
+        }
     }
     if let Some(assessment) = judging.assessment
         && int(task, "attempts").max(1) == 1
@@ -687,16 +764,8 @@ async fn settle(
             ..Failure::new(error.clone())
         };
         let updated = home.queue.fail(id(task), worker, failure, ctx.now());
-        set(
-            outcome,
-            json!({"status": updated.as_ref().map_or("stale".into(), |t| crate::tasks::status(t).to_string()), "error": error}),
-        );
-        if let Some(updated) = updated.filter(|t| crate::tasks::status(t) == ESCALATED) {
-            let message = format!("Gave up after {} attempts: {error}", int(&updated, "attempts"));
-            if notify(&updated, &message, &ctx.deliver, settings, "failed", None).await {
-                home.queue.mark_notified(id(task), "escalation_notified_at", ctx.now());
-            }
-        }
+        set(outcome, json!({"status": new_status(&updated), "error": error}));
+        tell_if_given_up(ctx, updated).await;
         return;
     }
     let Some(updated) = home.queue.complete(
@@ -725,21 +794,20 @@ async fn settle(
 
 // ── the tick ─────────────────────────────────────────────────────────────────────────────
 
-/// Discover work, tell the operator what waits, then claim and run up to
-/// `autonomy.max_tasks_per_tick` tasks. Safe to run from several processes at once: each
-/// task is claimed under a lock with a lease. `force` runs even with `autonomy.enabled` off
-/// (`clite-rust tasks tick`).
-pub async fn autonomy_tick(ctx: &LoopContext, force: bool) -> Vec<Value> {
-    let settings = &ctx.settings;
-    if !force && !settings.enabled {
-        return Vec::new();
-    }
-    let home = &ctx.home;
-    let now = ctx.now();
+/// Find work, and tell the operator what waits for them.
+async fn look_around(ctx: &LoopContext) {
+    let (home, settings, now) = (&ctx.home, &ctx.settings, ctx.now());
     if let Some(channels) = &ctx.channels {
         channels.probe(ctx.deliver.as_ref(), now).await;
     }
-    run_discovery(home, ctx.jobs.as_ref(), settings, ctx.paths.as_ref(), now); // finding work is always allowed
+    // Finding work is always allowed. It reads files and databases, and a plugin's own source
+    // may take its time.
+    let (h, jobs, s, paths) = (home.clone(), ctx.jobs.clone(), settings.clone(), ctx.paths.clone());
+    let find = tokio::task::spawn_blocking(move || run_discovery(&h, jobs.as_ref(), &s, paths.as_ref(), now));
+    match ctx.shutdown.run_until_cancelled(find).await {
+        None => return,
+        Some(found) => drop(found.inspect_err(|e| tracing::warn!("looking for work failed: {e}"))),
+    }
     // Goals are the user's own standing orders: a due one gets its review queued.
     crate::goals::discover_goal_reviews(&home.queue, &GoalStore::new(home.guard.clone()), now);
     announce_budget_level(home, &ctx.deliver, settings, now).await;
@@ -750,47 +818,80 @@ pub async fn autonomy_tick(ctx: &LoopContext, force: bool) -> Vec<Value> {
         // Only in the quiet hours, once a night.
         let side = side_model(ctx);
         let side = side.as_deref().map(|s| s as &dyn crate::scheduler::SideModel);
-        crate::ideas::idea_night(home, settings, &ctx.sources, side, now, false).await;
+        let night = crate::ideas::idea_night(home, settings, &ctx.sources, side, now, false);
+        ctx.shutdown.run_until_cancelled(night).await;
     }
-    let mut claimed = Vec::new();
-    for _ in 0..settings.max_tasks_per_tick {
-        if let Some(reason) = home.guard.blocked(now) {
-            tracing::info!("autonomous loop not claiming work: {reason}");
-            break;
-        }
-        let worker = worker_id();
-        let task = match home.queue.claim(&worker, settings.lease_seconds, now) {
-            Ok(Some(task)) => task,
-            Ok(None) => break,
-            Err(e) => {
-                tracing::warn!("the task queue could not be read: {e}");
-                break;
-            }
-        };
-        home.guard.audit(
-            "claim",
-            now,
-            json!({"task": id(&task), "title": text(&task, "title"), "attempt": task.get("attempts")}),
-        );
-        claimed.push((task, worker));
+}
+
+/// Take a task to run, the most urgent one or `wanted`, unless nothing new may start now.
+fn claim(ctx: &LoopContext, wanted: Option<&str>) -> Option<(Task, String)> {
+    let (home, now) = (&ctx.home, ctx.now());
+    if ctx.shutdown.is_cancelled() {
+        return None;
     }
-    let limit = tokio::sync::Semaphore::new(settings.max_concurrent.max(1));
-    let runs = claimed.into_iter().map(|(task, worker)| {
-        let limit = &limit;
-        async move {
-            let _permit = limit.acquire().await;
-            run_task(ctx, task, &worker).await
-        }
+    if let Some(reason) = home.guard.blocked(now) {
+        tracing::info!("autonomous loop not claiming work: {reason}");
+        return None;
+    }
+    let (worker, seconds) = (worker_id(), ctx.settings.lease_seconds);
+    let claimed = match wanted {
+        Some(task) => home.queue.claim_one(task, &worker, seconds, now),
+        None => home.queue.claim(&worker, seconds, now),
+    };
+    let task = claimed.inspect_err(|e| tracing::warn!("no task was claimed: {e}")).ok()??;
+    home.guard.audit(
+        "claim",
+        now,
+        json!({"task": id(&task), "title": text(&task, "title"), "attempt": task.get("attempts")}),
+    );
+    Some((task, worker))
+}
+
+/// One round: discover work, tell the operator what waits, then run up to
+/// `autonomy.max_tasks_per_tick` tasks, and wait for them. Safe to run from several processes at
+/// once: each task is claimed under a lock with a lease, when its turn comes. `force` runs even
+/// with `autonomy.enabled` off (`clite-rust tasks tick`).
+pub async fn autonomy_tick(ctx: &LoopContext, force: bool) -> Vec<Value> {
+    let settings = &ctx.settings;
+    if !force && !settings.enabled {
+        return Vec::new();
+    }
+    look_around(ctx).await;
+    let next = ctx.home.queue.next(settings.max_tasks_per_tick, ctx.now()).unwrap_or_else(|e| {
+        tracing::warn!("the task queue could not be read: {e}");
+        Vec::new()
     });
-    futures::future::join_all(runs).await
+    let runs = next.iter().enumerate().map(|(turn, wanted)| async move {
+        let (task, worker) = claim(ctx, Some(wanted))?;
+        Some((turn, run_task(ctx, task, &worker).await))
+    });
+    let ended = futures::stream::iter(runs).buffer_unordered(settings.max_concurrent.max(1));
+    let mut outcomes: Vec<(usize, Value)> = ended.filter_map(std::future::ready).collect().await;
+    outcomes.sort_by_key(|(turn, _)| *turn);
+    outcomes.into_iter().map(|(_, outcome)| outcome).collect()
 }
 
 /// The background loop of a long-running process (the gateway, `clite-rust tasks daemon`):
-/// one tick every `autonomy.interval_seconds`, with the config read again each time.
+/// one tick every `autonomy.interval_seconds`, with the config read again each time. Tasks run
+/// beside it, so that one that takes hours holds up neither the others nor the reminders.
 pub struct AutonomyLoop {
     pub paths: Paths,
     pub runner: Arc<dyn JobRunner>,
     pub deliver: Option<Arc<dyn Deliverer>>,
+}
+
+/// The tasks that run now.
+type Runs = JoinSet<Value>;
+
+fn report(ended: Result<Value, JoinError>) {
+    match ended {
+        Ok(o) => tracing::info!(
+            "task {}: {}",
+            o["task_id"].as_str().unwrap_or("?"),
+            o["status"].as_str().unwrap_or("?")
+        ),
+        Err(e) => tracing::error!("a task's run broke off: {e}"),
+    }
 }
 
 impl AutonomyLoop {
@@ -798,68 +899,97 @@ impl AutonomyLoop {
         AutonomyLoop { paths, runner, deliver }
     }
 
-    fn context(&self, stop: &CancellationToken) -> (LoopContext, Duration) {
-        let config = Config::load(&self.paths.config_file()).unwrap_or_default();
+    /// What a tick works with now, and how long until the next.
+    pub fn context(&self, stop: &CancellationToken) -> anyhow::Result<(LoopContext, Duration)> {
+        let config = Config::load(&self.paths.config_file())?;
         let channels = Channels::for_home(&self.paths, &config);
         let deliver = crate::channels::resilient(self.deliver.clone(), channels.clone());
         let mut ctx = LoopContext::for_home(&self.paths, &config, self.runner.clone(), deliver);
         ctx.shutdown = stop.clone();
         ctx.channels = Some(channels);
         let interval = config.get_f64("autonomy.interval_seconds").filter(|s| *s > 0.0).unwrap_or(120.0);
-        (ctx, clite_core::seconds(interval.max(5.0)))
+        Ok((ctx, clite_core::seconds(interval.max(5.0))))
     }
 
-    /// One tick with the current config and clock.
-    pub async fn tick_once(&self, stop: &CancellationToken, force: bool) -> Vec<Value> {
-        let (ctx, _) = self.context(stop);
-        autonomy_tick(&ctx, force).await
-    }
-
-    /// Tick until `stop` is cancelled. Running tasks are interrupted and handed back to the
-    /// queue, unpunished.
+    /// Tick until `stop` is cancelled. Running tasks are interrupted then, and handed back to the
+    /// queue, unpunished, before this returns.
     pub async fn run(self, stop: CancellationToken) {
         // A file dropped in the inbox is picked up at once, not at the next tick.
         let mut signals = clite_core::signals::subscribe();
-        loop {
-            if stop.is_cancelled() {
-                return;
-            }
-            let (ctx, interval) = self.context(&stop);
-            if let Some(channels) = &ctx.channels {
-                channels.beat("autonomy", interval.as_secs_f64(), crate::now());
-            }
-            for o in autonomy_tick(&ctx, false).await {
-                tracing::info!(
-                    "task {}: {}",
-                    o["task_id"].as_str().unwrap_or("?"),
-                    o["status"].as_str().unwrap_or("?")
-                );
-            }
-            let sleep = tokio::time::sleep(interval);
-            tokio::pin!(sleep);
-            loop {
-                tokio::select! {
-                    _ = stop.cancelled() => return,
-                    _ = &mut sleep => break,
-                    received = signals.recv() => match received {
-                        Ok(signal) if signal.kind == clite_core::signals::SignalKind::Inbox => {
-                            // Let the writer finish the file before it is read.
-                            tokio::time::sleep(Duration::from_secs(2)).await;
-                            break;
-                        }
-                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            (&mut sleep).await;
-                            break;
-                        }
-                    },
+        let mut runs = Runs::new();
+        while !stop.is_cancelled() {
+            let interval = match self.context(&stop) {
+                Ok((ctx, interval)) => {
+                    let channels = ctx.channels.clone();
+                    let tick = start_tasks(&ctx, &mut runs);
+                    match channels {
+                        Some(channels) => channels.beating("autonomy", interval, tick).await,
+                        None => tick.await,
+                    }
+                    interval
                 }
-            }
+                Err(e) => {
+                    // Not with the defaults: they are not what the user chose for unattended work.
+                    tracing::warn!("no autonomous work while the config cannot be read: {e:#}");
+                    Duration::from_secs(60)
+                }
+            };
+            rest(interval, &stop, &mut signals, &mut runs).await;
+        }
+        while let Some(ended) = runs.join_next().await {
+            report(ended);
         }
     }
 
     pub fn spawn(self, stop: CancellationToken) -> tokio::task::JoinHandle<()> {
         tokio::spawn(self.run(stop))
+    }
+}
+
+/// One tick: look around, then start as many tasks as there is room for.
+async fn start_tasks(ctx: &LoopContext, runs: &mut Runs) {
+    if !ctx.settings.enabled {
+        return;
+    }
+    look_around(ctx).await;
+    while let Some(ended) = runs.try_join_next() {
+        report(ended);
+    }
+    for _ in 0..ctx.settings.max_tasks_per_tick {
+        if runs.len() >= ctx.settings.max_concurrent.max(1) {
+            break;
+        }
+        let Some((task, worker)) = claim(ctx, None) else { break };
+        let ctx = ctx.clone();
+        runs.spawn(async move { run_task(&ctx, task, &worker).await });
+    }
+}
+
+/// Wait for the next tick: `interval`, less when a file arrives in the inbox.
+async fn rest(
+    interval: Duration,
+    stop: &CancellationToken,
+    signals: &mut broadcast::Receiver<clite_core::signals::Signal>,
+    runs: &mut Runs,
+) {
+    let until = tokio::time::sleep(interval);
+    tokio::pin!(until);
+    let mut listening = true;
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = &mut until => return,
+            Some(ended) = runs.join_next() => report(ended),
+            heard = signals.recv(), if listening => match heard {
+                Ok(signal) if signal.kind == SignalKind::Inbox => {
+                    // Let the writer finish the file before it is read.
+                    let _ = stop.run_until_cancelled(tokio::time::sleep(Duration::from_secs(2))).await;
+                    return;
+                }
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => listening = false,
+            },
+        }
     }
 }
 

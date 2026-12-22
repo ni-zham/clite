@@ -10,17 +10,20 @@
 //!   removed or edited line shows (`verify_audit`). The hashes are computed exactly as the
 //!   Python build computes them, so one log can be written by both.
 
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 
 use clite_core::Config;
+use clite_core::io::{read_json, read_tail};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::write_json;
+use crate::{items, keep_last, list_mut, object_mut, try_change};
 
 pub const KEEP_DAYS: usize = 14;
 pub const RECENT_RUNS: usize = 50;
+/// Guards the stop switch, the ledger and the audit log.
+const LOCK: &str = ".guard.lock";
 const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 /// (level, fraction of the daily budget from which it applies), mildest first.
 pub const BUDGET_LEVELS: &[(&str, f64)] =
@@ -78,6 +81,23 @@ fn digest(previous: &str, record: &Value) -> String {
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The last whole line of the log at `path`, and what follows it: a line without its end.
+fn end_of(path: &Path) -> std::io::Result<(String, Vec<u8>)> {
+    let mut most = 64 * 1024;
+    loop {
+        let (tail, all) = read_tail(path, most)?;
+        let end = tail.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
+        let whole = String::from_utf8_lossy(&tail[..end]);
+        let whole = whole.trim_end();
+        let line = whole.rsplit('\n').next().unwrap_or("");
+        // The start of the line is only known to be here when something comes before it.
+        if all || line.len() < whole.len() {
+            return Ok((line.to_string(), tail[end..].to_vec()));
+        }
+        most *= 8;
+    }
+}
+
 fn day(ts: f64) -> String {
     chrono::DateTime::from_timestamp(ts as i64, 0)
         .unwrap_or_default()
@@ -125,7 +145,7 @@ impl Guard {
     }
 
     fn lock(&self) -> std::io::Result<clite_core::FileLock> {
-        clite_core::FileLock::acquire(&self.directory.join(".guard.lock"))
+        clite_core::FileLock::acquire(&self.directory.join(LOCK))
     }
     fn stop_path(&self) -> PathBuf {
         self.directory.join("STOP")
@@ -139,64 +159,59 @@ impl Guard {
 
     // ── stop switch ──────────────────────────────────────────────────────────────────────
 
-    /// The stop record when unattended work is stopped.
+    /// The stop record when unattended work is stopped; it also is when that cannot be told.
     pub fn stopped(&self) -> Option<Value> {
-        if !self.stop_path().exists() {
+        let path = self.stop_path();
+        if !path.try_exists().unwrap_or(true) {
             return None;
         }
-        let data: Value = std::fs::read_to_string(self.stop_path())
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or(Value::Null);
-        Some(if data.as_object().is_some_and(|m| !m.is_empty()) {
-            data
-        } else {
-            json!({"reason": "stopped", "at": null, "by": "?"})
-        })
+        // A `STOP` that somebody made by hand is as good as one of ours.
+        let record = read_json::<Map<String, Value>>(&path).ok().flatten().filter(|r| !r.is_empty());
+        Some(record.map_or_else(|| json!({"reason": "stopped", "at": null, "by": "?"}), Value::Object))
     }
 
+    /// Stop unattended work. This has to succeed when little else does: without the lock when that
+    /// cannot be had, and with an empty file when there is no room for a record.
     pub fn engage(&self, reason: &str, by: &str, now: f64) -> Value {
         let record = json!({"reason": reason, "at": now, "by": by});
-        if let Ok(_lock) = self.lock() {
-            let _ = write_json(&self.stop_path(), &record);
+        {
+            let _lock = self.lock(); // so that a release under way does not take this one with it
+            let path = self.stop_path();
+            let written =
+                crate::write_json(&path, &record).or_else(|_| std::fs::File::create(&path).map(drop));
+            if let Err(e) = written {
+                tracing::error!("unattended work is NOT stopped, {} was not written: {e}", path.display());
+            }
         }
         self.audit("stop", now, json!({"reason": reason, "by": by}));
         tracing::warn!("unattended work stopped by {by}: {reason}");
         record
     }
 
+    /// Let unattended work go on; `false` when it was not stopped, or still is. The failures and
+    /// refusals that tripped it have been seen, and do not count again.
     pub fn release(&self, by: &str, now: f64) -> bool {
         {
             let Ok(_lock) = self.lock() else { return false };
-            if !self.stop_path().exists() || std::fs::remove_file(self.stop_path()).is_err() {
+            if let Err(e) = std::fs::remove_file(self.stop_path()) {
+                if e.kind() != ErrorKind::NotFound {
+                    tracing::error!("{} was not removed: {e}", self.stop_path().display());
+                }
                 return false;
             }
         }
+        try_change(&self.ledger_path(), LOCK, |ledger: &mut Map<String, Value>| ledger.remove("recent"));
         self.audit("start", now, json!({"by": by}));
         true
     }
 
     // ── budgets ──────────────────────────────────────────────────────────────────────────
 
-    fn ledger(&self) -> Value {
-        let mut data: Value = std::fs::read_to_string(self.ledger_path())
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}));
-        if !data["days"].is_object() {
-            data["days"] = json!({});
-        }
-        if !data["recent"].is_array() {
-            data["recent"] = json!([]);
-        }
-        data
-    }
-
     /// Today's totals: tokens, cost_usd, runs, failures, denied.
     pub fn today(&self, now: f64) -> Value {
         let mut base = json!({"tokens": 0, "cost_usd": 0.0, "runs": 0, "failures": 0, "denied": 0});
-        if let Some(entry) = self.ledger()["days"].get(day(now)).and_then(Value::as_object) {
+        let ledger: Map<String, Value> = crate::load(&self.ledger_path());
+        if let Some(entry) = ledger.get("days").and_then(|d| d.get(day(now))).and_then(Value::as_object) {
             for (k, v) in entry {
                 base[k] = v.clone();
             }
@@ -230,6 +245,12 @@ impl Guard {
         if let Some(state) = crate::channels::degraded(&self.directory) {
             let reason = state.get("reason").and_then(Value::as_str).unwrap_or("");
             return Some(format!("degraded: the operator cannot be reached ({reason})"));
+        }
+        if (self.limits.max_tokens_per_day > 0 || self.limits.max_cost_per_day > 0.0)
+            && let Err(e) = read_json::<Value>(&self.ledger_path())
+            && e.kind() != ErrorKind::InvalidData
+        {
+            return Some(format!("the daily budget cannot be checked: {e}"));
         }
         if at_least(self.budget_level(now), "finishing") {
             return Some(format!(
@@ -265,34 +286,29 @@ impl Guard {
     ) -> Option<String> {
         let failed =
             !matches!(status, "done" | "ok" | "escalated" | "stale" | "planned" | "stopped" | "climbing");
-        let (recent, spent) = {
-            let Ok(_lock) = self.lock() else { return None };
-            let mut data = self.ledger();
-            let key = day(now);
-            let days = data["days"].as_object_mut().unwrap();
-            let entry = days.entry(key).or_insert_with(
-                || json!({"tokens": 0, "cost_usd": 0.0, "runs": 0, "failures": 0, "denied": 0}),
-            );
-            let add = |e: &mut Value, k: &str, n: u64| e[k] = json!(e[k].as_u64().unwrap_or(0) + n);
-            add(entry, "tokens", tokens);
-            add(entry, "runs", 1);
-            add(entry, "failures", u64::from(failed));
-            add(entry, "denied", denied);
-            let cost = ((entry["cost_usd"].as_f64().unwrap_or(0.0) + cost_usd) * 1e6).round() / 1e6;
-            entry["cost_usd"] = json!(cost);
-            let mut keys: Vec<String> = days.keys().cloned().collect();
-            keys.sort();
-            for old in keys.iter().take(keys.len().saturating_sub(KEEP_DAYS)) {
+        let accounted = try_change(&self.ledger_path(), LOCK, |ledger: &mut Map<String, Value>| {
+            let days = object_mut(ledger, "days");
+            let entry = object_mut(days, &day(now));
+            for (what, n) in
+                [("tokens", tokens), ("runs", 1), ("failures", u64::from(failed)), ("denied", denied)]
+            {
+                let before = entry.get(what).and_then(Value::as_u64).unwrap_or(0);
+                entry.insert(what.into(), json!(before + n));
+            }
+            let before = entry.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
+            let cost = ((before + cost_usd) * 1e6).round() / 1e6;
+            entry.insert("cost_usd".into(), json!(cost));
+            let mut dates: Vec<String> = days.keys().cloned().collect();
+            dates.sort();
+            for old in dates.iter().take(dates.len().saturating_sub(KEEP_DAYS)) {
                 days.remove(old);
             }
-            let recent = data["recent"].as_array_mut().unwrap();
+            let recent = list_mut(ledger, "recent");
             recent.push(json!({"at": now, "task": task_id, "failed": failed, "denied": denied}));
-            let excess = recent.len().saturating_sub(RECENT_RUNS);
-            recent.drain(..excess);
-            let snapshot = recent.clone();
-            let _ = write_json(&self.ledger_path(), &data);
-            (snapshot, cost)
-        };
+            keep_last(recent, RECENT_RUNS);
+            (items(ledger, "recent").to_vec(), cost)
+        });
+        let (recent, spent) = accounted.unwrap_or_default();
         self.audit(
             "run",
             now,
@@ -324,16 +340,6 @@ impl Guard {
 
     // ── audit log ────────────────────────────────────────────────────────────────────────
 
-    fn last_hash(&self) -> String {
-        let Ok(text) = std::fs::read_to_string(self.audit_path()) else { return GENESIS.into() };
-        text.lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .and_then(|l| serde_json::from_str::<Value>(l).ok())
-            .and_then(|v| v.get("hash").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_else(|| GENESIS.into())
-    }
-
     /// Append one event, chained to the previous line by hash. Never fails the caller.
     pub fn audit(&self, event: &str, now: f64, data: Value) {
         let mut record = Map::new();
@@ -342,20 +348,40 @@ impl Guard {
         if let Value::Object(extra) = data {
             record.extend(extra);
         }
-        let Ok(_lock) = self.lock() else { return };
-        let previous = self.last_hash();
+        if let Err(e) = self.lock().and_then(|_lock| self.append(record)) {
+            tracing::warn!("could not write the autonomy audit log: {e}");
+        }
+    }
+
+    fn append(&self, mut record: Map<String, Value>) -> std::io::Result<()> {
+        let path = self.audit_path();
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        let (mut last, rest) = end_of(&path)?;
+        let mut line = String::new();
+        match String::from_utf8(rest) {
+            Ok(rest) if rest.is_empty() => {}
+            Ok(rest) if serde_json::from_str::<Value>(&rest).is_ok() => {
+                last = rest; // only its end is missing
+                line.push('\n');
+            }
+            rest => {
+                // What a crash or a full disk cut short. With the next line behind it, neither
+                // could be read, and the log would never verify again.
+                let cut = rest.map_or_else(|e| e.into_bytes().len(), |rest| rest.len()) as u64;
+                tracing::warn!("the last line of {} was cut short; it is taken off", path.display());
+                std::fs::OpenOptions::new().write(true).open(&path)?.set_len(log.metadata()?.len() - cut)?;
+            }
+        }
+        let previous = serde_json::from_str::<Value>(&last)
+            .ok()
+            .and_then(|v| v.get("hash").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| GENESIS.into());
         let hash = digest(&previous, &Value::Object(record.clone()));
         record.insert("prev".into(), json!(previous));
         record.insert("hash".into(), json!(hash));
-        let line = py_json(&Value::Object(record), false);
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.audit_path())
-            .and_then(|mut f| writeln!(f, "{line}"));
-        if let Err(e) = written {
-            tracing::warn!("could not write the autonomy audit log: {e}");
-        }
+        line.push_str(&py_json(&Value::Object(record), false));
+        line.push('\n');
+        log.write_all(line.as_bytes()) // in one piece
     }
 
     /// `(intact, events, problem)`: re-derive every hash from the start of the log.
@@ -453,6 +479,88 @@ mod tests {
         assert!(g.blocked(now).unwrap().starts_with("stopped: 3 task runs"));
         assert!(g.release("cli", now));
         assert!(g.stopped().is_none());
+        // A person has looked at those failures: one more is not the sixth in a row.
+        assert_eq!(g.record_run("t6", "failed", 0, 0.0, now), None);
+        assert!(g.stopped().is_none());
+        assert!(!g.release("cli", now), "it was not stopped");
         assert!(g.verify_audit().0);
+    }
+
+    #[test]
+    fn refusals_that_were_seen_do_not_stop_the_loop_again() {
+        let (_d, g) = guard(Limits { tripwire_failures: 5, tripwire_denials: 3, ..Limits::default() });
+        assert!(g.record_run_denied("t1", "done", 0, 0.0, 3, 100.0).is_some());
+        assert!(g.release("cli", 200.0));
+        assert_eq!(g.record_run_denied("t2", "done", 0, 0.0, 1, 300.0), None);
+        assert!(g.stopped().is_none());
+    }
+
+    #[test]
+    fn a_line_cut_short_does_not_spoil_the_log() {
+        let (_d, g) = guard(Limits::default());
+        g.audit("one", 1.0, json!({}));
+        g.audit("two", 2.0, json!({}));
+        // A crash in the middle of the third.
+        let mut text = std::fs::read_to_string(g.audit_path()).unwrap();
+        text.push_str("{\"at\": 3.0, \"event\": \"th");
+        std::fs::write(g.audit_path(), &text).unwrap();
+        g.audit("four", 4.0, json!({}));
+        assert_eq!(g.verify_audit(), (true, 3, String::new()));
+        // Only the newline is missing, as an editor may leave it: nothing is lost.
+        let text = std::fs::read_to_string(g.audit_path()).unwrap();
+        std::fs::write(g.audit_path(), text.trim_end()).unwrap();
+        g.audit("five", 5.0, json!({}));
+        assert_eq!(g.verify_audit(), (true, 4, String::new()));
+    }
+
+    #[test]
+    fn the_end_of_a_long_log_is_found_without_reading_it_all() {
+        let (_d, g) = guard(Limits::default());
+        g.audit("long", 1.0, json!({"text": "x".repeat(70_000)}));
+        g.audit("next", 2.0, json!({}));
+        g.audit("last", 3.0, json!({}));
+        assert_eq!(g.verify_audit(), (true, 3, String::new()));
+        std::fs::write(g.audit_path(), "\n\n").unwrap();
+        assert_eq!(end_of(&g.audit_path()).unwrap(), (String::new(), Vec::new()));
+    }
+
+    #[test]
+    fn many_writers_keep_one_chain_and_one_ledger() {
+        let (_d, g) = guard(Limits { tripwire_failures: 1000, ..Limits::default() });
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let g = g.clone();
+                scope.spawn(move || {
+                    for run in 0..10 {
+                        g.record_run(&format!("t{worker}-{run}"), "done", 10, 0.01, 1000.0);
+                    }
+                });
+            }
+        });
+        let today = g.today(1000.0);
+        assert_eq!((today["runs"].as_u64(), today["tokens"].as_u64()), (Some(40), Some(400)));
+        assert_eq!(g.verify_audit(), (true, 40, String::new()));
+    }
+
+    #[test]
+    fn the_stop_switch_holds_when_little_else_does() {
+        let (_d, g) = guard(Limits { max_tokens_per_day: 10, ..Limits::default() });
+        // Made by hand, and empty.
+        std::fs::write(g.stop_path(), "").unwrap();
+        assert_eq!(g.stopped().unwrap()["reason"], "stopped");
+        std::fs::remove_file(g.stop_path()).unwrap();
+        // The lock cannot be had: it is stopped all the same.
+        let _ = std::fs::remove_file(g.directory.join(LOCK));
+        std::fs::create_dir(g.directory.join(LOCK)).unwrap();
+        g.engage("the operator said so", "op", 1.0);
+        assert_eq!(g.stopped().unwrap()["reason"], "the operator said so");
+        assert!(!g.release("op", 2.0), "not without the lock");
+        assert!(g.stopped().is_some());
+        std::fs::remove_dir(g.directory.join(LOCK)).unwrap();
+        assert!(g.release("op", 3.0));
+        // A budget that cannot be checked is not one that was not spent.
+        let _ = std::fs::remove_file(g.ledger_path());
+        std::fs::create_dir(g.ledger_path()).unwrap();
+        assert!(g.blocked(4.0).unwrap().contains("cannot be checked"));
     }
 }

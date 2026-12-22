@@ -19,8 +19,10 @@
 //! degraded state, is reported through the fallback channels, because the chat is exactly
 //! what may be dead.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use clite_core::Paths;
@@ -29,11 +31,15 @@ use serde_json::{Map, Value, json};
 
 use crate::guard::Guard;
 use crate::scheduler::Deliverer;
+use crate::{load, try_change};
 
 pub const CHANNEL_FAILURES: u64 = 3;
 pub const OUTBOX_MAX_BYTES: u64 = 5_000_000;
 pub const PROBE_SECONDS: f64 = 900.0;
 pub const ALERT_REPEAT_SECONDS: f64 = 3600.0;
+/// A tick that takes longer than this has stalled.
+const LONG_TICK: Duration = Duration::from_secs(1800);
+const LOCK: &str = ".channels.lock";
 
 /// Posts to a fallback channel; answers the HTTP status.
 #[async_trait]
@@ -57,10 +63,8 @@ impl Poster for HttpPoster {
         body: Vec<u8>,
         headers: Vec<(&'static str, String)>,
     ) -> Result<u16, String> {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client =
+            reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
         let mut request = client.post(url).body(body);
         for (name, value) in headers {
             request = request.header(name, value);
@@ -116,11 +120,6 @@ impl Channels {
         self.directory.join("channel.json")
     }
 
-    fn lock(&self) -> Option<clite_core::FileLock> {
-        let _ = std::fs::create_dir_all(&self.directory);
-        clite_core::FileLock::acquire(&self.directory.join(".channels.lock")).ok()
-    }
-
     // ── fallback channels ────────────────────────────────────────────────────────────────
 
     /// Write `text` to the local outbox, and when `urgent` also post it to every fallback
@@ -157,9 +156,9 @@ impl Channels {
         use std::io::Write;
         let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         let path = self.outbox_path();
-        let Some(_lock) = self.lock() else {
-            tracing::warn!("could not lock the outbox");
-            return;
+        let _lock = match clite_core::FileLock::acquire(&self.directory.join(LOCK)) {
+            Ok(lock) => lock,
+            Err(e) => return tracing::warn!("could not lock the outbox: {e}"),
         };
         if std::fs::metadata(&path).map(|m| m.len() > self.outbox_max_bytes).unwrap_or(false) {
             let _ = std::fs::rename(&path, path.with_file_name("outbox.log.1"));
@@ -177,7 +176,7 @@ impl Channels {
     // ── health of the main channel ───────────────────────────────────────────────────────
 
     pub fn health(&self) -> Map<String, Value> {
-        read_object(&self.health_path())
+        load(&self.health_path())
     }
 
     /// The degraded state (since when, why), or `None` while the operator can be reached.
@@ -187,30 +186,27 @@ impl Channels {
 
     async fn record(&self, ok: bool, error: &str, now: f64) {
         let error = clip_chars(error, 300);
-        let (was_degraded, became) = {
-            let Some(_lock) = self.lock() else { return };
-            let mut state = self.health();
+        let noted = try_change(&self.health_path(), LOCK, |state: &mut Map<String, Value>| {
             let was = state.get("degraded_since").is_some_and(|v| !v.is_null());
-            let mut became = false;
             if ok {
                 state.insert("failures".into(), json!(0));
                 state.insert("last_ok".into(), json!(now));
                 state.remove("degraded_since");
                 state.remove("reason");
-            } else {
-                let failures = state.get("failures").and_then(Value::as_u64).unwrap_or(0) + 1;
-                state.insert("failures".into(), json!(failures));
-                state.insert("last_error".into(), json!(error));
-                state.insert("last_failure".into(), json!(now));
-                if failures >= CHANNEL_FAILURES && !was {
-                    state.insert("degraded_since".into(), json!(now));
-                    state.insert("reason".into(), json!(error));
-                    became = true;
-                }
+                return (was, false);
             }
-            write_object(&self.health_path(), &state);
-            (was, became)
-        };
+            let failures = state.get("failures").and_then(Value::as_u64).unwrap_or(0) + 1;
+            state.insert("failures".into(), json!(failures));
+            state.insert("last_error".into(), json!(error));
+            state.insert("last_failure".into(), json!(now));
+            let becomes = failures >= CHANNEL_FAILURES && !was;
+            if becomes {
+                state.insert("degraded_since".into(), json!(now));
+                state.insert("reason".into(), json!(error));
+            }
+            (was, becomes)
+        });
+        let Some((was_degraded, became)) = noted else { return };
         let guard = Guard::new(&self.directory, Default::default());
         if ok && was_degraded {
             guard.audit("channel_recovered", now, json!({}));
@@ -240,18 +236,22 @@ impl Channels {
         let (Some(state), Some(deliver)) = (self.degraded(), deliver) else {
             return false;
         };
-        let last = |s: &Map<String, Value>| s.get("last_probe").and_then(Value::as_f64).unwrap_or(0.0);
-        if now - last(&state) < PROBE_SECONDS {
+        let due = |s: &Map<String, Value>| {
+            now - s.get("last_probe").and_then(Value::as_f64).unwrap_or(0.0) >= PROBE_SECONDS
+        };
+        if !due(&state) {
             return false;
         }
-        {
-            let Some(_lock) = self.lock() else { return false };
-            let mut fresh = self.health();
-            if now - last(&fresh) < PROBE_SECONDS {
-                return false; // another process probed meanwhile
+        // Looked at again under the lock: of several processes one probes.
+        let ours = try_change(&self.health_path(), LOCK, |state: &mut Map<String, Value>| {
+            let due = due(state);
+            if due {
+                state.insert("last_probe".into(), json!(now));
             }
-            fresh.insert("last_probe".into(), json!(now));
-            write_object(&self.health_path(), &fresh);
+            due
+        });
+        if ours != Some(true) {
+            return false;
         }
         let job = json!({"id": "probe", "name": "C-lite is back", "deliver": self.operator});
         let text =
@@ -270,15 +270,30 @@ impl Channels {
 
     /// A scheduler ticked. `interval` is how often it should, in seconds.
     pub fn beat(&self, component: &str, interval: f64, now: f64) {
-        let Some(_lock) = self.lock() else { return };
-        let mut data = read_object(&self.heartbeat_path());
-        data.insert(component.to_string(), json!({"at": now, "interval": interval}));
-        write_object(&self.heartbeat_path(), &data);
+        try_change(&self.heartbeat_path(), LOCK, |beats: &mut Map<String, Value>| {
+            beats.insert(component.to_string(), json!({"at": now, "interval": interval}));
+        });
+    }
+
+    /// Do the `work` of one tick, with the heartbeat going on for as long as a tick may take: a
+    /// night of ideas takes longer than the watchdog waits.
+    pub async fn beating<T>(&self, component: &str, interval: Duration, work: impl Future<Output = T>) -> T {
+        let began = Instant::now();
+        tokio::pin!(work);
+        loop {
+            if began.elapsed() < LONG_TICK {
+                self.beat(component, interval.as_secs_f64(), crate::now());
+            }
+            tokio::select! {
+                done = &mut work => return done,
+                _ = tokio::time::sleep(interval) => {}
+            }
+        }
     }
 
     /// The last heartbeat of each scheduler that ever ticked on this machine.
     pub fn beats(&self) -> Map<String, Value> {
-        read_object(&self.heartbeat_path())
+        load(&self.heartbeat_path())
     }
 
     /// Schedulers whose last tick is older than twice their interval (at least 5 minutes).
@@ -328,11 +343,9 @@ impl Channels {
             problems.push(format!("degraded since {}: {reason}", local_minute(since)));
         }
         let path = self.directory.join("watchdog.json");
-        let mut messages = Vec::new();
-        {
-            let Some(_lock) = self.lock() else { return problems };
-            let mut alerts: Map<String, Value> =
-                read_object(&path).into_iter().filter(|(_, at)| at.is_number()).collect();
+        let news = try_change(&path, LOCK, |alerts: &mut Map<String, Value>| {
+            let mut messages = Vec::new();
+            alerts.retain(|_, at| at.is_number());
             for problem in &problems {
                 let key = problem.split(" (").next().unwrap_or("").split(':').next().unwrap_or("");
                 let last = alerts.get(key).and_then(Value::as_f64).unwrap_or(0.0);
@@ -350,9 +363,10 @@ impl Channels {
                 messages.push(format!("Cleared: {key}"));
                 alerts.remove(&key);
             }
-            write_object(&path, &alerts);
-        }
-        for message in messages {
+            messages
+        });
+        // When it cannot be noted what was said, saying it again is better than saying nothing.
+        for message in news.unwrap_or_else(|| problems.iter().map(|p| format!("Problem: {p}")).collect()) {
             self.send_fallback("C-lite watchdog", &message, true).await;
         }
         problems
@@ -362,7 +376,7 @@ impl Channels {
 /// The degraded state kept in `directory` (the autonomy directory), if any. The guard reads
 /// it so that a degraded C-lite claims no new work.
 pub fn degraded(directory: &Path) -> Option<Map<String, Value>> {
-    let state = read_object(&directory.join("channel.json"));
+    let state: Map<String, Value> = load(&directory.join("channel.json"));
     state.get("degraded_since").is_some_and(|v| !v.is_null()).then_some(state)
 }
 
@@ -382,7 +396,8 @@ impl Deliverer for Resilient {
         // Only the operator's chat decides "degraded": a cron job's own destination failing
         // (a stale group, a typo) says nothing about whether the operator can be reached.
         let operator = &self.channels.operator;
-        let counts = !operator.is_empty() && job.get("deliver").and_then(Value::as_str) == Some(operator);
+        let counts = crate::settings::is_chat(operator)
+            && job.get("deliver").and_then(Value::as_str) == Some(operator);
         let result = self.inner.deliver(job, text).await;
         if counts {
             match &result {
@@ -427,21 +442,6 @@ fn local_minute(at: f64) -> String {
     chrono::DateTime::from_timestamp(at as i64, 0)
         .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_default()
-}
-
-fn read_object(path: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
-}
-
-fn write_object(path: &Path, value: &Map<String, Value>) {
-    let data = serde_json::to_vec_pretty(value).unwrap_or_default();
-    if let Err(e) = clite_core::io::atomic_write(path, &data) {
-        tracing::warn!("could not write {}: {e}", path.display());
-    }
 }
 
 #[cfg(test)]
@@ -588,6 +588,38 @@ mod tests {
         let (_dir, channels, posted) = world();
         fail(&wrap(&channels, Arc::new(Dead)), "discord:old-room", 5).await;
         assert!(channels.degraded().is_none() && posted.urls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_long_tick_keeps_its_heartbeat() {
+        let (_dir, channels, _posted) = world();
+        let at = || channels.beats()["autonomy"]["at"].as_f64().unwrap();
+        let work = async {
+            let first = at();
+            for _ in 0..200 {
+                if at() > first {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            false
+        };
+        assert!(channels.beating("autonomy", Duration::from_millis(5), work).await);
+        assert_eq!(channels.beats()["autonomy"]["interval"], 0.005);
+    }
+
+    #[tokio::test]
+    async fn processes_that_probe_at_once_send_one_message() {
+        let (_dir, channels, _posted) = world();
+        fail(&wrap(&channels, Arc::new(Dead)), "telegram:7", 3).await;
+        let probes = (0..4).map(|_| channels.clone()).map(|c| async move {
+            // Not through `resilient`: the state stays degraded, and all four get to the claim.
+            let counted = Arc::new(Alive::default());
+            let deliver: Arc<dyn Deliverer> = counted.clone();
+            c.probe(Some(&deliver), NOW).await;
+            counted.0.lock().unwrap().len()
+        });
+        assert_eq!(futures::future::join_all(probes).await.into_iter().sum::<usize>(), 1);
     }
 
     #[tokio::test]

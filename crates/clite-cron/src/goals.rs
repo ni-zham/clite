@@ -28,13 +28,13 @@ use serde_json::{Map, Value, json};
 
 use crate::guard::Guard;
 use crate::tasks::{NewTask, OPEN_STATES, Task, TaskQueue};
-use crate::write_json;
 
 pub const ACTIVE: &str = "active";
 pub const PAUSED: &str = "paused";
 pub const DONE: &str = "done";
 pub const MIN_EVERY_HOURS: f64 = 1.0;
 pub const MAX_PROGRESS: usize = 20;
+const LOCK: &str = ".goals.lock";
 
 static PROGRESS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^\s*PROGRESS\s*:\s*(.+?)\s*$").unwrap());
 static DONE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^\s*GOAL_DONE\s*:\s*(.+?)\s*$").unwrap());
@@ -161,14 +161,7 @@ impl GoalStore {
     }
 
     fn raw(&self) -> Vec<Value> {
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(Value::is_object)
-            .collect()
+        crate::load(&self.path)
     }
 
     /// Every goal, or those with `status`.
@@ -200,18 +193,16 @@ impl GoalStore {
         serde_json::from_value(raw[i].clone()).ok()
     }
 
-    /// Read, change and write the list under the lock.
+    /// Read, change and write the list under the lock. A change that fails leaves it as it was.
     fn with_locked<R>(
         &self,
         f: impl FnOnce(&mut Vec<Value>) -> Result<R, GoalError>,
     ) -> Result<R, GoalError> {
-        let _lock = clite_core::FileLock::acquire(&self.directory.join(".goals.lock"))
-            .map_err(|e| GoalError(format!("cannot lock the goal list: {e}")))?;
-        let mut goals = self.raw();
-        let result = f(&mut goals)?;
-        write_json(&self.path, &Value::Array(goals))
-            .map_err(|e| GoalError(format!("cannot save goals: {e}")))?;
-        Ok(result)
+        crate::change(&self.path, LOCK, |goals: &mut Vec<Value>| {
+            let before = goals.clone();
+            f(goals).inspect_err(|_| *goals = before)
+        })
+        .map_err(|e| GoalError(e.to_string()))?
     }
 
     fn decision(&self, event: &str, goal: &Goal, by: &str, now: f64, text: Option<&str>) {

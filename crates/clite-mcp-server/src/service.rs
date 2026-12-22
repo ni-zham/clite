@@ -64,7 +64,7 @@ impl WorkerCommand {
     /// This executable with `mcp worker`.
     pub fn current_exe() -> std::io::Result<Self> {
         Ok(WorkerCommand {
-            program: std::env::current_exe()?,
+            program: clite_core::process::own_program()?,
             args: vec!["mcp".into(), "worker".into()],
             env: Vec::new(),
         })

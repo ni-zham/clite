@@ -193,6 +193,24 @@ async fn background_delegation_returns_ids_at_once() {
 }
 
 #[tokio::test]
+async fn a_run_that_ends_with_its_answer_waits_for_its_subagents() {
+    let d = tmp();
+    let mut ctx = with_config(ctx_in(d.path()), "delegation:\n  max_spawn_depth: 2\n");
+    ctx.delegator = Some(Arc::new(Echo::default()));
+    let goal = json!({"background": true, "goal": "x"});
+    let mut endings = vec![ctx.clone(), ctx.clone(), ctx.clone()];
+    endings[0].platform = "cron".into();
+    endings[1].platform = "a2a".into();
+    endings[2].depth = 1;
+    for ctx in endings {
+        let r = run(&delegate::DelegateTaskTool, goal.clone(), &ctx).await;
+        assert_eq!(r["completed"], 1, "{} {}: {r}", ctx.platform, ctx.depth);
+        assert!(r.get("background").is_none());
+    }
+    assert_eq!(run(&delegate::DelegateTaskTool, goal, &ctx).await["background"], true);
+}
+
+#[tokio::test]
 async fn delegate_runs_tasks_concurrently_and_reports_in_order() {
     use std::sync::atomic::Ordering::SeqCst;
     let d = tmp();

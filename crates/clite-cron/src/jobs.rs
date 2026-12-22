@@ -202,6 +202,8 @@ pub struct NewJob {
     pub skills: Vec<String>,
     pub script: Option<String>,
     pub origin: Option<Value>,
+    /// Refuse the job when there are this many already.
+    pub max_jobs: Option<usize>,
 }
 
 /// The job file of one home, plus its lock.
@@ -236,6 +238,13 @@ impl JobStore {
     fn lock(&self) -> Result<clite_core::FileLock, JobError> {
         clite_core::FileLock::acquire(&self.directory.join(".jobs.lock"))
             .map_err(|e| JobError(format!("cannot lock {}: {e}", self.directory.display())))
+    }
+
+    /// Held while the job runs, by whichever process runs it.
+    pub(crate) fn run_lock(&self, job_id: &str) -> PathBuf {
+        let safe: String =
+            job_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        self.directory.join(".running").join(format!("{safe}.lock"))
     }
 
     // ── storage ──────────────────────────────────────────────────────────────────────────
@@ -389,6 +398,9 @@ impl JobStore {
         };
         let _lock = self.lock()?;
         let mut jobs = self.load()?;
+        if let Some(max) = new.max_jobs.filter(|max| jobs.len() >= *max) {
+            return fail(format!("cron job limit reached ({max}); remove or pause an existing job first"));
+        }
         jobs.push(serde_json::to_value(&job).expect("a job serializes"));
         self.save(jobs)?;
         Ok(job)
@@ -507,12 +519,12 @@ impl JobStore {
     pub fn remove(&self, job_id: &str) -> Result<bool, JobError> {
         let _lock = self.lock()?;
         let jobs = self.load()?;
-        let before = jobs.len();
-        let kept: Vec<Value> = jobs.into_iter().filter(|j| !matches(j, job_id, false)).collect();
-        if before - kept.len() != 1 {
-            return Ok(false);
-        }
+        let (gone, kept): (Vec<Value>, Vec<Value>) =
+            jobs.into_iter().partition(|j| matches(j, job_id, false));
+        let [job] = gone.as_slice() else { return Ok(false) };
         self.save(kept)?;
+        // Nobody asks for this lock again; a run that still holds it does not mind.
+        let _ = std::fs::remove_file(self.run_lock(job["id"].as_str().unwrap_or_default()));
         Ok(true)
     }
 
@@ -563,10 +575,30 @@ impl JobStore {
         Ok(if skipped { None } else { Some(job) })
     }
 
-    /// Move a job that came due while nothing was running to its next future slot.
+    /// The run that [`JobStore::mark_dispatched`] noted at `now` was called off before it did
+    /// anything: `before`, the job as it was then, is due again. Not when somebody changed it since.
+    pub fn put_back(&self, before: &Job, now: f64) -> Result<(), JobError> {
+        self.mutate(&before.id, true, |job| {
+            if job.last_run_at == Some(now) && job.run_count == before.run_count + 1 {
+                job.next_run_at = before.next_run_at;
+                job.enabled = before.enabled;
+                job.repeat = before.repeat.clone();
+                job.run_count = before.run_count;
+                job.last_run_at = before.last_run_at;
+            }
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    /// Move a job that came due while nothing was running to its next future slot. One that is
+    /// not due any more (somebody changed it since the caller looked) stays as it is.
     pub fn skip_missed(&self, job_id: &str, now: f64) -> Result<Job, JobError> {
         let zone = self.zone()?;
-        self.mutate(job_id, false, |job| {
+        self.mutate(job_id, true, |job| {
+            if !job.enabled || job.next_run_at.is_none_or(|at| at > now) {
+                return Ok(());
+            }
             let following = next_run(&job.schedule, now, zone).map_err(|e| JobError(e.0))?;
             job.next_run_at = following;
             if following.is_none() {
@@ -578,12 +610,15 @@ impl JobStore {
 
     /// Record how a run ended. The job may have been removed while it ran: then nothing.
     pub fn mark_finished(&self, job_id: &str, status: &str, error: Option<&str>, output_path: Option<&str>) {
-        let _ = self.mutate(job_id, true, |job| {
+        let noted = self.mutate(job_id, true, |job| {
             job.last_status = Some(status.to_string());
             job.last_error = error.map(str::to_string);
             job.last_output = output_path.map(str::to_string);
             Ok(())
         });
+        if let Err(e) = noted {
+            tracing::info!("how the run of cron job {job_id} ended ({status}) was not noted: {e}");
+        }
     }
 
     /// Save one run's output as `output/<job id>/<local time>.md`.

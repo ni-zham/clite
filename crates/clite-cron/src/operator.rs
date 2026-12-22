@@ -29,7 +29,6 @@ use tokio_util::sync::CancellationToken;
 use crate::guard::Guard;
 use crate::scheduler::Deliverer;
 use crate::tasks::clip;
-use crate::write_json;
 
 /// `op:<request id>:yes|no`
 pub const OPERATOR_PREFIX: &str = "op";
@@ -134,6 +133,8 @@ pub fn guardrail_text(mode: &str) -> String {
 
 // ── the request store ────────────────────────────────────────────────────────────────────
 
+const LOCK: &str = ".operator.lock";
+
 /// Pending approval requests, shared by every process of a home (file + lock).
 #[derive(Debug, Clone)]
 pub struct OperatorBroker {
@@ -150,27 +151,23 @@ impl OperatorBroker {
     }
 
     fn read(&self) -> Vec<Value> {
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.as_array().cloned())
-            .map(|items| items.into_iter().filter(Value::is_object).collect())
-            .unwrap_or_default()
+        crate::load(&self.path)
     }
 
     fn change<R>(&self, f: impl FnOnce(&mut Vec<Value>) -> R) -> Option<R> {
-        let _lock = clite_core::FileLock::acquire(&self.directory.join(".operator.lock")).ok()?;
-        let mut entries = self.read();
-        let result = f(&mut entries);
-        let excess = entries.len().saturating_sub(KEEP);
-        entries.drain(..excess);
-        if let Err(e) = write_json(&self.path, &Value::Array(entries)) {
-            tracing::warn!("cannot save {}: {e}", self.path.display());
-        }
-        Some(result)
+        crate::try_change(&self.path, LOCK, |entries: &mut Vec<Value>| {
+            let result = f(entries);
+            while entries.len() > KEEP {
+                // One that still waits goes last: a run stands behind it.
+                let answered = entries.iter().position(|e| e["status"] != "pending");
+                entries.remove(answered.unwrap_or(0));
+            }
+            result
+        })
     }
 
-    pub fn request(&self, task_id: &str, title: &str, what: &str, why: &str, now: f64) -> Value {
+    /// Ask for a yes to `what`. `None` when the request could not be kept: nobody could answer it.
+    pub fn request(&self, task_id: &str, title: &str, what: &str, why: &str, now: f64) -> Option<Value> {
         let entry = json!({
             "id": &uuid::Uuid::new_v4().simple().to_string()[..6],
             "task_id": task_id,
@@ -180,13 +177,13 @@ impl OperatorBroker {
             "status": "pending",
             "created_at": now,
         });
-        self.change(|entries| entries.push(entry.clone()));
+        self.change(|entries| entries.push(entry.clone()))?;
         self.guard.audit(
             "approval_requested",
             now,
             json!({"request": entry["id"], "task": task_id, "what": entry["what"]}),
         );
-        entry
+        Some(entry)
     }
 
     /// Record the operator's answer; `None` when no pending request has that id.
@@ -258,16 +255,20 @@ impl OperatorBroker {
         stop: &CancellationToken,
     ) -> String {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut over = false;
         loop {
             let status = self.get(request_id).and_then(|e| e["status"].as_str().map(str::to_string));
             match status.as_deref() {
                 Some("approved") | Some("denied") => return status.unwrap(),
-                Some("pending") => {}
+                Some("pending") if !over => {}
                 _ => return "expired".into(),
             }
-            if tokio::time::Instant::now() >= deadline || stop.is_cancelled() {
-                self.expire(request_id, crate::now());
-                return "expired".into();
+            over = tokio::time::Instant::now() >= deadline || stop.is_cancelled();
+            if over {
+                if self.expire(request_id, crate::now()) {
+                    return "expired".into();
+                }
+                continue; // it was answered in this very moment, and that counts
             }
             tokio::select! {
                 _ = stop.cancelled() => {}
@@ -368,7 +369,11 @@ impl OperatorChannel {
             tracing::info!("refused without asking (no operator channel): {what}");
             return false;
         };
-        let entry = self.broker.request(&self.task_id, &self.title, what, why, crate::now());
+        let Some(entry) = self.broker.request(&self.task_id, &self.title, what, why, crate::now()) else {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            tracing::warn!("refused without asking (the request could not be kept): {what}");
+            return false;
+        };
         self.asked.fetch_add(1, Ordering::SeqCst);
         let id = entry["id"].as_str().unwrap_or("").to_string();
         let waiting = Waiting { broker: &self.broker, id: &id };
@@ -459,7 +464,7 @@ mod tests {
     #[test]
     fn requests_are_answered_once_and_audited() {
         let (_d, b) = broker();
-        let entry = b.request("t1", "clean up", "run `rm -rf x`", "is destructive", 1.0);
+        let entry = b.request("t1", "clean up", "run `rm -rf x`", "is destructive", 1.0).unwrap();
         let id = entry["id"].as_str().unwrap();
         assert_eq!(b.pending().len(), 1);
         let answered = b.answer(&id.to_uppercase(), true, "op (telegram:1)", "", 2.0).unwrap();
@@ -468,6 +473,28 @@ mod tests {
         assert!(b.pending().is_empty());
         let audit = std::fs::read_to_string(b.directory.join("audit.jsonl")).unwrap();
         assert!(audit.contains("approval_requested") && audit.contains("approval_answered"));
+    }
+
+    #[test]
+    fn a_long_list_drops_what_was_answered_first() {
+        let (_d, b) = broker();
+        let waiting = b.request("t1", "x", "run `a`", "is destructive", 1.0).unwrap();
+        let filler: Vec<Value> =
+            (0..KEEP).map(|n| json!({"id": format!("f{n}"), "status": "denied"})).collect();
+        b.change(|entries| entries.extend(filler)).unwrap();
+        assert_eq!(b.read().len(), KEEP);
+        assert_eq!(b.pending(), [waiting]);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_be_kept_is_refused_at_once() {
+        let (_d, b) = broker();
+        std::fs::create_dir(&b.path).unwrap(); // the list cannot be read, nor written
+        let limit = Duration::from_secs(60);
+        let channel = OperatorChannel::new("auto", "t1", "x", "cli", Value::Null, None, b.clone(), limit);
+        let answer = tokio::time::timeout(Duration::from_secs(5), channel.approve(request("rm -rf build")));
+        assert_eq!(answer.await.unwrap(), ApprovalChoice::Deny);
+        assert_eq!(channel.refused.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

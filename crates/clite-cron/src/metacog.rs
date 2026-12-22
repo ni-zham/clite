@@ -272,15 +272,6 @@ pub fn calibration_path(directory: &Path) -> PathBuf {
     directory.join("calibration.json")
 }
 
-fn read_entries(directory: &Path) -> Vec<Value> {
-    std::fs::read_to_string(calibration_path(directory))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.as_array().cloned())
-        .map(|l| l.into_iter().filter(Value::is_object).collect())
-        .unwrap_or_default()
-}
-
 /// Keep one assessed run's predicted confidence next to whether it succeeded.
 pub fn record_calibration(directory: &Path, task_id: &str, assessment: &Assessment, success: bool, now: f64) {
     let entry = json!({
@@ -290,17 +281,10 @@ pub fn record_calibration(directory: &Path, task_id: &str, assessment: &Assessme
         "difficulty": assessment.difficulty,
         "success": success,
     });
-    let written = (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(directory)?;
-        let _lock = clite_core::FileLock::acquire(&directory.join(".calibration.lock"))?;
-        let mut entries = read_entries(directory);
+    crate::try_change(&calibration_path(directory), ".calibration.lock", |entries: &mut Vec<Value>| {
         entries.push(entry);
-        let keep = entries.len().saturating_sub(CALIBRATION_KEEP);
-        crate::write_json(&calibration_path(directory), &Value::Array(entries.split_off(keep)))
-    })();
-    if let Err(e) = written {
-        tracing::debug!("could not record calibration: {e}");
-    }
+        crate::keep_last(entries, CALIBRATION_KEEP);
+    });
 }
 
 fn round(value: f64, places: i32) -> f64 {
@@ -310,8 +294,9 @@ fn round(value: f64, places: i32) -> f64 {
 
 /// Brier score (lower is better), expected calibration error, and per-bin rows.
 pub fn calibration_report(directory: &Path, bins: usize) -> Value {
-    let entries: Vec<(f64, f64, String)> = read_entries(directory)
+    let entries: Vec<(f64, f64, String)> = crate::load::<Vec<Value>>(&calibration_path(directory))
         .iter()
+        .filter(|e| e.is_object())
         .map(|e| {
             let success = match e.get("success") {
                 Some(Value::Bool(b)) => f64::from(u8::from(*b)),

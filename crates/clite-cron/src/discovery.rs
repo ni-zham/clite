@@ -11,8 +11,10 @@
 //! ([`crate::ideas`]).
 
 use std::collections::HashMap;
+use std::io::ErrorKind::NotFound;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use clite_core::Paths;
 use clite_providers::embeddings::{HashingEmbedder, cosine};
@@ -26,7 +28,8 @@ use crate::jobs::JobStore;
 use crate::operator::proposal_buttons;
 use crate::reports::Deliver;
 use crate::settings::AutonomySettings;
-use crate::tasks::{NewTask, PROPOSED, id, num, text};
+use crate::tasks::{NewTask, PROPOSED, id, num, open_tasks, text};
+use crate::wake::inbox_file;
 
 /// Patterns across 30 or 90 days do not change minute to minute.
 pub const REPEAT_SCAN_SECONDS: f64 = 3600.0;
@@ -151,64 +154,95 @@ pub fn discover_cron_failures(
     added
 }
 
+/// How long a file in the inbox must have been left alone: until then somebody may be writing it.
+const SETTLED: Duration = Duration::from_secs(2);
+
 /// Every `*.md`/`*.txt` in the inbox becomes a task; the file moves to `processed/`. Optional
-/// header lines before the body: `priority: high` and `title: ...`.
+/// header lines before the body: `priority: high` and `title: ...`. The task is queued first and
+/// its key names the file as it is, so that nothing is lost when this is cut short, and two
+/// ticks at once make one task of it. Files the queue has no room for stay for a later tick.
 pub fn discover_inbox(home: &Autonomy, settings: &AutonomySettings, now: f64) -> usize {
     let inbox = home.queue.directory.join("inbox");
     let Ok(entries) = std::fs::read_dir(&inbox) else { return 0 };
-    let processed = inbox.join("processed");
-    if std::fs::create_dir_all(&processed).is_err() {
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| inbox_file(p)).collect();
+    if paths.is_empty() {
         return 0;
     }
-    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
+    let mut room = settings.max_open_tasks.saturating_sub(open_tasks(&home.queue.list(None)));
     let mut added = 0;
     for path in paths {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if !path.is_file() || !matches!(ext.as_str(), "md" | "txt") {
+        if room == 0 {
+            tracing::info!("files stay in the inbox: the task queue is full");
+            break;
+        }
+        let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) else { continue };
+        if modified.elapsed().is_ok_and(|age| age < SETTLED) {
             continue;
         }
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-        // Claim the file first by renaming it: two ticks never queue the same file twice.
-        let claimed = processed.join(format!(
-            "{}-{}-{name}",
-            now as i64,
-            &uuid::Uuid::new_v4().simple().to_string()[..6]
-        ));
-        if std::fs::rename(&path, &claimed).is_err() {
-            continue;
-        }
-        let Ok(content) = std::fs::read_to_string(&claimed) else { continue };
-        let mut lines: Vec<&str> = content.lines().collect();
-        let (mut title, mut priority) = (String::new(), "normal".to_string());
-        while let Some((key, value)) = lines.first().and_then(|l| l.split_once(':')) {
-            match key.trim_end().to_ascii_lowercase().as_str() {
-                "title" => title = value.trim().to_string(),
-                "priority" => priority = value.trim().to_string(),
-                _ => break,
-            }
-            lines.remove(0);
-        }
-        let claimed_name = claimed.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-        let new = NewTask {
-            title,
-            priority: json!(priority),
-            source: format!("inbox:{name}"),
-            dedupe_key: Some(format!("inbox:{claimed_name}")),
-            max_open: Some(settings.max_open_tasks),
-            ..NewTask::new(lines.join("\n").trim())
-        };
-        match home.queue.add(new, now) {
-            Ok(task) => added += usize::from(task.is_some()),
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let content = match std::fs::read(&path) {
+            Ok(content) => String::from_utf8_lossy(&content).into_owned(),
             Err(e) => {
-                tracing::warn!("inbox file {name} was not queued: {e}");
-                let rejected = claimed.with_file_name(format!("{claimed_name}.rejected"));
-                let _ = std::fs::write(&rejected, format!("{e}\n\n{content}"));
-                let _ = std::fs::remove_file(&claimed);
+                if e.kind() != NotFound {
+                    tracing::warn!("inbox file {name} cannot be read: {e}");
+                }
+                continue;
             }
+        };
+        let written = modified.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let new = NewTask {
+            source: format!("inbox:{name}"),
+            dedupe_key: Some(format!("inbox:{name}:{written}")),
+            max_open: Some(settings.max_open_tasks),
+            ..inbox_task(&content)
+        };
+        let done = inbox.join("processed");
+        let place = format!("{}-{}-{name}", now as i64, &uuid::Uuid::new_v4().simple().to_string()[..6]);
+        let refused = new.check().err();
+        if let Some(reason) = &refused {
+            tracing::warn!("inbox file {name} was not queued: {reason}");
+            let kept = std::fs::create_dir_all(&done).and_then(|()| {
+                std::fs::write(done.join(format!("{place}.rejected")), format!("{reason}\n\n{content}"))
+            });
+            if let Err(e) = kept.and_then(|()| std::fs::remove_file(&path)) {
+                tracing::warn!("inbox file {name} stays where it is: {e}");
+            }
+            continue;
+        }
+        match home.queue.add(new, now) {
+            Ok(task) => {
+                added += usize::from(task.is_some());
+                room -= usize::from(task.is_some());
+            }
+            Err(e) => {
+                tracing::warn!("inbox file {name} waits: {e}");
+                break;
+            }
+        }
+        match std::fs::create_dir_all(&done).and_then(|()| std::fs::rename(&path, done.join(place))) {
+            Err(e) if e.kind() != NotFound => {
+                tracing::warn!("inbox file {name} is queued, but stays where it is: {e}");
+            }
+            _ => {}
         }
     }
     added
+}
+
+/// The task a file in the inbox describes.
+fn inbox_task(content: &str) -> NewTask {
+    let mut lines: Vec<&str> = content.trim_start_matches('\u{feff}').lines().collect();
+    let (mut title, mut priority) = (String::new(), "normal".to_string());
+    while let Some((key, value)) = lines.first().and_then(|l| l.split_once(':')) {
+        match key.trim_end().to_ascii_lowercase().as_str() {
+            "title" => title = value.trim().to_string(),
+            "priority" => priority = value.trim().to_string(),
+            _ => break,
+        }
+        lines.remove(0);
+    }
+    NewTask { title, priority: json!(priority), ..NewTask::new(lines.join("\n").trim()) }
 }
 
 /// Things someone said would be done later (found by memory consolidation).
@@ -374,12 +408,7 @@ pub fn propose(
         ..NewTask::new(prompt)
     };
     match home.queue.add(new, now) {
-        Ok(task) => {
-            if task.is_some() {
-                clite_core::signals::emit(clite_core::signals::SignalKind::TaskChanged, key);
-            }
-            usize::from(task.is_some())
-        }
+        Ok(task) => usize::from(task.is_some()),
         Err(e) => {
             tracing::info!("proposal not made: {e}");
             0
@@ -523,17 +552,93 @@ mod tests {
         (dir, a)
     }
 
+    /// A file that was put in the inbox a while ago.
+    fn put(a: &Autonomy, name: &str, content: impl AsRef<[u8]>) -> std::path::PathBuf {
+        let path = a.queue.directory.join("inbox").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        let earlier = std::time::SystemTime::now() - Duration::from_secs(10);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(earlier).unwrap();
+        path
+    }
+
+    fn processed(a: &Autonomy) -> Vec<String> {
+        let dir = std::fs::read_dir(a.queue.directory.join("inbox/processed"));
+        dir.into_iter().flatten().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_file_that_is_still_being_written_waits() {
+        let (_d, a) = home();
+        let path = put(&a, "long.md", "the first half");
+        std::fs::write(&path, "the first half and the second").unwrap(); // just now
+        let s = AutonomySettings::default();
+        assert_eq!(discover_inbox(&a, &s, 100.0), 0);
+        assert!(path.exists() && processed(&a).is_empty());
+    }
+
+    #[test]
+    fn a_file_the_queue_has_no_room_for_waits_and_is_not_refused() {
+        let (_d, a) = home();
+        let s = AutonomySettings { max_open_tasks: 1, ..AutonomySettings::default() };
+        let (first, second) = (put(&a, "a.md", "one"), put(&a, "b.md", "two"));
+        assert_eq!(discover_inbox(&a, &s, 100.0), 1);
+        assert!(!first.exists() && second.exists());
+        a.queue.cancel(id(&a.queue.list(None)[0]), 101.0).unwrap();
+        assert_eq!(discover_inbox(&a, &s, 102.0), 1);
+        assert!(!second.exists());
+        assert!(processed(&a).iter().all(|name| !name.ends_with(".rejected")));
+    }
+
+    #[test]
+    fn a_file_that_cannot_become_a_task_is_put_aside_with_the_reason() {
+        let (_d, a) = home();
+        put(&a, "bad.md", b"priority: whenever\n\ncaf\xe9");
+        put(&a, "latin.md", b"Le caf\xe9 est froid."); // not UTF-8: read as well as it can be
+        assert_eq!(discover_inbox(&a, &AutonomySettings::default(), 100.0), 1);
+        assert!(text(&a.queue.list(None)[0], "prompt").starts_with("Le caf"));
+        let names = processed(&a);
+        let rejected = names.iter().find(|name| name.ends_with(".rejected")).unwrap();
+        let kept = std::fs::read_to_string(a.queue.directory.join("inbox/processed").join(rejected)).unwrap();
+        assert!(kept.starts_with("priority must be one of"), "{kept}");
+    }
+
+    #[test]
+    fn a_file_whose_move_was_cut_short_makes_no_second_task() {
+        let (_d, a) = home();
+        let path = put(&a, "one.md", "Look at the log.");
+        let s = AutonomySettings::default();
+        // Queued, and then the process ended.
+        let away = a.queue.directory.join("inbox/processed");
+        std::fs::write(&away, "in the way").unwrap();
+        assert_eq!(discover_inbox(&a, &s, 100.0), 1);
+        assert!(path.exists());
+        std::fs::remove_file(&away).unwrap();
+        assert_eq!(discover_inbox(&a, &s, 101.0), 0);
+        assert!(!path.exists());
+        assert_eq!(a.queue.list(None).len(), 1);
+    }
+
+    #[test]
+    fn ticks_at_the_same_time_make_one_task_of_a_file() {
+        let (_d, a) = home();
+        for n in 0..5 {
+            put(&a, &format!("{n}.md"), format!("Do thing {n}."));
+        }
+        let s = AutonomySettings::default();
+        let made: usize = std::thread::scope(|scope| {
+            let ticks: Vec<_> = (0..4).map(|_| scope.spawn(|| discover_inbox(&a, &s, 100.0))).collect();
+            ticks.into_iter().map(|tick| tick.join().unwrap()).sum()
+        });
+        assert_eq!((made, a.queue.list(None).len()), (5, 5));
+    }
+
     #[test]
     fn inbox_files_become_tasks_once() {
         let (_d, a) = home();
         let inbox = a.queue.directory.join("inbox");
-        std::fs::create_dir_all(&inbox).unwrap();
-        std::fs::write(
-            inbox.join("one.md"),
-            "priority: high\ntitle: Check backups\n\nLook at last night's backup log.",
-        )
-        .unwrap();
-        std::fs::write(inbox.join("skip.json"), "{}").unwrap();
+        put(&a, "one.md", "priority: high\ntitle: Check backups\n\nLook at last night's backup log.");
+        put(&a, "skip.json", "{}");
         let s = AutonomySettings::default();
         assert_eq!(discover_inbox(&a, &s, 100.0), 1);
         assert_eq!(discover_inbox(&a, &s, 101.0), 0);

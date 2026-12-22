@@ -39,6 +39,12 @@ fn f64_or(config: &Config, key: &str, default: f64) -> f64 {
     config.get_f64(key).filter(|v| *v != 0.0).unwrap_or(default)
 }
 
+/// Whether `target` (a `deliver` or `autonomy.escalate_to`) is a chat something can be sent to.
+/// `local` keeps things on disk, and `cli` leaves them for `clite-rust tasks`.
+pub fn is_chat(target: &str) -> bool {
+    !matches!(target.trim(), "" | "local" | "cli")
+}
+
 #[derive(Debug, Clone)]
 pub struct AutonomySettings {
     pub enabled: bool,
@@ -209,10 +215,9 @@ impl AutonomySettings {
         }
     }
 
-    /// Where the operator is told things: empty or `local` means nowhere.
+    /// Where the operator is told things; `None` when that is no chat ([`is_chat`]).
     pub fn operator_target(&self) -> Option<&str> {
-        let target = self.escalate_to.as_str();
-        (!target.is_empty() && target != "local").then_some(target)
+        Some(self.escalate_to.as_str()).filter(|target| is_chat(target))
     }
 
     /// `autonomy.models.<difficulty>` when set.

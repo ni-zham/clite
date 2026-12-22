@@ -139,7 +139,8 @@ fn survey(dir: &Path, keep: impl Fn(&Path) -> bool) -> (Option<SystemTime>, usiz
     (newest, count)
 }
 
-fn inbox_file(path: &Path) -> bool {
+/// Whether `path` is a file the inbox takes.
+pub(crate) fn inbox_file(path: &Path) -> bool {
     path.is_file()
         && matches!(
             path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
@@ -181,9 +182,13 @@ pub fn watch_files(
 
 // ── reflection ───────────────────────────────────────────────────────────────────────────
 
-/// Consolidates the sessions quiet for the given seconds; a summary of what it did, if it ran.
-pub type Reflector =
-    Arc<dyn Fn(Paths, Config, f64) -> Pin<Box<dyn Future<Output = Option<String>> + Send>> + Send + Sync>;
+/// Consolidates the sessions quiet for the given seconds, until it is told to stop; a summary of
+/// what it did, if it ran.
+pub type Reflector = Arc<
+    dyn Fn(Paths, Config, f64, CancellationToken) -> Pin<Box<dyn Future<Output = Option<String>> + Send>>
+        + Send
+        + Sync,
+>;
 
 static REFLECTOR: OnceLock<Reflector> = OnceLock::new();
 
@@ -193,9 +198,14 @@ pub fn install_reflector(reflector: Reflector) {
 }
 
 /// Reflect on what was just said, when a reflector is installed.
-pub async fn reflect(paths: &Paths, config: &Config, idle_seconds: f64) -> Option<String> {
+pub async fn reflect(
+    paths: &Paths,
+    config: &Config,
+    idle_seconds: f64,
+    stop: &CancellationToken,
+) -> Option<String> {
     let reflector = REFLECTOR.get()?.clone();
-    reflector(paths.clone(), config.clone(), idle_seconds).await
+    reflector(paths.clone(), config.clone(), idle_seconds, stop.clone()).await
 }
 
 #[cfg(test)]

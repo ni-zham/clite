@@ -8,14 +8,13 @@
 //! * [`lean`] and [`announce_budget_level`] apply and announce the budget levels of
 //!   [`crate::guard::Guard::budget_level`].
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::answers::Autonomy;
 use crate::guard::at_least;
 use crate::reports::Deliver;
 use crate::settings::AutonomySettings;
 use crate::tasks::{Task, clip, id, int};
-use crate::write_json;
 
 /// The day's budget is past 85 %: no self-assessment, critic or lesson calls.
 pub fn lean(home: &Autonomy, now: f64) -> bool {
@@ -43,19 +42,16 @@ pub async fn announce_budget_level(
     let guard = &home.guard;
     let level = guard.budget_level(now);
     let path = guard.directory.join("budget_level.json");
-    let previous = {
-        let _lock = clite_core::FileLock::acquire(&guard.directory.join(".budget_level.lock")).ok()?;
-        let previous = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.get("level").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_else(|| "normal".into());
+    let changed = crate::try_change(&path, ".budget_level.lock", |state: &mut Map<String, Value>| {
+        let previous = state.get("level").and_then(Value::as_str).unwrap_or("normal").to_string();
         if previous == level {
             return None;
         }
-        let _ = write_json(&path, &json!({"level": level, "at": now}));
-        previous
-    };
+        state.insert("level".into(), json!(level));
+        state.insert("at".into(), json!(now));
+        Some(previous)
+    });
+    let previous = changed.flatten()?;
     let used = guard.budget_used(now);
     guard.audit(
         "budget_level",

@@ -38,9 +38,11 @@ use crate::reports::{in_quiet_hours, local_time};
 use crate::scheduler::SideModel;
 use crate::settings::AutonomySettings;
 use crate::tasks::{NewTask, Task, clip, text};
+use crate::{keep_last, list_mut};
 
 pub const KIND: &str = "idea";
 pub const HISTORY: usize = 300;
+const LOCK: &str = ".ideas.lock";
 /// Read-only: nothing can be changed by a pilot.
 pub const PILOT_TOOLSETS: [&str; 2] = ["web", "session_search"];
 /// The loop must have been running this long before its first night.
@@ -78,27 +80,11 @@ fn state_path(dir: &Path) -> PathBuf {
 }
 
 pub fn read_state(dir: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(state_path(dir))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
-}
-
-fn write_state(dir: &Path, data: &Map<String, Value>) {
-    let bytes = serde_json::to_vec_pretty(data).unwrap_or_default();
-    if let Err(e) = clite_core::io::atomic_write(&state_path(dir), &bytes) {
-        tracing::warn!("could not write the ideas state: {e}");
-    }
+    crate::load(&state_path(dir))
 }
 
 fn with_state<T>(dir: &Path, change: impl FnOnce(&mut Map<String, Value>) -> T) -> Option<T> {
-    let _ = std::fs::create_dir_all(dir);
-    let _lock = clite_core::FileLock::acquire(&dir.join(".ideas.lock")).ok()?;
-    let mut data = read_state(dir);
-    let out = change(&mut data);
-    write_state(dir, &data);
-    Some(out)
+    crate::try_change(&state_path(dir), LOCK, change)
 }
 
 /// What the last night produced, when it ran after `since`.
@@ -136,11 +122,9 @@ fn claim_night(dir: &Path, now: f64, timezone: &str) -> Option<String> {
 fn save(dir: &Path, last: &Value, titles: &[String], now: f64) {
     with_state(dir, |data| {
         data.insert("last".into(), last.clone());
-        let mut history: Vec<Value> =
-            data.get("history").and_then(Value::as_array).cloned().unwrap_or_default();
+        let history = list_mut(data, "history");
         history.extend(titles.iter().map(|t| json!({"title": t, "at": now})));
-        let skip = history.len().saturating_sub(HISTORY);
-        data.insert("history".into(), Value::Array(history.split_off(skip)));
+        keep_last(history, HISTORY);
     });
 }
 
@@ -658,10 +642,9 @@ mod tests {
     }
 
     fn started(w: &World) {
-        write_state(
-            &w.home.queue.directory,
-            &json!({"started": NIGHT - 24.0 * HOUR}).as_object().unwrap().clone(),
-        );
+        with_state(&w.home.queue.directory, |state| {
+            state.insert("started".into(), json!(NIGHT - 24.0 * HOUR));
+        });
     }
 
     async fn night(w: &World, brain: &Brain, at: f64) -> Option<Value> {

@@ -26,7 +26,7 @@ use cli::{ChatArgs, Cli, Command, GlobalArgs};
 fn main() {
     let cli = Cli::parse();
     // Asked now: an update may put another file in its place while this runs.
-    let executable = std::env::current_exe();
+    let executable = clite_core::process::own_program();
     let runs_gateway =
         matches!(cli.command, Some(Command::Gateway { action: None | Some(cli::GatewayAction::Run { .. }) }));
     // The autonomous loop reaches the memory vault through clite-cron's opener.
@@ -36,10 +36,9 @@ fn main() {
     // ... and the skills curator, for the discoverer that offers to repair failing skills.
     clite_ext::skills::curator::install_for_loop();
     // ... and memory consolidation, for the initiative's reflection when the user goes quiet.
-    clite_cron::wake::install_reflector(std::sync::Arc::new(|paths, config, idle_seconds| {
+    clite_cron::wake::install_reflector(std::sync::Arc::new(|paths, config, idle_seconds, cancel| {
         Box::pin(async move {
             let redact: clite_memory::vault::Redactor = std::sync::Arc::new(clite_tools::gate::redact);
-            let cancel = clite_core::CancellationToken::new();
             match clite_memory::commands::reflect_home(&paths, &config, Some(redact), idle_seconds, &cancel)
                 .await
             {

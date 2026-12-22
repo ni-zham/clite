@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use crate::guard::Guard;
 use crate::operator::FEEDBACK_PREFIX;
 use crate::tasks::{Task, clip, text};
-use crate::write_json;
+use crate::{items, keep_last, list_mut, object_mut};
 
 pub const VERDICTS: &[&str] = &["accepted", "rejected", "ignored", "liked", "disliked", "never"];
 pub const POSITIVE: &[&str] = &["accepted", "liked"];
@@ -29,7 +29,11 @@ pub const SIMILAR: f64 = 0.6;
 pub const RARELY_WANTED: f64 = 0.2;
 pub const MIN_ANSWERS: f64 = 5.0;
 pub const WINDOW_DAYS: f64 = 60.0;
-const LIMITS: &[(&str, usize)] = &[("refs", 400), ("messages", 400), ("events", 1000), ("never", 300)];
+/// How many suggestions, and how many of their messages, are remembered.
+const KEEP_REFS: usize = 400;
+const KEEP_EVENTS: usize = 1000;
+const KEEP_NEVER: usize = 300;
+const LOCK: &str = ".feedback.lock";
 
 fn squash(text: &str, n: usize) -> String {
     clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), n)
@@ -79,6 +83,16 @@ pub fn similar(a: &str, b: &str) -> bool {
     dot / (norm(&a) * norm(&b)) >= SIMILAR
 }
 
+/// Drop the oldest of `map` until `most` are left. Its keys say nothing about their age.
+fn keep_newest(map: &mut Map<String, Value>, most: usize, at: impl Fn(&Value) -> f64) {
+    let excess = map.len().saturating_sub(most);
+    let mut keys: Vec<(String, f64)> = map.iter().map(|(key, v)| (key.clone(), at(v))).collect();
+    keys.sort_by(|a, b| a.1.total_cmp(&b.1));
+    for (key, _) in keys.into_iter().take(excess) {
+        map.remove(&key);
+    }
+}
+
 /// The feedback memory of one home: `<home>/cron/autonomy/feedback.json`.
 #[derive(Debug, Clone)]
 pub struct Feedback {
@@ -96,61 +110,32 @@ impl Feedback {
     }
 
     fn read(&self) -> Map<String, Value> {
-        let mut data = std::fs::read_to_string(self.path())
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        for (key, list) in [("refs", false), ("messages", false), ("events", true), ("never", true)] {
-            let ok = if list {
-                data.get(key).is_some_and(Value::is_array)
-            } else {
-                data.get(key).is_some_and(Value::is_object)
-            };
-            if !ok {
-                data.insert(key.into(), if list { json!([]) } else { json!({}) });
-            }
-        }
-        data
+        crate::load(&self.path())
     }
 
     fn change<R>(&self, f: impl FnOnce(&mut Map<String, Value>) -> R) -> Option<R> {
-        let _lock = clite_core::FileLock::acquire(&self.directory.join(".feedback.lock")).ok()?;
-        let mut data = self.read();
-        let result = f(&mut data);
-        for (key, limit) in LIMITS {
-            match data.get_mut(*key) {
-                Some(Value::Array(items)) => {
-                    let excess = items.len().saturating_sub(*limit);
-                    items.drain(..excess);
-                }
-                Some(Value::Object(map)) if map.len() > *limit => {
-                    // serde_json keeps keys sorted; refs are random, so drop the oldest by time.
-                    let mut keys: Vec<(String, f64)> = map
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.get("at").and_then(Value::as_f64).unwrap_or(0.0)))
-                        .collect();
-                    keys.sort_by(|a, b| a.1.total_cmp(&b.1));
-                    let excess = map.len() - limit;
-                    for (k, _) in keys.into_iter().take(excess) {
-                        map.remove(&k);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Err(e) = write_json(&self.path(), &Value::Object(data)) {
-            tracing::warn!("cannot save feedback: {e}");
-        }
-        Some(result)
+        crate::try_change(&self.path(), LOCK, |data: &mut Map<String, Value>| {
+            let result = f(data);
+            keep_last(list_mut(data, "events"), KEEP_EVENTS);
+            keep_last(list_mut(data, "never"), KEEP_NEVER);
+            let at = |v: &Value| v.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+            let refs = object_mut(data, "refs");
+            keep_newest(refs, KEEP_REFS, at);
+            // A message is as old as the suggestion it shows.
+            let shown: HashMap<String, f64> = refs.iter().map(|(key, v)| (key.clone(), at(v))).collect();
+            let age = |v: &Value| v.as_str().and_then(|r| shown.get(r)).copied().unwrap_or(0.0);
+            keep_newest(object_mut(data, "messages"), KEEP_REFS, age);
+            result
+        })
     }
 
     /// Remember a suggestion about to be shown; its `ref` goes on its buttons.
     pub fn remember(&self, category: &str, subject: &str, task: Option<&str>, now: f64) -> String {
         let reference = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
         self.change(|data| {
-            data["refs"][&reference] =
+            let shown =
                 json!({"category": category, "subject": squash(subject, 300), "task": task, "at": now});
+            object_mut(data, "refs").insert(reference.clone(), shown);
         });
         reference
     }
@@ -161,8 +146,9 @@ impl Feedback {
             return;
         }
         self.change(|data| {
-            if data["refs"].get(reference).is_some() {
-                data["messages"][format!("{platform}:{chat_id}:{message_id}")] = json!(reference);
+            if object_mut(data, "refs").contains_key(reference) {
+                let message = format!("{platform}:{chat_id}:{message_id}");
+                object_mut(data, "messages").insert(message, json!(reference));
             }
         });
     }
@@ -184,7 +170,7 @@ impl Feedback {
         }
         let event = self
             .change(|data| {
-                let known = (!reference.is_empty()).then(|| data["refs"].get(reference).cloned()).flatten();
+                let known = object_mut(data, "refs").get(reference).cloned();
                 let field = |k: &str| known.as_ref().and_then(|v| v.get(k)).and_then(Value::as_str).unwrap_or("").to_string();
                 let category = if category.is_empty() { field("category") } else { category.to_string() };
                 if category.is_empty() {
@@ -194,9 +180,9 @@ impl Feedback {
                 let subject = squash(if subject.is_empty() { &known_subject } else { subject }, 300);
                 let event = json!({"at": now, "ref": reference, "category": category, "subject": subject,
                                    "verdict": verdict, "reason": squash(reason, 300), "by": clip(by, 80)});
-                data["events"].as_array_mut().unwrap().push(event.clone());
+                list_mut(data, "events").push(event.clone());
                 if verdict == "never" {
-                    data["never"].as_array_mut().unwrap().push(
+                    list_mut(data, "never").push(
                         json!({"at": now, "category": category, "subject": subject, "reason": event["reason"]}),
                     );
                 }
@@ -238,22 +224,22 @@ impl Feedback {
         } else {
             return None;
         };
-        let reference =
-            self.read()["messages"].get(format!("{platform}:{chat_id}:{message_id}"))?.as_str()?.to_string();
+        let message = format!("{platform}:{chat_id}:{message_id}");
+        let reference = self.read().get("messages")?.get(message)?.as_str()?.to_string();
         self.record(verdict, &reference, "", "", "", by, now);
         Some(verdict)
     }
 
     /// The suggestion behind `reference`, if it is still remembered.
     pub fn known(&self, reference: &str) -> Option<Value> {
-        self.read()["refs"].get(reference).cloned()
+        self.read().get("refs")?.get(reference).cloned()
     }
 
     /// Answers per verdict in the last `days`, for one category (or category prefix).
     pub fn stats(&self, category: &str, days: f64, now: f64) -> HashMap<String, f64> {
         let since = now - days * 86400.0;
         let mut counts: HashMap<String, f64> = VERDICTS.iter().map(|v| (v.to_string(), 0.0)).collect();
-        for event in self.read()["events"].as_array().into_iter().flatten() {
+        for event in items(&self.read(), "events") {
             let at = event["at"].as_f64().unwrap_or(0.0);
             if at >= since && event["category"].as_str().unwrap_or("").starts_with(category) {
                 *counts.entry(event["verdict"].as_str().unwrap_or("").to_string()).or_insert(0.0) += 1.0;
@@ -264,7 +250,7 @@ impl Feedback {
 
     /// Why a suggestion should not be made, or `None` when it may.
     pub fn muted(&self, category: &str, subject: &str, now: f64) -> Option<String> {
-        for rule in self.read()["never"].as_array().into_iter().flatten() {
+        for rule in items(&self.read(), "never") {
             let said = rule["subject"].as_str().unwrap_or("");
             if rule["category"] == category && (said.is_empty() || similar(said, subject)) {
                 return Some(format!("the user said not to suggest this again ({})", clip(said, 80)));
@@ -286,10 +272,8 @@ impl Feedback {
     /// What the user turned down and liked lately, for a model that writes suggestions.
     pub fn preferences_text(&self, limit: usize, now: f64) -> String {
         let since = now - WINDOW_DAYS * 86400.0;
-        let events: Vec<Value> = self.read()["events"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let events: Vec<Value> = items(&self.read(), "events")
+            .iter()
             .filter(|e| e["at"].as_f64().unwrap_or(0.0) >= since)
             .cloned()
             .collect();

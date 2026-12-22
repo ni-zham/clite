@@ -6,7 +6,7 @@ use clite_core::approval::{ApprovalChoice, ApprovalRequest, Approver};
 
 use super::*;
 use crate::guard::Limits;
-use crate::tasks::{PENDING, WAITING, status};
+use crate::tasks::{PENDING, RUNNING, WAITING, status};
 
 const NOW: f64 = 1_767_268_800.0; // 2026-01-01 12:00 UTC
 
@@ -187,6 +187,22 @@ impl World {
     async fn tick(&self) -> Vec<Value> {
         autonomy_tick(&self.ctx, false).await
     }
+}
+
+/// A run that goes on until it is cancelled.
+fn endless() -> Step {
+    Step { hang: true, ..Step::default() }
+}
+
+/// Wait until `holds`, or fail.
+async fn until(what: &str, holds: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if holds() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}");
 }
 
 #[tokio::test]
@@ -397,6 +413,113 @@ async fn the_stop_switch_hands_a_running_task_back_unpunished() {
     let task = w.task(&t);
     assert_eq!((status(&task), int(&task, "attempts")), (PENDING, 0));
     assert!(w.tick().await.is_empty(), "nothing is claimed while stopped");
+}
+
+#[tokio::test]
+async fn a_task_is_claimed_only_when_its_turn_comes() {
+    let w = World::with(vec![endless(), says("never")], |s| s.max_concurrent = 1);
+    let (first, second) = (w.add("first"), w.add("second"));
+    let (outcomes, ()) = tokio::join!(w.tick(), async {
+        until("the first runs", || !w.script.prompts().is_empty()).await;
+        assert_eq!((status(&w.task(&first)), status(&w.task(&second))), (RUNNING, PENDING));
+        w.ctx.home.guard.engage("enough", "op", NOW);
+    });
+    // The second was never taken: there is no lease that runs out, and no attempt is spent.
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0]["status"], "stopped");
+    for task in [first, second] {
+        assert_eq!((status(&w.task(&task)), int(&w.task(&task), "attempts")), (PENDING, 0));
+    }
+}
+
+#[tokio::test]
+async fn a_task_that_takes_long_does_not_hold_up_the_others() {
+    let w = World::new(vec![endless(), says("one"), says("two")]);
+    let long = w.add("long");
+    let mut runs = Runs::new();
+    start_tasks(&w.ctx, &mut runs).await;
+    until("the long one runs", || status(&w.task(&long)) == RUNNING && !w.script.prompts().is_empty()).await;
+    let (one, two) = (w.add("one"), w.add("two"));
+    // There is room for one beside it, twice.
+    for task in [one, two] {
+        start_tasks(&w.ctx, &mut runs).await;
+        until("the short one is done", || status(&w.task(&task)) == DONE).await;
+    }
+    assert_eq!(status(&w.task(&long)), RUNNING);
+    w.ctx.shutdown.cancel();
+    while let Some(ended) = runs.join_next().await {
+        ended.unwrap();
+    }
+    assert_eq!((status(&w.task(&long)), int(&w.task(&long), "attempts")), (PENDING, 0));
+}
+
+#[tokio::test]
+async fn a_task_cancelled_while_it_runs_is_not_judged() {
+    let w = World::new(vec![endless()]);
+    let side = w.script.with_side(&[&assessed(json!({"confidence": 0.8}))]);
+    let t = w.add("tidy the photos");
+    let (outcomes, ()) = tokio::join!(w.tick(), async {
+        until("it runs", || !w.script.prompts().is_empty()).await;
+        w.ctx.home.queue.cancel(&t, NOW).unwrap();
+    });
+    assert_eq!(outcomes[0]["status"], "stale");
+    assert_eq!(status(&w.task(&t)), crate::tasks::CANCELLED);
+    let asked: Vec<String> = side.prompts.lock().unwrap().iter().map(|p| p.0.clone()).collect();
+    assert_eq!(asked, ["assess"], "no critic, no lesson");
+    assert_eq!(crate::metacog::calibration_report(&w.ctx.home.queue.directory, 5)["n"], 0);
+    assert!(w.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_lease_is_kept_while_the_task_is_still_worked_on() {
+    let w = World::with(vec![endless()], |s| s.lease_seconds = 60.0);
+    let t = w.add("long");
+    let (_, ()) = tokio::join!(w.tick(), async {
+        until("it runs", || !w.script.prompts().is_empty()).await;
+        for _ in 0..5 {
+            w.advance(50.0);
+            until("the lease is renewed", || num(&w.task(&t), "lease_until") >= w.now() + 45.0).await;
+            assert!(w.ctx.home.queue.claim("another process", 60.0, w.now()).unwrap().is_none());
+        }
+        w.ctx.shutdown.cancel();
+    });
+    assert_eq!(status(&w.task(&t)), PENDING);
+}
+
+/// The whole loop over a home with this config; `script` runs its tasks.
+fn background(
+    config: &str,
+    script: &Arc<Script>,
+) -> (tempfile::TempDir, Paths, CancellationToken, tokio::task::JoinHandle<()>) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::at(dir.path());
+    std::fs::write(paths.config_file(), config).unwrap();
+    crate::tasks::TaskQueue::for_home(&paths).add(NewTask::new("long"), crate::now()).unwrap();
+    let stop = CancellationToken::new();
+    let running = AutonomyLoop::new(paths.clone(), script.clone(), None).spawn(stop.clone());
+    (dir, paths, stop, running)
+}
+
+#[tokio::test]
+async fn a_stopped_loop_hands_its_tasks_back_before_it_ends() {
+    let script = Script::new(vec![endless()]);
+    let (_d, paths, stop, running) = background("autonomy:\n  enabled: true\n  proposals: false\n", &script);
+    until("the task runs", || !script.prompts().is_empty()).await;
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(5), running).await.expect("the loop ends").unwrap();
+    let task = crate::tasks::TaskQueue::for_home(&paths).list(None).pop().unwrap();
+    assert_eq!((status(&task), int(&task, "attempts")), (PENDING, 0));
+    assert_eq!(text(&task, "lease_owner"), "");
+}
+
+#[tokio::test]
+async fn no_task_starts_while_the_config_cannot_be_read() {
+    let script = Script::new(vec![says("done")]);
+    let (_d, _paths, stop, running) = background("autonomy:\n  enabled: true\n  - broken", &script);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(script.prompts().is_empty());
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(5), running).await.expect("the loop ends").unwrap();
 }
 
 #[tokio::test]

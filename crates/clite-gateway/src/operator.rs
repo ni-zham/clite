@@ -22,14 +22,18 @@ fn operator_name(source: &SessionSource) -> String {
 pub(crate) fn silence_initiative(paths: &Paths, args: &str, now: f64) -> String {
     let state = clite_cron::initiative::InitiativeState::for_home(paths);
     if args.trim().is_empty() {
-        state.silence(None);
+        if !state.silence(None) {
+            return NOT_NOTED.into();
+        }
         return "Oke, aku tidak akan memulai percakapan sampai kamu kirim /bicara.".into();
     }
     match clite_cron::initiative::parse_duration(args).filter(|s| *s > 0.0) {
         None => "Durasinya tidak terbaca. Contoh: /diam 30m, /diam 3h, /diam 2d.".into(),
         Some(seconds) => {
             let until = now + seconds;
-            state.silence(Some(until));
+            if !state.silence(Some(until)) {
+                return NOT_NOTED.into();
+            }
             let when = chrono::DateTime::from_timestamp(until as i64, 0)
                 .unwrap_or_default()
                 .with_timezone(&chrono::Local)
@@ -38,6 +42,17 @@ pub(crate) fn silence_initiative(paths: &Paths, args: &str, now: f64) -> String 
         }
     }
 }
+
+/// `/bicara`: it may start conversations again.
+pub(crate) fn end_silence(paths: &Paths) -> String {
+    if !clite_cron::initiative::InitiativeState::for_home(paths).resume() {
+        return NOT_NOTED.into();
+    }
+    "Oke, aku boleh memulai percakapan lagi (paling banyak sesuai initiative.max_per_day).".into()
+}
+
+/// The state file could not be written: nothing has changed.
+const NOT_NOTED: &str = "Maaf, itu gagal disimpan (lihat log); coba lagi.";
 
 impl Runner {
     /// Whether `source` is the chat the autonomous loop talks to (`autonomy.escalate_to`; a

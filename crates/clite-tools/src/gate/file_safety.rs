@@ -125,7 +125,8 @@ impl Scope {
             guard_files.push(home.join("cron").join("autonomy").join("STOP"));
         }
         let mut own_names: Vec<String> = OWN_NAMES.iter().map(|s| s.to_string()).collect();
-        if let Some(name) = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_owned())) {
+        let program = clite_core::process::own_program();
+        if let Some(name) = program.ok().and_then(|p| p.file_name().map(|n| n.to_owned())) {
             let name = name.to_string_lossy().to_lowercase();
             // A test harness binary is not a name the model would type; keep real ones only.
             if name.starts_with("clite") && !own_names.contains(&name) {
@@ -256,7 +257,7 @@ fn static_core_roots() -> &'static [PathBuf] {
             }
         };
         let mut workspaces: Vec<PathBuf> = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
+        if let Ok(exe) = clite_core::process::own_program() {
             add(exe.clone());
             if let Ok(real) = std::fs::canonicalize(&exe) {
                 add(real.clone());

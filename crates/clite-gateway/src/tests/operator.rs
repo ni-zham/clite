@@ -89,8 +89,10 @@ async fn only_the_operator_can_press_the_autonomous_loops_buttons() {
     let h =
         harness_with("autonomy:\n  escalate_to: local:alice\n", LocalAdapter::new(&["alice", "bob"])).await;
     let home = clite_cron::Autonomy::for_home(&h.runner.paths, &h.runner.config());
-    let entry =
-        home.broker.request("t1", "clean", "run: rm -rf build", "it deletes files", clite_cron::now());
+    let entry = home
+        .broker
+        .request("t1", "clean", "run: rm -rf build", "it deletes files", clite_cron::now())
+        .unwrap();
     let request = entry["id"].as_str().unwrap().to_string();
     let buttons = clite_cron::operator::approval_buttons(&request);
     h.runner

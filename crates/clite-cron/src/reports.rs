@@ -4,19 +4,17 @@
 //! rolling daily digest). Everything goes out through the scheduler's [`Deliverer`], the same
 //! messaging path cron jobs use.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset, Timelike};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::answers::Autonomy;
 use crate::goals::{ACTIVE, GoalStore};
 use crate::operator::question_buttons;
 use crate::scheduler::Deliverer;
-use crate::settings::AutonomySettings;
-use crate::tasks::{ESCALATED, Task, clip, id, num, status, text};
-use crate::write_json;
+use crate::settings::{AutonomySettings, is_chat};
+use crate::tasks::{ESCALATED, Task, clip, escalated_at, given_up, id, int, num, status, text};
 
 pub type Deliver = Option<Arc<dyn Deliverer>>;
 
@@ -61,6 +59,11 @@ pub fn escalation_target(task: &Task, settings: &AutonomySettings) -> String {
     }
 }
 
+/// Whether there is a chat that news of `task` can go to.
+fn has_chat(task: &Task, deliver: &Deliver, settings: &AutonomySettings) -> bool {
+    deliver.is_some() && is_chat(&escalation_target(task, settings))
+}
+
 /// Send `message` about `task`; `false` when there is nowhere to send it or it failed (the
 /// task's state is on disk either way).
 pub async fn notify(
@@ -71,11 +74,8 @@ pub async fn notify(
     label: &str,
     buttons: Option<Value>,
 ) -> bool {
+    let Some(deliver) = deliver.as_ref().filter(|_| has_chat(task, deliver, settings)) else { return false };
     let target = escalation_target(task, settings);
-    let Some(deliver) = deliver else { return false };
-    if target.is_empty() || target == "local" {
-        return false;
-    }
     let mut job = json!({
         "id": id(task),
         "name": format!("{label}: {}", text(task, "title")),
@@ -108,8 +108,46 @@ pub fn question_text(task: &Task, hours: f64, reminder: bool) -> String {
     lines.join("\n\n")
 }
 
-/// Remind once halfway; at the timeout, continue with the stated default (if any). Returns
-/// how many tasks resumed with their default. A question without a default keeps waiting:
+/// When the operator was told what an escalated task waits for.
+const TOLD: &str = "escalation_notified_at";
+/// How long a message about an escalated task that could not be sent is tried again.
+const TELL_SECONDS: f64 = 86400.0;
+
+/// Tell the operator what an escalated task waits for, once: the question with its buttons, or
+/// that the task was given up. Whoever claims the notice sends it. One that could not be sent is
+/// given back, and [`settle_escalations`] tries it again.
+pub async fn tell_escalation(
+    home: &Autonomy,
+    task: &Task,
+    deliver: &Deliver,
+    settings: &AutonomySettings,
+    now: f64,
+) {
+    if !has_chat(task, deliver, settings) || !home.queue.claim_notice(id(task), TOLD, now) {
+        return;
+    }
+    let sent = if given_up(task) {
+        let why = text(task, "escalation");
+        let attempts = int(task, "attempts");
+        let message = match why.strip_prefix("failed after ").and_then(|w| w.split_once(": ")) {
+            Some((_, error)) if attempts == 1 => format!("Gave up after 1 attempt: {error}"),
+            Some((_, error)) => format!("Gave up after {attempts} attempts: {error}"),
+            None => format!("Gave up: {why}"),
+        };
+        notify(task, &message, deliver, settings, "failed", None).await
+    } else {
+        let buttons = question_buttons(id(task), !text(task, "escalation_default").is_empty());
+        let message = question_text(task, settings.escalation_timeout_hours, false);
+        notify(task, &message, deliver, settings, "needs you", Some(buttons)).await
+    };
+    if !sent {
+        home.queue.release_notice(id(task), TOLD);
+    }
+}
+
+/// Tell the operator what they have not heard of yet (the chat was down, or no run was left to
+/// say it). Remind once halfway; at the timeout, continue with the stated default (if any).
+/// Returns how many tasks resumed with their default. A question without a default keeps waiting:
 /// proceeding blind is exactly what a person was asked to prevent.
 pub async fn settle_escalations(
     home: &Autonomy,
@@ -118,14 +156,15 @@ pub async fn settle_escalations(
     now: f64,
 ) -> usize {
     let hours = settings.escalation_timeout_hours;
-    if hours <= 0.0 {
-        return 0;
-    }
+    let reachable = crate::channels::degraded(&home.queue.directory).is_none();
     let mut resumed = 0;
     for task in home.queue.list(Some(ESCALATED)) {
+        if reachable && num(&task, TOLD) <= 0.0 && now - escalated_at(&task) < TELL_SECONDS {
+            tell_escalation(home, &task, deliver, settings, now).await;
+        }
         let asked = num(&task, "escalated_at");
-        if asked <= 0.0 {
-            continue;
+        if asked <= 0.0 || hours <= 0.0 {
+            continue; // given up, or questions wait for ever
         }
         let waited = now - asked;
         let default = text(&task, "escalation_default");
@@ -158,13 +197,8 @@ pub async fn settle_escalations(
 
 // ── the daily report ─────────────────────────────────────────────────────────────────────
 
-fn read_json(path: &Path) -> serde_json::Map<String, Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
-}
+/// Guards `digest.json` and `brief.json`.
+const DIGEST_LOCK: &str = ".digest.lock";
 
 fn titles(items: &[&Task], prefix: &str, limit: usize) -> String {
     items
@@ -215,20 +249,16 @@ pub async fn daily_digest(home: &Autonomy, deliver: &Deliver, settings: &Autonom
         return morning_brief(home, deliver, settings, now).await;
     }
     let Some(target) = operator_target(settings, deliver) else { return false };
-    let dir = &home.queue.directory;
-    let path = dir.join("digest.json");
-    let last = {
-        let Ok(_lock) = clite_core::FileLock::acquire(&dir.join(".digest.lock")) else { return false };
-        let last = read_json(&path).get("sent_at").and_then(Value::as_f64).unwrap_or(0.0);
-        if last <= 0.0 || now - last < 86400.0 {
-            if last <= 0.0 {
-                let _ = write_json(&path, &json!({"sent_at": now})); // the first day starts now
-            }
-            return false;
+    let path = home.queue.directory.join("digest.json");
+    let claimed = crate::try_change(&path, DIGEST_LOCK, |data: &mut Map<String, Value>| {
+        let last = data.get("sent_at").and_then(Value::as_f64).unwrap_or(0.0);
+        if last > 0.0 && now - last < 86400.0 {
+            return None;
         }
-        let _ = write_json(&path, &json!({"sent_at": now}));
-        last
-    };
+        data.insert("sent_at".into(), json!(now));
+        (last > 0.0).then_some(last) // without one before, the first day starts now
+    });
+    let Some(last) = claimed.flatten() else { return false };
     let tasks = home.queue.list(None);
     let since = |t: &&Task| num(t, "finished_at") >= last;
     let done: Vec<&Task> = tasks.iter().filter(|t| status(t) == "done").filter(since).collect();
@@ -267,9 +297,9 @@ pub async fn daily_digest(home: &Autonomy, deliver: &Deliver, settings: &Autonom
     let job = json!({"id": "digest", "name": "C-lite daily", "deliver": target, "origin": null});
     if let Err(e) = deliver.as_ref().unwrap().deliver(&job, &lines.join("\n\n")).await {
         tracing::warn!("daily digest not delivered: {e}");
-        if let Ok(_lock) = clite_core::FileLock::acquire(&dir.join(".digest.lock")) {
-            let _ = write_json(&path, &json!({"sent_at": last})); // give the claim back
-        }
+        crate::try_change(&path, DIGEST_LOCK, |data: &mut Map<String, Value>| {
+            data.insert("sent_at".into(), json!(last)); // give the claim back
+        });
         return false;
     }
     true
@@ -282,30 +312,31 @@ fn brief_due(home: &Autonomy, settings: &AutonomySettings, now: f64) -> Option<f
     if in_quiet_hours(now, &settings.quiet_hours, &settings.timezone) || local.hour() >= 22 {
         return None; // not in the middle of the night, and not as a late-evening surprise
     }
-    let dir = &home.queue.directory;
-    let path = dir.join("brief.json");
     let today = local.format("%Y-%m-%d").to_string();
-    let _lock = clite_core::FileLock::acquire(&dir.join(".digest.lock")).ok()?;
-    let data = read_json(&path);
-    if data.is_empty() {
-        let _ = write_json(&path, &json!({"date": today, "sent_at": now})); // the first brief is tomorrow's
-        return None;
-    }
-    if data.get("date").and_then(Value::as_str) == Some(today.as_str()) {
-        return None;
-    }
-    let last = data.get("sent_at").and_then(Value::as_f64).filter(|v| *v > 0.0).unwrap_or(now - 86400.0);
-    let _ = write_json(&path, &json!({"date": today, "sent_at": now, "previous": data}));
-    Some(last)
+    let path = home.queue.directory.join("brief.json");
+    crate::try_change(&path, DIGEST_LOCK, |data: &mut Map<String, Value>| {
+        if data.get("date").and_then(Value::as_str) == Some(today.as_str()) {
+            return None;
+        }
+        let mut previous = std::mem::take(data);
+        previous.remove("previous");
+        data.insert("date".into(), json!(today));
+        data.insert("sent_at".into(), json!(now));
+        if previous.is_empty() {
+            return None; // the first brief is tomorrow's
+        }
+        let last = previous.get("sent_at").and_then(Value::as_f64).filter(|v| *v > 0.0);
+        data.insert("previous".into(), Value::Object(previous));
+        Some(last.unwrap_or(now - 86400.0))
+    })
+    .flatten()
 }
 
 fn give_back(home: &Autonomy) {
-    let dir = &home.queue.directory;
-    let path = dir.join("brief.json");
-    if let Ok(_lock) = clite_core::FileLock::acquire(&dir.join(".digest.lock")) {
-        let previous = read_json(&path).get("previous").cloned().unwrap_or_else(|| json!({}));
-        let _ = write_json(&path, &previous);
-    }
+    let path = home.queue.directory.join("brief.json");
+    crate::try_change(&path, DIGEST_LOCK, |data: &mut Map<String, Value>| {
+        *data = data.remove("previous").and_then(|p| p.as_object().cloned()).unwrap_or_default();
+    });
 }
 
 static DATE: once_cell::sync::Lazy<regex::Regex> =
@@ -473,7 +504,9 @@ mod tests {
         let (_d, home, sink, deliver, settings) = setup();
         let t = home.queue.add(NewTask::new("deploy"), NOON).unwrap().unwrap();
         home.queue.claim("w", 600.0, NOON).unwrap();
-        home.queue.escalate(id(&t), "w", "Which host?", "", "use staging", NOON).unwrap();
+        let asked = home.queue.escalate(id(&t), "w", "Which host?", "", "use staging", NOON).unwrap();
+        tell_escalation(&home, &asked, &deliver, &settings, NOON).await;
+        assert_eq!(sink.sent.lock().unwrap().drain(..).count(), 1);
         assert_eq!(settle_escalations(&home, &deliver, &settings, NOON + 3600.0).await, 0);
         assert!(sink.sent.lock().unwrap().is_empty());
         assert_eq!(settle_escalations(&home, &deliver, &settings, NOON + 7.0 * 3600.0).await, 0);
@@ -488,6 +521,31 @@ mod tests {
         let task = home.queue.get(id(&t)).unwrap();
         assert_eq!(status(&task), "pending");
         assert!(text(&task, "human_reply").contains("use staging"));
+    }
+
+    #[tokio::test]
+    async fn what_the_chat_missed_is_told_once_it_is_back() {
+        let (_d, home, sink, deliver, settings) = setup();
+        let mut waiting = Vec::new();
+        for (title, attempts) in [("deploy", 3), ("backup", 1)] {
+            let new = NewTask { max_attempts: attempts, ..NewTask::new(title) };
+            let task = home.queue.add(new, NOON).unwrap().unwrap();
+            home.queue.claim_one(id(&task), "w", 600.0, NOON).unwrap().unwrap();
+            waiting.push(id(&task).to_string());
+        }
+        *sink.down.lock().unwrap() = true;
+        let asked = home.queue.escalate(&waiting[0], "w", "Which host?", "", "", NOON).unwrap();
+        tell_escalation(&home, &asked, &deliver, &settings, NOON).await;
+        // This one was given up by a worker that ended before it could say so.
+        home.queue.fail(&waiting[1], "w", crate::tasks::Failure::new("disk full"), NOON).unwrap();
+        *sink.down.lock().unwrap() = false;
+        for later in [60.0, 120.0] {
+            settle_escalations(&home, &deliver, &settings, NOON + later).await;
+        }
+        let sent: Vec<String> = sink.sent.lock().unwrap().iter().map(|(_, text)| text.clone()).collect();
+        assert_eq!(sent.len(), 2, "each once: {sent:?}");
+        assert!(sent.iter().any(|text| text.contains("Which host?")));
+        assert!(sent.iter().any(|text| text.starts_with("Gave up after 1 attempt: disk full")));
     }
 
     #[tokio::test]

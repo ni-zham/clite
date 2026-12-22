@@ -412,8 +412,10 @@ async fn an_operator_approval_button_is_answered_through_slack() {
     runner.start();
     s.fake.wait_connected().await;
     let home = clite_cron::Autonomy::for_home(&paths, &Config::default());
-    let entry =
-        home.broker.request("t1", "clean", "run: rm -rf build", "it deletes files", clite_cron::now());
+    let entry = home
+        .broker
+        .request("t1", "clean", "run: rm -rf build", "it deletes files", clite_cron::now())
+        .unwrap();
     let request = entry["id"].as_str().unwrap().to_string();
     let buttons = clite_cron::operator::approval_buttons(&request);
     runner

@@ -99,11 +99,6 @@ fn cronjob(store: &JobStore, args: &Value, ctx: &ToolContext) -> Result<String, 
         }
         "create" => {
             let max_jobs = ctx.config.get_u64("cron.max_jobs_from_tool").unwrap_or(20) as usize;
-            if max_jobs > 0 && store.list()?.len() >= max_jobs {
-                return Ok(tool_error(format!(
-                    "cron job limit reached ({max_jobs}); remove or pause an existing job first"
-                )));
-            }
             let deliver = arg_str(args, "deliver");
             let job = store.create(
                 NewJob {
@@ -114,6 +109,7 @@ fn cronjob(store: &JobStore, args: &Value, ctx: &ToolContext) -> Result<String, 
                     repeat: args.get("repeat").cloned().unwrap_or(Value::Null),
                     skills: str_list(args.get("skills")),
                     origin: Some(origin(ctx)),
+                    max_jobs: Some(max_jobs).filter(|max| *max > 0),
                     ..NewJob::default()
                 },
                 now,
@@ -309,7 +305,7 @@ impl Tool for AgentTaskTool {
 
 fn task_action(action: &str, args: &Value, ctx: &ToolContext) -> Result<String, crate::tasks::TaskError> {
     use crate::settings::safety_setting;
-    use crate::tasks::{NewTask, OPEN_STATES, TaskQueue, status, text};
+    use crate::tasks::{NewTask, TaskQueue};
 
     let config = &ctx.config;
     let queue = TaskQueue::for_home(&ctx.paths);
@@ -318,20 +314,6 @@ fn task_action(action: &str, args: &Value, ctx: &ToolContext) -> Result<String, 
     match action {
         "add" => {
             let limit = safety_setting(config, "autonomy.max_tasks_from_tool", 10.0) as usize;
-            let mine = queue
-                .list(None)
-                .iter()
-                .filter(|t| {
-                    let source = text(t, "source");
-                    (source.starts_with("agent") || source.starts_with("followup:"))
-                        && OPEN_STATES.contains(&status(t))
-                })
-                .count();
-            if limit > 0 && mine >= limit {
-                return Ok(tool_error(format!(
-                    "open task limit reached ({limit}); cancel or wait for existing tasks"
-                )));
-            }
             let verify: Map<String, Value> = args
                 .get("verify")
                 .and_then(Value::as_object)
@@ -364,6 +346,7 @@ fn task_action(action: &str, args: &Value, ctx: &ToolContext) -> Result<String, 
                 deliver,
                 origin: Some(origin),
                 max_open: Some(safety_setting(config, "autonomy.max_open_tasks", 50.0) as usize),
+                max_by_agents: Some(limit).filter(|limit| *limit > 0),
                 plan: args.get("plan").is_some_and(truthy),
                 depends_on: str_list(args.get("after")),
                 resources: str_list(args.get("resources")),

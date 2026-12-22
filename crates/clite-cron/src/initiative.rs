@@ -41,27 +41,33 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use clite_core::Paths;
 use clite_core::config::Config;
+use clite_core::signals::SignalKind;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{Map, Value, json};
+use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 
 use crate::answers::Autonomy;
 use crate::goals::{ACTIVE, GoalStore};
 use crate::habits::{HabitStore, Habits};
 use crate::reports::{in_quiet_hours, local_time};
-use crate::scheduler::{JobRunner, SideModel};
-use crate::tasks::{ESCALATED, PROPOSED, Task, clip, num, status, text};
+use crate::scheduler::{JobRunner, SideModel, UntilStopped};
+use crate::tasks::{ESCALATED, PROPOSED, clip, escalated_at, given_up, status, text};
+use crate::wake::{Due, Plan, Why};
+use crate::{items, keep_last, list_mut};
 
 pub const TOPIC_COOLDOWN_SECONDS: f64 = 7.0 * 86400.0;
 pub const MAX_UNANSWERED_PER_TOPIC: usize = 2;
 /// A reply later than this does not count as an answer.
 pub const ANSWER_WINDOW_SECONDS: f64 = 24.0 * 3600.0;
 const KEEP: usize = 200;
+const LOCK: &str = ".initiative.lock";
 
 /// Posts one message into the operator's conversation, with the `ref` its answers are
 /// recorded under; `false` when it could not.
@@ -211,39 +217,24 @@ impl InitiativeState {
         self.directory.join("initiative.json")
     }
 
+    /// The state; `asked`, the conversations started so far, is always there.
     pub fn read(&self) -> Map<String, Value> {
-        let mut data = std::fs::read_to_string(self.path())
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        if !data.get("asked").is_some_and(Value::is_array) {
-            data.insert("asked".into(), json!([]));
-        }
+        let mut data = crate::load(&self.path());
+        list_mut(&mut data, "asked");
         data
     }
 
     fn change<T>(&self, f: impl FnOnce(&mut Map<String, Value>) -> T) -> Option<T> {
-        let _ = std::fs::create_dir_all(&self.directory);
-        let _lock = clite_core::FileLock::acquire(&self.directory.join(".initiative.lock")).ok()?;
-        let mut data = self.read();
-        let out = f(&mut data);
-        if let Some(asked) = data.get_mut("asked").and_then(Value::as_array_mut) {
-            let skip = asked.len().saturating_sub(KEEP);
-            asked.drain(..skip);
-        }
-        let bytes = serde_json::to_vec_pretty(&data).unwrap_or_default();
-        if let Err(e) = clite_core::io::atomic_write(&self.path(), &bytes) {
-            tracing::warn!("could not write the initiative state: {e}");
-        }
-        Some(out)
+        crate::try_change(&self.path(), LOCK, |data: &mut Map<String, Value>| {
+            let out = f(data);
+            keep_last(list_mut(data, "asked"), KEEP);
+            out
+        })
     }
 
     pub fn record(&self, topic: &Topic, message: &str, now: f64) {
         self.change(|data| {
-            data["asked"]
-                .as_array_mut()
-                .unwrap()
+            list_mut(data, "asked")
                 .push(json!({"at": now, "topic": topic.key, "kind": topic.kind, "text": clip(message, 600)}));
         });
     }
@@ -253,7 +244,7 @@ impl InitiativeState {
     pub fn note_user_message(&self, now: f64) {
         clite_core::signals::emit(clite_core::signals::SignalKind::UserMessage, "operator chat");
         let open = |data: &Map<String, Value>| {
-            data["asked"].as_array().and_then(|a| a.last()).is_some_and(|last| {
+            items(data, "asked").last().is_some_and(|last| {
                 last.get("answered_at").is_none_or(Value::is_null)
                     && now - last["at"].as_f64().unwrap_or(0.0) < ANSWER_WINDOW_SECONDS
             })
@@ -264,20 +255,20 @@ impl InitiativeState {
         }
         self.change(|data| {
             data.insert("last_user_at".into(), json!(now));
-            if open(data) {
-                let last = data["asked"].as_array_mut().unwrap().last_mut().unwrap();
-                last["answered_at"] = json!(now);
+            if open(data)
+                && let Some(Value::Object(last)) = list_mut(data, "asked").last_mut()
+            {
+                last.insert("answered_at".into(), json!(now));
             }
         });
     }
 
-    /// Start no conversation until `until` (`None`: until [`InitiativeState::resume`]).
-    pub fn silence(&self, until: Option<f64>) {
+    /// Start no conversation until `until` (`None`: until [`InitiativeState::resume`]). `false`
+    /// when that could not be written down.
+    pub fn silence(&self, until: Option<f64>) -> bool {
         // JSON has no infinity: "forever" is a date far away.
         let until = until.unwrap_or(f64::from(u32::MAX) * 100.0);
-        self.change(|data| {
-            data.insert("quiet_until".into(), json!(until));
-        });
+        self.change(|data| data.insert("quiet_until".into(), json!(until))).is_some()
     }
 
     /// A question is waiting for an hour the user is usually around in; `true` when this is
@@ -294,10 +285,9 @@ impl InitiativeState {
         .unwrap_or(false)
     }
 
-    pub fn resume(&self) {
-        self.change(|data| {
-            data.remove("quiet_until");
-        });
+    /// Start conversations again. `false` when that could not be written down.
+    pub fn resume(&self) -> bool {
+        self.change(|data| data.remove("quiet_until")).is_some()
     }
 }
 
@@ -365,21 +355,6 @@ fn age(seconds: f64) -> String {
     if hours < 48.0 { format!("{hours:.0} hours") } else { format!("{:.0} days", hours / 24.0) }
 }
 
-fn escalated_at(task: &Task) -> f64 {
-    let at = num(task, "escalated_at");
-    if at > 0.0 {
-        return at;
-    }
-    task.get("history")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .rev()
-        .find(|e| e.get("event").and_then(Value::as_str) == Some("escalated"))
-        .and_then(|e| e.get("at").and_then(Value::as_f64))
-        .unwrap_or(0.0)
-}
-
 /// Escalated tasks (a question, or attempts ran out) waiting 6 h+, proposals waiting 12 h+.
 /// Each was already announced once; this is the conversational follow-up.
 fn task_topics(home: &Autonomy, now: f64) -> Vec<Topic> {
@@ -394,7 +369,7 @@ fn task_topics(home: &Autonomy, now: f64) -> Vec<Topic> {
                     continue;
                 }
                 let what = clip(&text(&task, "escalation"), 300);
-                let failed = what.starts_with("failed after") || what.starts_with("Gave up");
+                let failed = given_up(&task);
                 topics.push(Topic {
                     key: format!("task:{id}:{}", if failed { "failed" } else { "question" }),
                     kind: "task".into(),
@@ -754,77 +729,102 @@ pub struct InitiativeLoop {
 
 impl InitiativeLoop {
     pub async fn run(self, stop: CancellationToken) {
-        use crate::wake::{Due, Plan, Why};
-        use tokio::sync::broadcast::error::RecvError;
         let mut signals = clite_core::signals::subscribe();
         let state = InitiativeState::for_home(&self.paths);
-        let habit_store = HabitStore::new(&state.directory);
-        // The settings with the learned habits in force (how long the user counts as active).
-        let settings_now = || {
-            let config = Config::load(&self.paths.config_file()).unwrap_or_default();
-            let settings = InitiativeSettings::from_config(&config);
-            (settings.with_habits(&habit_store.read()), config)
-        };
-        let last_user =
-            |s: &InitiativeState| s.read().get("last_user_at").and_then(Value::as_f64).unwrap_or(0.0);
-        let mut plan = Plan::new(crate::now(), last_user(&state), &settings_now().0);
-        loop {
-            let (settings, config) = settings_now();
+        let mut plan = None;
+        while !stop.is_cancelled() {
+            let config = match Config::load(&self.paths.config_file()) {
+                Ok(config) => config,
+                Err(e) => {
+                    // Not with the defaults: the user may have turned it off.
+                    tracing::warn!("no initiative while the config cannot be read: {e:#}");
+                    let _ = stop.run_until_cancelled(tokio::time::sleep(Duration::from_secs(60))).await;
+                    continue;
+                }
+            };
+            // With the learned habits in force: how long the user counts as active.
+            let habits = HabitStore::new(&state.directory).read();
+            let settings = InitiativeSettings::from_config(&config).with_habits(&habits);
+            let plan = plan.get_or_insert_with(|| {
+                let last_user = state.read().get("last_user_at").and_then(Value::as_f64).unwrap_or(0.0);
+                Plan::new(crate::now(), last_user, &settings)
+            });
             let wait = clite_core::seconds((plan.next(&settings) - crate::now()).clamp(0.0, 86_400.0));
             tokio::select! {
                 _ = stop.cancelled() => return,
-                received = signals.recv() => match received {
-                    Ok(signal) => {
-                        tracing::debug!("initiative heard {} ({})", signal.kind.as_str(), signal.detail);
-                        plan.signal(signal.kind, crate::now(), &settings);
-                    }
-                    // Missed some: something happened, so look.
-                    Err(RecvError::Lagged(_)) => {
-                        plan.signal(clite_core::signals::SignalKind::MemoryChanged, crate::now(), &settings)
-                    }
-                    Err(RecvError::Closed) => return,
-                },
-                _ = tokio::time::sleep(wait) => {
-                    let now = crate::now();
-                    match plan.take(now, &settings) {
-                        Some(Due::Reflect) => {
-                            if let Some(done) = crate::wake::reflect(&self.paths, &config, settings.idle_minutes * 60.0).await {
-                                tracing::info!("initiative reflected on the quiet conversation: {done}");
-                            }
+                received = signals.recv() => {
+                    match received {
+                        Ok(signal) => {
+                            tracing::debug!("initiative heard {} ({})", signal.kind.as_str(), signal.detail);
+                            plan.signal(signal.kind, crate::now(), &settings);
                         }
-                        Some(Due::Look(why)) => {
-                            let home = Autonomy::for_home(&self.paths, &config);
-                            crate::watches::WatchStore::for_home(&home).scan(&home, now);
-                            if crate::spending::lean(&home, now) {
-                                continue; // the budget is for the work, not for small talk
-                            }
-                            let habits = if settings.learn_habits {
-                                habit_store.refresh(&self.paths.state_db(), &state.read(), now, &settings.timezone, false)
-                            } else {
-                                Habits::default()
-                            };
-                            let settings = settings.with_habits(&habits);
-                            let side = self.runner.side_model();
-                            let asked =
-                                initiative_tick(&home, &state, &settings, side.as_deref(), self.post.as_ref(), now)
-                                    .await;
-                            if asked.is_none() {
-                                if why != Why::Clock
-                                    && let Some(until) = active_until(now, &state.read(), &settings)
-                                {
-                                    plan.defer(until + 1.0);
-                                } else if let Some(until) = habits.wait_until(now, &settings.timezone) {
-                                    // An hour the user is rarely around in: look again when they
-                                    // usually are.
-                                    plan.defer(until);
-                                }
-                            }
+                        // Missed some: something happened, so look.
+                        Err(RecvError::Lagged(_)) => {
+                            plan.signal(SignalKind::MemoryChanged, crate::now(), &settings)
                         }
-                        None => {}
+                        Err(RecvError::Closed) => return,
+                    }
+                    continue;
+                }
+                _ = tokio::time::sleep(wait) => {}
+            }
+            match plan.take(crate::now(), &settings) {
+                Some(Due::Reflect) => {
+                    let quiet = settings.idle_minutes * 60.0;
+                    if let Some(done) = crate::wake::reflect(&self.paths, &config, quiet, &stop).await {
+                        tracing::info!("initiative reflected on the quiet conversation: {done}");
                     }
                 }
+                Some(Due::Look(why)) => {
+                    if let Some(until) = self.look(&config, &state, why, &stop).await {
+                        plan.defer(until);
+                    }
+                }
+                None => {}
             }
         }
+    }
+
+    /// Look for something worth a question. A moment to look again, when this was not a good one.
+    async fn look(
+        &self,
+        config: &Config,
+        state: &InitiativeState,
+        why: Why,
+        stop: &CancellationToken,
+    ) -> Option<f64> {
+        let now = crate::now();
+        let home = Autonomy::for_home(&self.paths, config);
+        let settings = InitiativeSettings::from_config(config);
+        // This reads the sessions and what is new since the last look.
+        let (h, dir, db) = (home.clone(), state.clone(), self.paths.state_db());
+        let (learn, zone) = (settings.learn_habits, settings.timezone.clone());
+        let read = tokio::task::spawn_blocking(move || {
+            crate::watches::WatchStore::for_home(&h).scan(&h, now);
+            if crate::spending::lean(&h, now) {
+                return None; // the budget is for the work, not for small talk
+            }
+            let store = HabitStore::new(&dir.directory);
+            Some(if learn { store.refresh(&db, &dir.read(), now, &zone, false) } else { Habits::default() })
+        });
+        let habits = read.await.unwrap_or_else(|e| {
+            tracing::warn!("the initiative's look failed: {e}");
+            None
+        })?;
+        let settings = settings.with_habits(&habits);
+        let side = self.runner.side_model().map(|inner| UntilStopped { inner, stop: stop.clone() });
+        let side = side.as_ref().map(|side| side as &dyn SideModel);
+        let asked = initiative_tick(&home, state, &settings, side, self.post.as_ref(), now).await;
+        if asked.is_some() {
+            return None;
+        }
+        if why != Why::Clock
+            && let Some(until) = active_until(now, &state.read(), &settings)
+        {
+            return Some(until + 1.0);
+        }
+        // An hour the user is rarely around in: look again when they usually are.
+        habits.wait_until(now, &settings.timezone)
     }
 
     pub fn spawn(self, stop: CancellationToken) -> tokio::task::JoinHandle<()> {

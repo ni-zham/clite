@@ -1,9 +1,14 @@
 //! Running scheduled jobs (port of `cron/scheduler.py`).
 //!
-//! [`tick`] runs every job that is due, once. It is called by the background [`Scheduler`]
-//! (inside `clite-rust gateway run`, `serve --gateway` and `cron daemon`) or by an external
-//! timer running `clite-rust cron tick`. A lock file makes overlapping ticks harmless: the
-//! second one returns at once.
+//! [`tick`] runs every job that is due, once: an external timer calls it through
+//! `clite-rust cron tick`. The background [`Scheduler`] (inside `clite-rust gateway run`,
+//! `serve --gateway` and `cron daemon`) does the same every minute, and does not wait for a job
+//! that takes long. Any number of them may look at the same jobs: a job is noted as run before it
+//! starts (at most once), it never runs twice at the same time, and `cron.max_concurrent_jobs`
+//! holds for all of them together. A job that finds no place waits, and is still due.
+//!
+//! When clite stops, a running job is interrupted and recorded as [`STOPPED`]. One that had not
+//! done anything yet runs again after the start.
 //!
 //! The agent itself stays outside this crate: a [`JobRunner`] runs one prompt in a fresh
 //! unattended session, and a [`Deliverer`] sends an output to a chat. Both are traits, so the
@@ -15,9 +20,12 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use clite_core::{Config, InstanceLock, Paths, Usage};
+use futures::StreamExt;
 use serde_json::{Value, json};
+use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+use crate::channels::Channels;
 use crate::history::CronHistory;
 use crate::jobs::{Job, JobStore};
 use crate::verify::verify_output;
@@ -27,6 +35,8 @@ pub const TICK_SECONDS: u64 = 60;
 /// A job this late is "missed while nothing was running", not "due now".
 pub const MISSED_GRACE_SECONDS: f64 = 300.0;
 pub const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
+/// The status of a run that ended because clite stopped: not the job's failure.
+pub const STOPPED: &str = "stopped";
 
 /// One unattended run the runner should make.
 #[derive(Debug, Clone, Default)]
@@ -179,6 +189,29 @@ impl SideModel for Tally {
         spent.0 += reply.tokens;
         spent.1 += reply.cost_usd;
         Ok(reply)
+    }
+}
+
+/// A side model whose calls end when clite stops.
+pub(crate) struct UntilStopped {
+    pub(crate) inner: Arc<dyn SideModel>,
+    pub(crate) stop: CancellationToken,
+}
+
+#[async_trait]
+impl SideModel for UntilStopped {
+    async fn complete(
+        &self,
+        task: &str,
+        prompt: &str,
+        max_tokens: u64,
+        temperature: f64,
+    ) -> anyhow::Result<SideReply> {
+        let reply = self.inner.complete(task, prompt, max_tokens, temperature);
+        self.stop
+            .run_until_cancelled(reply)
+            .await
+            .unwrap_or_else(|| Err(anyhow::anyhow!("clite is stopping")))
     }
 }
 
@@ -374,41 +407,123 @@ impl Delivery<'_> {
     }
 }
 
-/// Run one (already dispatched) job in a fresh session and record the outcome.
-pub async fn run_job(
-    job: &Job,
+/// A job whose turn it is: noted as run, and held so that nobody else runs it meanwhile.
+struct Started {
+    job: Job,
+    /// The job before this run was noted.
+    before: Job,
+    at: f64,
+    _turn: InstanceLock,
+    _place: InstanceLock,
+}
+
+enum Start {
+    Run(Box<Started>),
+    /// As many jobs run as may at a time, or this one still does: it stays due.
+    Wait,
+    /// It is not to run any more.
+    Not,
+}
+
+/// One of the `most` places for running jobs, shared by every process of the home.
+fn place(cron_dir: &Path, most: usize) -> std::io::Result<Option<InstanceLock>> {
+    for n in 0..most.max(1) {
+        let path = cron_dir.join(".places").join(format!("{n}.lock"));
+        if !InstanceLock::is_held(&path)
+            && let Some(place) = InstanceLock::try_acquire(&path)?
+        {
+            return Ok(Some(place));
+        }
+    }
+    Ok(None)
+}
+
+/// Take `job`, which was seen due, for a run that begins now.
+fn start(store: &JobStore, job: Job, options: &TickOptions, watch: &Watch, now: f64) -> Start {
+    if !options.catch_up_missed && job.next_run_at.is_some_and(|at| watch.missed(at)) {
+        if let Err(e) = store.skip_missed(&job.id, now) {
+            tracing::info!("cron job {} changed before its run: {e}", job.id);
+        }
+        return Start::Not;
+    }
+    let turn = store.run_lock(&job.id);
+    let held = if InstanceLock::is_held(&turn) {
+        Ok(None)
+    } else {
+        place(&store.directory, options.max_concurrent)
+            .and_then(|place| Ok(place.zip(InstanceLock::try_acquire(&turn)?)))
+    };
+    let (_place, _turn) = match held {
+        Ok(Some(held)) => held,
+        Ok(None) => return Start::Wait,
+        Err(e) => {
+            tracing::warn!("cron job {} waits, its lock cannot be taken: {e}", job.id);
+            return Start::Wait;
+        }
+    };
+    // The list was read without a lock: whether the job is (still) due is looked at again as it is
+    // noted. That comes before the run, so that it runs at most once.
+    match store.mark_dispatched(&job.id, now, true) {
+        Ok(Some(noted)) => Start::Run(Box::new(Started { job: noted, before: job, at: now, _turn, _place })),
+        Ok(None) => Start::Not,
+        Err(e) => {
+            tracing::info!("cron job {} changed before its run: {e}", job.id);
+            Start::Not
+        }
+    }
+}
+
+/// Run a job in a fresh session and record the outcome.
+async fn run_job(
+    started: Started,
     store: &JobStore,
     runner: &dyn JobRunner,
     deliver: Option<&Arc<dyn Deliverer>>,
     options: &TickOptions,
-    now: f64,
+    stop: &CancellationToken,
 ) -> Value {
+    let (job, now) = (&started.job, started.at);
     let history = CronHistory::new(&store.directory);
     let clock = Instant::now();
-    let (script_output, script_error) = run_script(job, &store.directory).await;
     let mut outcome = json!({"job_id": job.id, "status": "failed", "delivered": false});
-    let request = RunRequest {
-        id: job.id.clone(),
-        label: if job.name.is_empty() { format!("cron {}", job.id) } else { job.name.clone() },
-        prompt: build_job_prompt(job, &script_output, runner),
-        model: job.model.clone(),
-        provider: job.provider.clone(),
-        toolsets: job.toolsets.clone().filter(|t| !t.is_empty()),
-        origin: job.origin.clone(),
-        inactivity_timeout: options.inactivity_timeout,
-        ..RunRequest::default()
-    };
     let mut usage = Usage::default();
-    match runner.run(request).await {
+    let mut script_error = None;
+    let mut untouched = true; // nothing was done yet that a second run would do again
+    let ran = match stop.run_until_cancelled(run_script(job, &store.directory)).await {
+        None => Err(anyhow::anyhow!("clite stopped before the run began")),
+        Some((collected, failure)) => {
+            script_error = failure;
+            let request = RunRequest {
+                id: job.id.clone(),
+                label: if job.name.is_empty() { format!("cron {}", job.id) } else { job.name.clone() },
+                prompt: build_job_prompt(job, &collected, runner),
+                model: job.model.clone(),
+                provider: job.provider.clone(),
+                toolsets: job.toolsets.clone().filter(|t| !t.is_empty()),
+                origin: job.origin.clone(),
+                inactivity_timeout: options.inactivity_timeout,
+                cancel: stop.child_token(),
+                ..RunRequest::default()
+            };
+            untouched = false;
+            runner.run(request).await
+        }
+    };
+    match ran {
         Ok(result) => {
             let text = result.text.trim().to_string();
             usage = result.usage;
+            untouched = result.tools.is_empty();
             let output_path = store
                 .save_output(&job.id, if text.is_empty() { "(no output)" } else { &text }, now)
                 .map(|p| p.display().to_string())
                 .map_err(|e| tracing::warn!("cron output for {} not saved: {e}", job.id))
                 .ok();
-            outcome["status"] = json!(if result.completed { "ok" } else { "failed" });
+            outcome["status"] = json!(match result.completed {
+                true => "ok",
+                false if stop.is_cancelled() => STOPPED,
+                false => "failed",
+            });
             outcome["output_path"] = json!(output_path);
             outcome["response"] = json!(text);
             outcome["session_id"] = json!(result.session_id);
@@ -430,21 +545,23 @@ pub async fn run_job(
                 let job_value = serde_json::to_value(job).unwrap_or_default();
                 Delivery { deliver, history: &history }.send(&job_value, &text, now, &mut outcome).await;
             }
-            let error = outcome["error"].as_str().map(str::to_string).or(result.error);
-            store.mark_finished(
-                &job.id,
-                outcome["status"].as_str().unwrap_or("failed"),
-                error.as_deref(),
-                output_path.as_deref(),
-            );
         }
         Err(e) => {
-            // One job failing must not stop the tick.
-            tracing::warn!("cron job {} failed: {e:#}", job.id);
-            outcome["status"] = json!("failed");
+            // One job failing must not stop the others.
+            let status = if stop.is_cancelled() { STOPPED } else { "failed" };
+            tracing::warn!("cron job {} {status}: {e:#}", job.id);
+            outcome["status"] = json!(status);
             outcome["error"] = json!(format!("{e:#}"));
-            store.mark_finished(&job.id, "failed", outcome["error"].as_str(), None);
         }
+    }
+    let status = outcome["status"].as_str().unwrap_or("failed");
+    if status == STOPPED && untouched {
+        // As if it had not been started: it is due again.
+        if let Err(e) = store.put_back(&started.before, now) {
+            tracing::warn!("cron job {} was stopped, and is not due again: {e}", job.id);
+        }
+    } else {
+        store.mark_finished(&job.id, status, outcome["error"].as_str(), outcome["output_path"].as_str());
     }
     history.record(json!({
         "job_id": job.id,
@@ -466,20 +583,57 @@ pub async fn run_job(
     outcome
 }
 
-type Pending<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>>;
+// ── looking for due jobs ─────────────────────────────────────────────────────────────────
 
-// ── the tick ─────────────────────────────────────────────────────────────────────────────
+/// Since when somebody has looked for due jobs, without a break. What came due before that was
+/// missed; what came due since and waits for a place was not.
+#[derive(Debug, Clone, Copy)]
+struct Watch {
+    since: f64,
+    last: f64,
+}
 
-/// One tick at a time over every process: held for the whole tick.
-pub fn tick_lock(cron_dir: &Path) -> Option<InstanceLock> {
-    InstanceLock::try_acquire(&cron_dir.join(".tick.lock")).unwrap_or_else(|e| {
-        tracing::warn!("no cron tick: its lock cannot be taken: {e}");
-        None
+impl Watch {
+    fn new(now: f64) -> Self {
+        Watch { since: now, last: now }
+    }
+
+    /// Somebody looks now, and does so every `interval`.
+    fn look(&mut self, now: f64, interval: Duration) {
+        if now - self.last > interval.as_secs_f64() + MISSED_GRACE_SECONDS || now < self.last {
+            self.since = now; // the computer slept, or its clock was changed
+        }
+        self.last = now;
+    }
+
+    fn missed(&self, due_at: f64) -> bool {
+        self.since - due_at > MISSED_GRACE_SECONDS
+    }
+}
+
+fn due_jobs(store: &JobStore, now: f64) -> Vec<Job> {
+    store.due(now).unwrap_or_else(|e| {
+        tracing::warn!("cron jobs could not be read: {e}");
+        Vec::new()
     })
 }
 
-/// Run every due job once. Returns one outcome per run; empty when another tick holds the
-/// lock or scheduling is disabled. (Goal reviews are tasks of the autonomous loop:
+async fn deliver_again(
+    store: &JobStore,
+    deliver: Option<&Arc<dyn Deliverer>>,
+    options: &TickOptions,
+    stop: &CancellationToken,
+) {
+    let Some(deliver) = deliver else { return };
+    let send = |job, text: String| {
+        let deliver = deliver.clone();
+        async move { deliver.deliver(&job, &text).await }
+    };
+    CronHistory::new(&store.directory).retry_deliveries(send, options.delivery_max_attempts, stop).await;
+}
+
+/// Run every due job once and wait for them; one outcome per run, in the order they were due.
+/// Nothing when scheduling is disabled. (Goal reviews are tasks of the autonomous loop:
 /// [`crate::goals::discover_goal_reviews`].)
 pub async fn tick(
     store: &JobStore,
@@ -487,56 +641,28 @@ pub async fn tick(
     deliver: Option<&Arc<dyn Deliverer>>,
     options: &TickOptions,
     now: f64,
+    stop: &CancellationToken,
 ) -> Vec<Value> {
     if !options.enabled {
         return Vec::new();
     }
-    let Some(_lock) = tick_lock(&store.directory) else { return Vec::new() };
-    let history = CronHistory::new(&store.directory);
-    if let Some(deliver) = deliver {
-        history
-            .retry_deliveries(
-                |job, text| {
-                    let deliver = deliver.clone();
-                    async move { deliver.deliver(&job, &text).await }
-                },
-                options.delivery_max_attempts,
-            )
-            .await;
-    }
-    let due = match store.due(now) {
-        Ok(due) => due,
-        Err(e) => {
-            tracing::warn!("cron jobs could not be read: {e}");
-            Vec::new()
-        }
-    };
-    let mut dispatched = Vec::new();
-    for job in due {
-        // The list was read without the store lock: each transition re-checks under it, and a
-        // job that changed or vanished is skipped instead of failing the tick.
-        if !options.catch_up_missed && job.next_run_at.is_some_and(|at| now - at > MISSED_GRACE_SECONDS) {
-            if let Err(e) = store.skip_missed(&job.id, now) {
-                tracing::info!("cron job {} changed before dispatch: {e}", job.id);
+    deliver_again(store, deliver, options, stop).await;
+    let clock = Instant::now();
+    let (watch, clock) = (&Watch::new(now), &clock);
+    let runs = due_jobs(store, now).into_iter().enumerate().map(|(turn, job)| async move {
+        // Only now, when there is room for it: a stop meanwhile leaves it due.
+        let at = now + clock.elapsed().as_secs() as f64;
+        match (!stop.is_cancelled()).then(|| start(store, job, options, watch, at)) {
+            Some(Start::Run(started)) => {
+                Some((turn, run_job(*started, store, runner, deliver, options, stop).await))
             }
-            continue;
+            _ => None,
         }
-        match store.mark_dispatched(&job.id, now, true) {
-            Ok(Some(job)) => dispatched.push(job), // before running: at-most-once
-            Ok(None) => {}
-            Err(e) => tracing::info!("cron job {} changed before dispatch: {e}", job.id),
-        }
-    }
-    let limit = tokio::sync::Semaphore::new(options.max_concurrent.max(1));
-    let mut runs: Vec<Pending<'_>> = Vec::new();
-    for job in &dispatched {
-        let limit = &limit;
-        runs.push(Box::pin(async move {
-            let _permit = limit.acquire().await;
-            run_job(job, store, runner, deliver, options, now).await
-        }));
-    }
-    futures::future::join_all(runs).await
+    });
+    let ended = futures::stream::iter(runs).buffer_unordered(options.max_concurrent.max(1));
+    let mut outcomes: Vec<(usize, Value)> = ended.filter_map(std::future::ready).collect().await;
+    outcomes.sort_by_key(|(turn, _)| *turn);
+    outcomes.into_iter().map(|(_, outcome)| outcome).collect()
 }
 
 // ── the background loop ──────────────────────────────────────────────────────────────────
@@ -550,54 +676,121 @@ pub struct Scheduler {
     pub interval: Duration,
 }
 
+/// What goes on beside the ticks: running jobs (their outcome), and deliveries (`None`).
+type Runs = JoinSet<Option<Value>>;
+
+/// Log how a job ended; whether it was one.
+fn report(ended: Result<Option<Value>, JoinError>) -> bool {
+    match ended {
+        Ok(None) => return false,
+        Ok(Some(o)) => tracing::info!(
+            "cron {}: {}",
+            o["job_id"].as_str().unwrap_or("?"),
+            o["status"].as_str().unwrap_or("?")
+        ),
+        Err(e) => tracing::error!("a cron job's run broke off: {e}"),
+    }
+    true
+}
+
 impl Scheduler {
     pub fn new(paths: Paths, runner: Arc<dyn JobRunner>, deliver: Option<Arc<dyn Deliverer>>) -> Self {
         Scheduler { paths, runner, deliver, interval: Duration::from_secs(TICK_SECONDS) }
     }
 
-    /// One tick with the current config and clock.
-    pub async fn tick_once(&self) -> Vec<Value> {
-        let config = Config::load(&self.paths.config_file()).unwrap_or_default();
-        let store = JobStore::for_home(&self.paths, &config);
-        let channels = crate::channels::Channels::for_home(&self.paths, &config);
-        channels.beat("cron", self.interval.as_secs_f64(), crate::now());
-        let deliver = crate::channels::resilient(self.deliver.clone(), channels);
-        let options = TickOptions::from_config(&config);
-        if options.enabled
-            && !crate::integrity::enforce_for_home(&self.paths, &config, deliver.as_ref(), crate::now())
-                .await
-                .is_empty()
-        {
-            return Vec::new(); // crucial code changed: unattended jobs wait until a person seals it again
+    /// Start what is due and has a place. `true` when a job has to wait for one.
+    async fn start_due(
+        &self,
+        config: &Config,
+        deliver: Option<&Arc<dyn Deliverer>>,
+        watch: &Watch,
+        stop: &CancellationToken,
+        runs: &mut Runs,
+    ) -> bool {
+        let options = TickOptions::from_config(config);
+        if !options.enabled {
+            return false;
         }
-        tick(&store, self.runner.as_ref(), deliver.as_ref(), &options, crate::now()).await
-    }
-
-    /// Tick until `stop` is cancelled.
-    pub async fn run(self, stop: CancellationToken) {
-        loop {
+        let changed = crate::integrity::enforce_for_home(&self.paths, config, deliver, crate::now()).await;
+        if !changed.is_empty() {
+            return false; // crucial code changed: jobs wait until a person seals it again
+        }
+        let store = JobStore::for_home(&self.paths, config);
+        let mut waits = false;
+        for job in due_jobs(&store, crate::now()) {
             if stop.is_cancelled() {
-                return;
+                break;
             }
-            let outcomes = tokio::select! {
-                _ = stop.cancelled() => return,
-                outcomes = self.tick_once() => outcomes,
+            let started = match start(&store, job, &options, watch, crate::now()) {
+                Start::Run(started) => *started,
+                Start::Wait => {
+                    waits = true;
+                    continue;
+                }
+                Start::Not => continue,
             };
-            for o in &outcomes {
-                tracing::info!(
-                    "cron {}: {}",
-                    o["job_id"].as_str().unwrap_or("?"),
-                    o["status"].as_str().unwrap_or("?")
-                );
+            let (store, options, stop) = (store.clone(), options.clone(), stop.clone());
+            let (runner, deliver) = (self.runner.clone(), deliver.cloned());
+            runs.spawn(async move {
+                Some(run_job(started, &store, runner.as_ref(), deliver.as_ref(), &options, &stop).await)
+            });
+        }
+        waits
+    }
+
+    /// Tick until `stop` is cancelled. Running jobs are interrupted then, and this returns when
+    /// they have ended.
+    pub async fn run(self, stop: CancellationToken) {
+        let mut runs = Runs::new();
+        let mut watch = Watch::new(crate::now());
+        let mut next_tick = tokio::time::Instant::now();
+        while !stop.is_cancelled() {
+            // Also in between, when a job that waits may have got its place.
+            let ticks = tokio::time::Instant::now() >= next_tick;
+            if ticks {
+                next_tick = tokio::time::Instant::now() + self.interval;
             }
-            tokio::select! {
-                _ = stop.cancelled() => return,
-                _ = tokio::time::sleep(self.interval) => {}
+            watch.look(crate::now(), self.interval);
+            let waits = match Config::load(&self.paths.config_file()) {
+                Ok(config) => {
+                    let channels = Channels::for_home(&self.paths, &config);
+                    let deliver = crate::channels::resilient(self.deliver.clone(), channels.clone());
+                    if ticks && config.get_bool("cron.enabled", true) {
+                        let store = JobStore::for_home(&self.paths, &config);
+                        let options = TickOptions::from_config(&config);
+                        let (deliver, stop) = (deliver.clone(), stop.clone());
+                        runs.spawn(async move {
+                            deliver_again(&store, deliver.as_ref(), &options, &stop).await;
+                            None
+                        });
+                    }
+                    let look = self.start_due(&config, deliver.as_ref(), &watch, &stop, &mut runs);
+                    channels.beating("cron", self.interval, look).await
+                }
+                Err(e) => {
+                    // Not with the defaults: they are not what the user chose for unattended work.
+                    tracing::warn!("no cron job starts while the config cannot be read: {e:#}");
+                    false
+                }
+            };
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep_until(next_tick) => break,
+                    Some(ended) = runs.join_next() => {
+                        if report(ended) && waits {
+                            break;
+                        }
+                    }
+                }
             }
+        }
+        while let Some(ended) = runs.join_next().await {
+            report(ended);
         }
     }
 
-    /// Start the loop on the runtime; it stops when `stop` is cancelled.
+    /// Start the loop on the runtime; it ends when `stop` is cancelled and its jobs have ended.
     pub fn spawn(self, stop: CancellationToken) -> tokio::task::JoinHandle<()> {
         tokio::spawn(self.run(stop))
     }

@@ -45,8 +45,8 @@ fn typed(global: &GlobalArgs, command: &str) -> String {
 /// and one that could not start (no network yet, say) is tried again.
 pub async fn run_in_process(paths: Paths, global: GlobalArgs, stop: CancellationToken) {
     let beside = stop.child_token();
-    crate::cron::spawn_scheduler(paths.clone(), &global, true, beside.clone());
-    let agents = crate::agents::spawn_beside_gateway(&paths, &global, beside);
+    let background = crate::cron::spawn_background(paths.clone(), &global, beside.clone());
+    let agents = crate::agents::spawn_beside_gateway(&paths, &global, beside.clone());
     let how = Service { drain: Duration::from_secs(30), console: typed(&global, "serve --gateway") };
     let (mut backoff, mut said) = (Backoff::default(), String::new());
     while !stop.is_cancelled() {
@@ -66,7 +66,8 @@ pub async fn run_in_process(paths: Paths, global: GlobalArgs, stop: Cancellation
         let wait = tokio::time::sleep(backoff.after(began.elapsed()));
         let _ = stop.run_until_cancelled(wait).await;
     }
-    let _ = agents.await;
+    beside.cancel();
+    let _ = tokio::join!(agents, background.ended());
 }
 
 /// What the gateway's process does after `/restart`: the same command again, in its own place.
@@ -119,16 +120,16 @@ pub async fn command(
             let stop = CancellationToken::new();
             stop_on_signal(stop.clone());
             // Scheduled jobs run beside the gateway, and deliver through it.
-            let scheduler = stop.child_token();
-            crate::cron::spawn_scheduler(paths.clone(), global, true, scheduler.clone());
+            let beside = stop.child_token();
+            let background = crate::cron::spawn_background(paths.clone(), global, beside.clone());
             // Other agents' tasks run beside the gateway, so approvals reach the operator chat.
-            let agents = crate::agents::spawn_beside_gateway(&paths, global, scheduler.clone());
+            let agents = crate::agents::spawn_beside_gateway(&paths, global, beside.clone());
             let installed = service::service_path(&profile, &user_home).exists();
             let console = typed(global, if installed { "gateway restart" } else { "gateway run" });
             let how = Service { drain: Duration::from_secs(drain), console };
             let result = service::run_service(runner(&paths, global), stop, how).await;
-            scheduler.cancel();
-            let _ = agents.await;
+            beside.cancel();
+            let _ = tokio::join!(agents, background.ended());
             match result {
                 Ok(code) => Ok(code),
                 Err(e) => {
@@ -142,7 +143,7 @@ pub async fn command(
             Ok(0)
         }
         GatewayAction::Install => {
-            let executable = std::env::current_exe()?.display().to_string();
+            let executable = clite_core::process::own_program()?.display().to_string();
             let path = service::install(&executable, &profile, &user_home)?;
             println!("Wrote {}.", path.display());
             println!("{}", seal_first_deploy(&paths, &config));

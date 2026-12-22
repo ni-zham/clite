@@ -23,9 +23,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 
+use clite_core::signals::{SignalKind, emit};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-
-use crate::write_json;
 
 pub type Task = Map<String, Value>;
 
@@ -186,14 +186,50 @@ pub fn backoff_seconds(attempt: i64, base: f64, cap: f64) -> f64 {
     cap.min(base * 2f64.powi((attempt - 1).max(0) as i32))
 }
 
+/// How the escalation of a task that was given up starts; anything else is a question.
+const GIVEN_UP: &[&str] =
+    &["failed after", "the task kept stalling", "the plan failed after", "Gave up after"];
+
+/// Whether an escalated task ran out of attempts (rather than asked something).
+pub fn given_up(task: &Task) -> bool {
+    status(task) == ESCALATED && {
+        let why = text(task, "escalation");
+        GIVEN_UP.iter().any(|start| why.starts_with(start))
+    }
+}
+
+/// When a task that waits for a person began to.
+pub fn escalated_at(task: &Task) -> f64 {
+    let at = num(task, "escalated_at");
+    if at > 0.0 {
+        return at;
+    }
+    let history = task.get("history").and_then(Value::as_array).into_iter().flatten();
+    history
+        .rev()
+        .find(|e| e.get("event").and_then(Value::as_str) == Some("escalated"))
+        .and_then(|e| e.get("at").and_then(Value::as_f64))
+        .unwrap_or(0.0)
+}
+
 /// A prerequisite that will not finish: failed, cancelled, or escalated after its attempts ran
 /// out (a question may still be answered, so it is waited on).
-fn gave_up(task: &Task) -> bool {
-    match status(task) {
-        FAILED | CANCELLED => true,
-        ESCALATED => text(task, "escalation").starts_with("failed after"),
-        _ => false,
-    }
+fn will_not_finish(task: &Task) -> bool {
+    matches!(status(task), FAILED | CANCELLED) || given_up(task)
+}
+
+fn finished(task: &Task) -> bool {
+    FINAL_STATES.contains(&status(task))
+}
+
+/// How many of `tasks` are neither finished nor a mere proposal.
+pub fn open_tasks(tasks: &[Task]) -> usize {
+    tasks.iter().filter(|t| OPEN_STATES.contains(&status(t))).count()
+}
+
+/// Whether the task is a step of a plan.
+fn planned(task: &Task) -> bool {
+    task.get("planned").and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn locked_resources(tasks: &[Task], now: f64) -> HashSet<String> {
@@ -223,6 +259,45 @@ fn set(task: &mut Task, pairs: Value) {
     }
 }
 
+/// End a task that is not needed any more. A worker that still runs it finds out when it next
+/// renews its lease; its result is discarded.
+fn cancel(task: &mut Task, now: f64, why: &str) {
+    set(task, json!({"status": CANCELLED, "lease_owner": null, "lease_until": null, "finished_at": now}));
+    note(task, now, "cancelled", &clip(why, 200));
+}
+
+/// Leave a task that ran out of attempts to a person. Not a question: it has no time by which an
+/// answer is expected, and no default from an earlier question may answer it.
+fn give_up(task: &mut Task, now: f64, escalation: &str, detail: &str) {
+    set(
+        task,
+        json!({"status": ESCALATED, "escalation": escalation, "escalation_default": "",
+               "escalated_at": null, "lease_owner": null, "lease_until": null}),
+    );
+    note(task, now, "escalated", &clip(detail, 300));
+}
+
+/// Drop the oldest finished tasks past [`KEEP_FINISHED`], but none an open one still needs: what
+/// it depends on, and the sub-tasks of a plan that is still going.
+fn prune(tasks: &mut Vec<Task>) {
+    let excess = tasks.iter().filter(|t| finished(t)).count().saturating_sub(KEEP_FINISHED);
+    if excess == 0 {
+        return;
+    }
+    let open: Vec<&Task> = tasks.iter().filter(|t| !finished(t)).collect();
+    let parents: HashSet<&str> = open.iter().map(|t| id(t)).collect();
+    let needed: HashSet<String> = open.iter().flat_map(|t| strings(t, "depends_on")).collect();
+    let mut old: Vec<(f64, String)> = tasks
+        .iter()
+        .filter(|t| finished(t) && !needed.contains(id(t)))
+        .filter(|t| !(planned(t) && parents.contains(text(t, "parent_id").as_str())))
+        .map(|t| (num(t, "finished_at"), id(t).to_string()))
+        .collect();
+    old.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let drop: HashSet<String> = old.into_iter().take(excess).map(|(_, id)| id).collect();
+    tasks.retain(|t| !drop.contains(id(t)));
+}
+
 /// What a new task carries besides its prompt (`TaskQueue::add`'s keyword arguments).
 #[derive(Debug, Clone)]
 pub struct NewTask {
@@ -239,6 +314,8 @@ pub struct NewTask {
     pub toolsets: Option<Vec<String>>,
     pub not_before: Option<f64>,
     pub max_open: Option<usize>,
+    /// At most this many open tasks that agents queued ([`by_agent`]).
+    pub max_by_agents: Option<usize>,
     pub max_depth: Option<i64>,
     pub depends_on: Vec<String>,
     pub plan: bool,
@@ -264,6 +341,7 @@ impl Default for NewTask {
             toolsets: None,
             not_before: None,
             max_open: None,
+            max_by_agents: None,
             max_depth: None,
             depends_on: Vec::new(),
             plan: false,
@@ -279,6 +357,18 @@ impl NewTask {
     pub fn new(prompt: impl Into<String>) -> Self {
         NewTask { prompt: prompt.into(), ..NewTask::default() }
     }
+
+    /// What is wrong with the task itself, whatever the queue holds.
+    pub fn check(&self) -> Result<(), TaskError> {
+        check_text(&self.prompt, &self.title)?;
+        parse_priority(&self.priority).map(drop)
+    }
+}
+
+/// Whether an agent queued the task (its `agent_task` tool, or a follow-up of a run).
+fn by_agent(task: &Task) -> bool {
+    let source = text(task, "source");
+    source.starts_with("agent") || source.starts_with("followup:")
 }
 
 /// One step of a plan: `key` is local to the plan; `depends_on` names other keys.
@@ -288,6 +378,20 @@ pub struct PlanStep {
     pub title: String,
     pub prompt: String,
     pub depends_on: Vec<String>,
+}
+
+/// `tasks.json`.
+#[derive(Default, Serialize, Deserialize)]
+struct Stored {
+    #[serde(default)]
+    tasks: Vec<Value>,
+}
+
+impl Stored {
+    fn tasks(&self) -> Vec<Task> {
+        let tasks = self.tasks.iter().filter_map(Value::as_object);
+        tasks.filter(|t| !id(t).is_empty()).cloned().collect()
+    }
 }
 
 /// The queue of one home: `<home>/cron/autonomy/tasks.json`.
@@ -309,67 +413,47 @@ impl TaskQueue {
 
     // ── storage ──────────────────────────────────────────────────────────────────────────
 
-    fn load(&self) -> Result<Vec<Task>, TaskError> {
-        let raw = match std::fs::read_to_string(&self.path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return err(format!("cannot read {}: {e}", self.path.display())),
-        };
-        let data: Value = match serde_json::from_str(&raw) {
-            Ok(data) => data,
-            Err(_) => {
-                // Never let a corrupt file be silently replaced by an empty queue: keep the bytes.
-                let stamp = crate::local_stamp(crate::now());
-                let keep = self.directory.join(format!(
-                    "tasks.json.corrupt-{stamp}-{}",
-                    &uuid::Uuid::new_v4().simple().to_string()[..4]
-                ));
-                let _ = clite_core::io::atomic_write(&keep, raw.as_bytes());
-                tracing::warn!(
-                    "task queue {} was not valid JSON; kept as {}",
-                    self.path.display(),
-                    keep.display()
-                );
-                return Ok(Vec::new());
-            }
-        };
-        Ok(data
-            .get("tasks")
-            .and_then(Value::as_array)
-            .map(|tasks| {
-                tasks
-                    .iter()
-                    .filter_map(|t| t.as_object().cloned())
-                    .filter(|t| t.get("id").is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty())))
-                    .collect()
-            })
-            .unwrap_or_default())
-    }
-
-    fn save(&self, mut tasks: Vec<Task>) -> Result<(), TaskError> {
-        let mut finished: Vec<&Task> = tasks.iter().filter(|t| FINAL_STATES.contains(&status(t))).collect();
-        if finished.len() > KEEP_FINISHED {
-            finished.sort_by(|a, b| num(a, "finished_at").total_cmp(&num(b, "finished_at")));
-            let drop: HashSet<String> =
-                finished[..finished.len() - KEEP_FINISHED].iter().map(|t| id(t).to_string()).collect();
-            tasks.retain(|t| !drop.contains(id(t)));
-        }
-        let tasks: Vec<Value> = tasks.into_iter().map(Value::Object).collect();
-        write_json(&self.path, &json!({"tasks": tasks}))
-            .map_err(|e| TaskError(format!("cannot save {}: {e}", self.path.display())))
-    }
-
     /// Read, change and write the queue under its lock (never nest another file lock inside).
+    /// Nothing is written when `change` failed or changed nothing. A task that now waits for a
+    /// person is news for whoever listens ([`SignalKind::TaskChanged`]).
     fn transaction<R>(
         &self,
         change: impl FnOnce(&mut Vec<Task>) -> Result<R, TaskError>,
     ) -> Result<R, TaskError> {
-        let _lock = clite_core::FileLock::acquire(&self.directory.join(".tasks.lock"))
-            .map_err(|e| TaskError(format!("cannot lock the task queue: {e}")))?;
-        let mut tasks = self.load()?;
-        let result = change(&mut tasks)?;
-        self.save(tasks)?;
-        Ok(result)
+        let mut parked = Vec::new();
+        let lock = self.directory.join(".tasks.lock");
+        let result = clite_core::io::update_json(&self.path, &lock, |stored: &mut Stored| {
+            let before = stored.tasks();
+            let mut tasks = before.clone();
+            let result = change(&mut tasks);
+            if result.is_err() || tasks == before {
+                return (result, false);
+            }
+            let for_a_person = |t: &&Task| matches!(status(t), ESCALATED | PROPOSED);
+            let waited: HashSet<&str> = before.iter().filter(for_a_person).map(id).collect();
+            let waits = tasks.iter().filter(for_a_person).map(id);
+            parked = waits.filter(|i| !waited.contains(i)).map(str::to_string).collect();
+            prune(&mut tasks);
+            stored.tasks = tasks.into_iter().map(Value::Object).collect();
+            (result, true)
+        });
+        let result = result.map_err(|e| {
+            TaskError(format!("the task queue {} cannot be changed: {e}", self.path.display()))
+        })?;
+        for task in parked {
+            emit(SignalKind::TaskChanged, task);
+        }
+        result
+    }
+
+    /// A transition `worker` makes in a task it holds: `None` when it does not hold it any more,
+    /// or when the queue could not be written (the lease then runs out and the task runs again).
+    fn transition<R>(&self, task_id: &str, worker: &str, change: impl FnOnce(&mut Task) -> R) -> Option<R> {
+        self.transaction(|tasks| Ok(Self::owned(tasks, task_id, worker).map(|i| change(&mut tasks[i]))))
+            .unwrap_or_else(|e| {
+                tracing::warn!("task {task_id}: its state was not saved: {e}");
+                None
+            })
     }
 
     fn find(tasks: &[Task], task_id: &str) -> Result<usize, TaskError> {
@@ -403,16 +487,14 @@ impl TaskQueue {
     // ── queries ──────────────────────────────────────────────────────────────────────────
 
     pub fn list(&self, wanted: Option<&str>) -> Vec<Task> {
-        self.load()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| wanted.is_none_or(|s| status(t) == s))
-            .collect()
+        let mut tasks = crate::load::<Stored>(&self.path).tasks();
+        tasks.retain(|t| wanted.is_none_or(|s| status(t) == s));
+        tasks
     }
 
     pub fn get(&self, task_id: &str) -> Option<Task> {
-        let tasks = self.load().ok()?;
-        Self::find(&tasks, task_id).ok().map(|i| tasks[i].clone())
+        let mut tasks = self.list(None);
+        Self::find(&tasks, task_id).ok().map(|i| tasks.swap_remove(i))
     }
 
     pub fn counts(&self) -> HashMap<String, usize> {
@@ -454,10 +536,15 @@ impl TaskQueue {
                     return err(format!("{waiting} proposals are already waiting for a decision"));
                 }
             } else if let Some(max) = new.max_open {
-                let open = tasks.iter().filter(|t| OPEN_STATES.contains(&status(t))).count();
+                let open = open_tasks(tasks);
                 if open >= max {
                     return err(format!("the queue already holds {open} open tasks (limit {max})"));
                 }
+            }
+            if let Some(max) = new.max_by_agents
+                && tasks.iter().filter(|t| by_agent(t) && OPEN_STATES.contains(&status(t))).count() >= max
+            {
+                return err(format!("open task limit reached ({max}); cancel or wait for existing tasks"));
             }
             let resources: BTreeSet<String> =
                 new.resources.iter().map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
@@ -510,80 +597,33 @@ impl TaskQueue {
     /// task whose lease expired is taken back here, and the lost run counts as an attempt.
     pub fn claim(&self, worker: &str, lease_seconds: f64, now: f64) -> Result<Option<Task>, TaskError> {
         self.transaction(|tasks| {
-            for task in tasks.iter_mut() {
-                if status(task) == RUNNING && num(task, "lease_until") <= now {
-                    let detail = format!("worker {} lost its lease", text(task, "lease_owner"));
-                    note(task, now, "lease_expired", &detail);
-                    set(task, json!({"status": PENDING, "lease_owner": null, "lease_until": null}));
-                    if int(task, "attempts") >= int_or(task, "max_attempts", 1) {
-                        let escalation = match text(task, "escalation") {
-                            e if e.is_empty() => "the task kept stalling and ran out of attempts".to_string(),
-                            e => e,
-                        };
-                        set(task, json!({"status": ESCALATED, "escalation": escalation}));
-                    }
-                }
-            }
-            settle_plans(tasks, now);
-            let mut ready: Vec<usize> = Vec::new();
-            for i in 0..tasks.len() {
-                if status(&tasks[i]) != PENDING || num(&tasks[i], "next_attempt_at") > now {
-                    continue;
-                }
-                let deps = strings(&tasks[i], "depends_on");
-                let found: Vec<Option<usize>> = deps.iter().map(|d| tasks.iter().position(|t| id(t) == d)).collect();
-                let missing = found.iter().any(Option::is_none);
-                let broken = found.iter().flatten().copied().find(|&j| gave_up(&tasks[j]));
-                if missing || broken.is_some() {
-                    // Running on a prerequisite that never happened would rest on a false
-                    // assumption: cancel, and say which one.
-                    let which = match broken {
-                        Some(j) => format!(
-                            "prerequisite {} ({}) {}",
-                            id(&tasks[j]),
-                            text(&tasks[j], "title"),
-                            status(&tasks[j])
-                        ),
-                        None => "a prerequisite that no longer exists".into(),
-                    };
-                    let task = &mut tasks[i];
-                    set(task, json!({"status": CANCELLED, "error": format!("cancelled: {which}"), "finished_at": now}));
-                    note(task, now, "cancelled", &clip(&which, 200));
-                    continue;
-                }
-                if !found.iter().flatten().all(|&j| status(&tasks[j]) == DONE) {
-                    continue;
-                }
-                let held = locked_resources(tasks, now);
-                if strings(&tasks[i], "resources").iter().any(|r| held.contains(r)) {
-                    continue; // another running task holds a file, host or port it needs
-                }
-                ready.push(i);
-            }
-            if ready.is_empty() {
-                return Ok(None);
-            }
-            ready.sort_by(|&a, &b| {
-                effective_priority(&tasks[b], now)
-                    .total_cmp(&effective_priority(&tasks[a], now))
-                    .then(num(&tasks[a], "created_at").total_cmp(&num(&tasks[b], "created_at")))
-            });
-            let task = &mut tasks[ready[0]];
-            let attempts = int(task, "attempts") + 1;
-            let runs = int(task, "runs") + 1;
-            set(
-                task,
-                json!({
-                    "status": RUNNING,
-                    "lease_owner": worker,
-                    "lease_until": now + lease_seconds,
-                    "attempts": attempts,
-                    "runs": runs,
-                    "started_at": now,
-                }),
-            );
-            note(task, now, "claimed", worker);
-            Ok(Some(task.clone()))
+            settle(tasks, now);
+            let first = ready(tasks, now).first().copied();
+            Ok(first.map(|i| lease(&mut tasks[i], worker, lease_seconds, now)))
+        })
+    }
+
+    /// The most urgent ready tasks, at most `limit`: for whoever runs them one after another and
+    /// takes each with [`TaskQueue::claim_one`] when its turn comes. Taken all at once, the lease
+    /// of the last would run out while it waits.
+    pub fn next(&self, limit: usize, now: f64) -> Result<Vec<String>, TaskError> {
+        self.transaction(|tasks| {
+            settle(tasks, now);
+            Ok(ready(tasks, now).into_iter().take(limit).map(|i| id(&tasks[i]).to_string()).collect())
+        })
+    }
+
+    /// [`TaskQueue::claim`] for this one task; `None` when it is not ready any more.
+    pub fn claim_one(
+        &self,
+        task_id: &str,
+        worker: &str,
+        lease_seconds: f64,
+        now: f64,
+    ) -> Result<Option<Task>, TaskError> {
+        self.transaction(|tasks| {
+            let found = ready(tasks, now).into_iter().find(|&i| id(&tasks[i]) == task_id);
+            Ok(found.map(|i| lease(&mut tasks[i], worker, lease_seconds, now)))
         })
     }
 
@@ -650,18 +690,14 @@ impl TaskQueue {
 
     /// Store run metadata (an assessment, a phase, a model rung) on a task this worker holds.
     pub fn annotate(&self, task_id: &str, worker: &str, fields: Value) -> bool {
-        self.transaction(|tasks| {
-            let Some(i) = Self::owned(tasks, task_id, worker) else { return Ok(false) };
-            set(&mut tasks[i], fields);
-            Ok(true)
-        })
-        .unwrap_or(false)
+        self.transition(task_id, worker, |task| set(task, fields)).is_some()
     }
 
-    /// Note an outward action the running task just completed.
-    pub fn record_effect(&self, task_id: &str, worker: &str, key: &str, entry: Value) -> bool {
+    /// Note an outward action a run of the task just completed. It is noted also when the run has
+    /// lost its lease meanwhile: what was sent was sent, and the next run must know.
+    pub fn record_effect(&self, task_id: &str, key: &str, entry: Value) -> bool {
         self.transaction(|tasks| {
-            let Some(i) = Self::owned(tasks, task_id, worker) else { return Ok(false) };
+            let i = Self::find(tasks, task_id)?;
             let effects = tasks[i].entry("effects").or_insert_with(|| json!({}));
             if !effects.is_object() {
                 *effects = json!({});
@@ -678,16 +714,15 @@ impl TaskQueue {
                     map.remove(&old);
                 }
             }
-            Ok(true)
+            Ok(())
         })
-        .unwrap_or(false)
+        .inspect_err(|e| tracing::warn!("task {task_id}: an action it did was not noted: {e}"))
+        .is_ok()
     }
 
     /// Hand a running task back without counting the attempt (a stop, not a failure).
     pub fn release(&self, task_id: &str, worker: &str, reason: &str, now: f64) -> Option<Task> {
-        self.transaction(|tasks| {
-            let Some(i) = Self::owned(tasks, task_id, worker) else { return Ok(None) };
-            let task = &mut tasks[i];
+        self.transition(task_id, worker, |task| {
             let attempts = (int_or(task, "attempts", 1) - 1).max(0);
             set(
                 task,
@@ -695,20 +730,27 @@ impl TaskQueue {
                        "attempts": attempts, "next_attempt_at": now}),
             );
             note(task, now, "released", &clip(reason, 200));
-            Ok(Some(task.clone()))
+            task.clone()
         })
-        .ok()
-        .flatten()
     }
 
-    /// Extend the lease while the worker is still making progress.
-    pub fn renew(&self, task_id: &str, worker: &str, lease_seconds: f64, now: f64) -> bool {
+    /// Extend the lease while the worker is still making progress; `false` when it is not the
+    /// worker's any more. Asked often, it is written only once a quarter of the lease is gone. An
+    /// error means that nobody knows: the lease still stands as it was.
+    pub fn renew(
+        &self,
+        task_id: &str,
+        worker: &str,
+        lease_seconds: f64,
+        now: f64,
+    ) -> Result<bool, TaskError> {
         self.transaction(|tasks| {
             let Some(i) = Self::owned(tasks, task_id, worker) else { return Ok(false) };
-            tasks[i].insert("lease_until".into(), json!(now + lease_seconds));
+            if num(&tasks[i], "lease_until") < now + lease_seconds * 0.75 {
+                tasks[i].insert("lease_until".into(), json!(now + lease_seconds));
+            }
             Ok(true)
         })
-        .unwrap_or(false)
     }
 
     pub fn complete(
@@ -720,9 +762,7 @@ impl TaskQueue {
         session_id: Option<&str>,
         now: f64,
     ) -> Option<Task> {
-        self.transaction(|tasks| {
-            let Some(i) = Self::owned(tasks, task_id, worker) else { return Ok(None) };
-            let task = &mut tasks[i];
+        self.transition(task_id, worker, |task| {
             set(
                 task,
                 json!({"status": DONE, "result": clip(result, 20_000), "verification": verification,
@@ -730,19 +770,15 @@ impl TaskQueue {
                        "finished_at": now, "error": null}),
             );
             note(task, now, "done", "");
-            Ok(Some(task.clone()))
+            task.clone()
         })
-        .ok()
-        .flatten()
     }
 
     /// Record a failed attempt: retry with backoff, or escalate when attempts are spent.
     /// `attempt_note` (what the attempt tried and how it ended) goes into a short log the next
     /// attempt's prompt shows, so a retry tries something different.
     pub fn fail(&self, task_id: &str, worker: &str, failure: Failure, now: f64) -> Option<Task> {
-        self.transaction(|tasks| {
-            let Some(i) = Self::owned(tasks, task_id, worker) else { return Ok(None) };
-            let task = &mut tasks[i];
+        self.transition(task_id, worker, |task| {
             let attempts = int(task, "attempts");
             if let Some(attempt_note) = failure.attempt_note.as_deref().filter(|n| !n.is_empty()) {
                 let log = task.entry("attempt_log").or_insert_with(|| json!([]));
@@ -765,13 +801,10 @@ impl TaskQueue {
                 note(task, now, "retry", &clip(&failure.error, 300));
             } else {
                 let escalation = format!("failed after {attempts} attempt(s): {}", clip(&failure.error, 500));
-                set(task, json!({"status": ESCALATED, "escalation": escalation}));
-                note(task, now, "escalated", &clip(&failure.error, 300));
+                give_up(task, now, &escalation, &failure.error);
             }
-            Ok(Some(task.clone()))
+            task.clone()
         })
-        .ok()
-        .flatten()
     }
 
     /// The agent asked for a person: park the task until someone replies. `default` is what
@@ -785,9 +818,7 @@ impl TaskQueue {
         default: &str,
         now: f64,
     ) -> Option<Task> {
-        self.transaction(|tasks| {
-            let Some(i) = Self::owned(tasks, task_id, worker) else { return Ok(None) };
-            let task = &mut tasks[i];
+        self.transition(task_id, worker, |task| {
             let result = if result.is_empty() {
                 task.get("result").cloned().unwrap_or(Value::Null)
             } else {
@@ -801,11 +832,8 @@ impl TaskQueue {
                        "lease_owner": null, "lease_until": null}),
             );
             note(task, now, "escalated", &clip(question, 300));
-            Ok(Some(task.clone()))
+            task.clone()
         })
-        .ok()
-        .flatten()
-        .inspect(|_| clite_core::signals::emit(clite_core::signals::SignalKind::TaskChanged, task_id))
     }
 
     // ── the human side ───────────────────────────────────────────────────────────────────
@@ -833,7 +861,8 @@ impl TaskQueue {
                 task,
                 json!({"status": PENDING, "human_reply": clip(answer, 4000), "attempts": 0,
                        "next_attempt_at": now, "enqueued_at": now, "error": null,
-                       "escalated_at": null, "escalation_reminded": false}),
+                       "escalated_at": null, "escalation_reminded": false,
+                       "escalation_notified_at": null}),
             );
             note(task, now, "reply", &clip(answer, 300));
             Ok(task.clone())
@@ -876,28 +905,22 @@ impl TaskQueue {
     pub fn cancel(&self, task_id: &str, now: f64) -> Result<Task, TaskError> {
         self.transaction(|tasks| {
             let i = Self::find(tasks, task_id)?;
-            if FINAL_STATES.contains(&status(&tasks[i])) {
+            if finished(&tasks[i]) {
                 return err(format!("task {} is already {}", id(&tasks[i]), status(&tasks[i])));
             }
-            // A running task's worker keeps going, but its fenced result will be discarded.
-            let task = &mut tasks[i];
-            set(task, json!({"status": CANCELLED, "lease_owner": null, "lease_until": null, "finished_at": now}));
-            note(task, now, "cancelled", "");
-            let parent = task.clone();
-            for child in tasks.iter_mut() {
-                // A cancelled plan's sub-tasks have nothing left to serve.
-                if child.get("parent_id").and_then(Value::as_str) == Some(id(&parent))
-                    && child.get("planned").and_then(Value::as_bool).unwrap_or(false)
-                    && !FINAL_STATES.contains(&status(child))
-                {
-                    set(
-                        child,
-                        json!({"status": CANCELLED, "lease_owner": null, "lease_until": null, "finished_at": now}),
-                    );
-                    note(child, now, "cancelled", "parent cancelled");
+            cancel(&mut tasks[i], now, "");
+            let task = tasks[i].clone();
+            // A cancelled plan's sub-tasks have nothing left to serve, nor have theirs.
+            let mut parents = vec![id(&task).to_string()];
+            while let Some(parent) = parents.pop() {
+                for child in tasks.iter_mut() {
+                    if planned(child) && !finished(child) && text(child, "parent_id") == parent {
+                        cancel(child, now, "parent cancelled");
+                        parents.push(id(child).to_string());
+                    }
                 }
             }
-            Ok(parent)
+            Ok(task)
         })
     }
 
@@ -908,14 +931,6 @@ impl TaskQueue {
             tasks[i].insert("priority".into(), json!(level));
             Ok(tasks[i].clone())
         })
-    }
-
-    pub fn mark_notified(&self, task_id: &str, key: &str, now: f64) {
-        let _ = self.transaction(|tasks| {
-            let i = Self::find(tasks, task_id)?;
-            tasks[i].insert(key.into(), json!(now));
-            Ok(())
-        });
     }
 
     /// Set `key` only when it is unset, in one transaction: the process that gets `true`
@@ -972,12 +987,80 @@ impl Failure {
     }
 }
 
+/// Bring the queue up to date: runs whose worker is gone, plans that are done or broken, and
+/// tasks whose prerequisite will not finish.
+fn settle(tasks: &mut [Task], now: f64) {
+    for task in tasks.iter_mut() {
+        if status(task) == RUNNING && num(task, "lease_until") <= now {
+            let detail = format!("worker {} lost its lease", text(task, "lease_owner"));
+            note(task, now, "lease_expired", &detail);
+            set(task, json!({"status": PENDING, "lease_owner": null, "lease_until": null}));
+            if int(task, "attempts") >= int_or(task, "max_attempts", 1) {
+                give_up(task, now, "the task kept stalling and ran out of attempts", &detail);
+            }
+        }
+    }
+    settle_plans(tasks, now);
+    // Until nothing changes: a task cancelled here may be what another one waits for.
+    loop {
+        let broken = (0..tasks.len()).find_map(|i| {
+            if status(&tasks[i]) != PENDING {
+                return None;
+            }
+            // Running on a prerequisite that never happened would rest on a false assumption:
+            // cancel, and say which one.
+            strings(&tasks[i], "depends_on").iter().find_map(|wanted| {
+                match tasks.iter().find(|t| id(t) == wanted) {
+                    None => Some((i, "a prerequisite that no longer exists".to_string())),
+                    Some(t) if will_not_finish(t) => {
+                        Some((i, format!("prerequisite {} ({}) {}", id(t), text(t, "title"), status(t))))
+                    }
+                    Some(_) => None,
+                }
+            })
+        });
+        let Some((i, which)) = broken else { break };
+        cancel(&mut tasks[i], now, &which);
+        set(&mut tasks[i], json!({"error": format!("cancelled: {which}")}));
+    }
+}
+
+/// The tasks that may start now, the most urgent first.
+fn ready(tasks: &[Task], now: f64) -> Vec<usize> {
+    let done: HashSet<&str> = tasks.iter().filter(|t| status(t) == DONE).map(id).collect();
+    let held = locked_resources(tasks, now);
+    let mut ready: Vec<usize> = (0..tasks.len())
+        .filter(|&i| status(&tasks[i]) == PENDING && num(&tasks[i], "next_attempt_at") <= now)
+        .filter(|&i| strings(&tasks[i], "depends_on").iter().all(|d| done.contains(d.as_str())))
+        // Another running task may hold a file, host or port it needs.
+        .filter(|&i| !strings(&tasks[i], "resources").iter().any(|r| held.contains(r)))
+        .collect();
+    ready.sort_by(|&a, &b| {
+        effective_priority(&tasks[b], now)
+            .total_cmp(&effective_priority(&tasks[a], now))
+            .then(num(&tasks[a], "created_at").total_cmp(&num(&tasks[b], "created_at")))
+    });
+    ready
+}
+
+/// Hand `task` to `worker` for a new run.
+fn lease(task: &mut Task, worker: &str, lease_seconds: f64, now: f64) -> Task {
+    let (attempts, runs) = (int(task, "attempts") + 1, int(task, "runs") + 1);
+    set(
+        task,
+        json!({"status": RUNNING, "lease_owner": worker, "lease_until": now + lease_seconds,
+               "attempts": attempts, "runs": runs, "started_at": now}),
+    );
+    note(task, now, "claimed", worker);
+    task.clone()
+}
+
 /// Move waiting parents on: all sub-tasks done → synthesize; one stuck → re-plan or escalate.
 fn settle_plans(tasks: &mut [Task], now: f64) {
     let mut children: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, task) in tasks.iter().enumerate() {
         let parent = text(task, "parent_id");
-        if !parent.is_empty() && task.get("planned").and_then(Value::as_bool).unwrap_or(false) {
+        if !parent.is_empty() && planned(task) {
             children.entry(parent).or_default().push(i);
         }
     }
@@ -1014,17 +1097,17 @@ fn settle_plans(tasks: &mut [Task], now: f64) {
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
+            // The plan is over: whatever of it still runs or waits, for a person too, serves nothing.
             for &k in &kids {
-                if matches!(status(&tasks[k]), PENDING | WAITING) {
-                    set(&mut tasks[k], json!({"status": CANCELLED, "finished_at": now}));
+                if !finished(&tasks[k]) {
+                    cancel(&mut tasks[k], now, "another part of the plan failed");
                 }
             }
             let parent = &mut tasks[p];
             let replans = int(parent, "replans");
             if replans >= MAX_REPLANS {
                 let escalation = format!("the plan failed after {replans} re-plans: {summary}");
-                set(parent, json!({"status": ESCALATED, "escalation": escalation}));
-                note(parent, now, "escalated", &summary);
+                give_up(parent, now, &escalation, &summary);
             } else {
                 let feedback =
                     format!("Part of the previous plan failed: {summary}. Make a new plan that avoids this.");

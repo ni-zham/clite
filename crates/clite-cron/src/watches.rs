@@ -18,12 +18,17 @@ use serde_json::{Map, Value, json};
 
 use crate::answers::Autonomy;
 use crate::tasks::{clip, num, text};
+use crate::{items, keep_last, list_mut};
 
 /// How close a passage must be to a watch's words to count, by default.
 pub const DEFAULT_THRESHOLD: f64 = 0.45;
 pub const MAX_WATCHES: usize = 50;
 const HITS_KEPT: usize = 20;
 const DIMENSIONS: usize = 1024;
+/// A memory item carries the time the work on it began, and is written when that ends: a scan
+/// looks this far back again for what it could not see yet.
+const LOOK_BACK_SECONDS: f64 = 3600.0;
+const LOCK: &str = ".watches.lock";
 /// A hit older than this is no longer news.
 pub const HIT_FRESH_SECONDS: f64 = 7.0 * 86400.0;
 
@@ -96,30 +101,16 @@ impl WatchStore {
         self.directory.join("watches.json")
     }
 
-    pub fn read(&self) -> Map<String, Value> {
-        let mut data = std::fs::read_to_string(self.path())
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        if !data.get("watches").is_some_and(Value::is_array) {
-            data.insert("watches".into(), json!([]));
-        }
-        data
+    fn read(&self) -> Map<String, Value> {
+        crate::load(&self.path())
     }
 
     fn change<T>(&self, f: impl FnOnce(&mut Map<String, Value>) -> T) -> Option<T> {
-        std::fs::create_dir_all(&self.directory).ok()?;
-        let _lock = clite_core::FileLock::acquire(&self.directory.join(".watches.lock")).ok()?;
-        let mut data = self.read();
-        let out = f(&mut data);
-        let bytes = serde_json::to_vec_pretty(&data).ok()?;
-        clite_core::io::atomic_write(&self.path(), &bytes).ok()?;
-        Some(out)
+        crate::try_change(&self.path(), LOCK, f)
     }
 
     pub fn list(&self) -> Vec<Value> {
-        self.read()["watches"].as_array().cloned().unwrap_or_default()
+        items(&self.read(), "watches").to_vec()
     }
 
     /// Keep an eye on `query`. Returns the new watch, or why not.
@@ -130,7 +121,7 @@ impl WatchStore {
         }
         let threshold = threshold.unwrap_or(DEFAULT_THRESHOLD).clamp(0.1, 0.95);
         self.change(|data| {
-            let watches = data["watches"].as_array_mut().unwrap();
+            let watches = list_mut(data, "watches");
             if watches.len() >= MAX_WATCHES {
                 return Err(format!("at most {MAX_WATCHES} watches; remove one first"));
             }
@@ -153,7 +144,7 @@ impl WatchStore {
     /// Stop watching; whether a watch was removed.
     pub fn remove(&self, id: &str) -> bool {
         self.change(|data| {
-            let watches = data["watches"].as_array_mut().unwrap();
+            let watches = list_mut(data, "watches");
             let before = watches.len();
             watches.retain(|w| field(w, "id") != id);
             before != watches.len()
@@ -162,37 +153,31 @@ impl WatchStore {
     }
 
     /// Compare what is new since the last scan with every watch; store and return the new hits.
-    /// The first scan of a home only sets the mark, so old material does not flood in.
+    /// What was there before a watch was added is not news to it.
     pub fn scan(&self, home: &Autonomy, now: f64) -> Vec<Hit> {
         let data = self.read();
-        let watches = data["watches"].as_array().cloned().unwrap_or_default();
-        let since = data.get("scanned_until").and_then(Value::as_f64);
-        let mark = |data: &mut Map<String, Value>| {
-            data.insert("scanned_until".into(), json!(now));
-        };
-        let Some(since) = since.filter(|_| !watches.is_empty()) else {
-            self.change(mark);
+        let watches = items(&data, "watches");
+        if watches.is_empty() {
             return Vec::new();
-        };
-        let fresh = fresh_material(home, since, now);
+        }
+        let scanned = data.get("scanned_until").and_then(Value::as_f64).unwrap_or(0.0);
+        let fresh = fresh_material(home, scanned - LOOK_BACK_SECONDS, now);
         let embedder = HashingEmbedder::new(DIMENSIONS);
-        let mut hits = Vec::new();
-        for watch in &watches {
+        let mut found = Vec::new();
+        for watch in watches {
             let query = field(watch, "query");
             let threshold = watch.get("threshold").and_then(Value::as_f64).unwrap_or(DEFAULT_THRESHOLD);
-            let seen: Vec<String> =
-                watch["hits"].as_array().into_iter().flatten().map(|h| field(h, "source")).collect();
-            for (source, body) in &fresh {
-                if seen.contains(source) {
+            for material in fresh.iter().filter(|m| m.at > number(watch, "created_at")) {
+                if has_hit(watch, &material.source) {
                     continue;
                 }
-                if let Some((score, passage)) = best_match(&embedder, &query, body)
+                if let Some((score, passage)) = best_match(&embedder, &query, &material.text)
                     && score >= threshold
                 {
-                    hits.push(Hit {
+                    found.push(Hit {
                         watch_id: field(watch, "id"),
                         query: query.clone(),
-                        source: source.clone(),
+                        source: material.source.clone(),
                         passage: clip(&passage, 300),
                         score,
                         at: now,
@@ -200,20 +185,27 @@ impl WatchStore {
                 }
             }
         }
-        self.change(|data| {
-            mark(data);
-            for watch in data["watches"].as_array_mut().unwrap() {
-                let id = field(watch, "id");
-                let list = watch["hits"].as_array_mut().unwrap();
-                for hit in hits.iter().filter(|h| h.watch_id == id) {
-                    list.push(json!({"source": hit.source, "passage": hit.passage,
-                                     "score": (hit.score * 1000.0).round() / 1000.0, "at": hit.at}));
+        let added = self.change(|data| {
+            data.insert("scanned_until".into(), json!(now.max(scanned)));
+            for watch in list_mut(data, "watches") {
+                // Another process may have found it meanwhile: then it is not new.
+                found.retain(|hit| hit.watch_id != field(watch, "id") || !has_hit(watch, &hit.source));
+                let new = found.iter().filter(|hit| hit.watch_id == field(watch, "id"));
+                let new: Vec<Value> = new
+                    .map(|hit| {
+                        json!({"source": hit.source, "passage": hit.passage,
+                               "score": (hit.score * 1000.0).round() / 1000.0, "at": hit.at})
+                    })
+                    .collect();
+                if let Some(watch) = watch.as_object_mut().filter(|_| !new.is_empty()) {
+                    let hits = list_mut(watch, "hits");
+                    hits.extend(new);
+                    keep_last(hits, HITS_KEPT);
                 }
-                let skip = list.len().saturating_sub(HITS_KEPT);
-                list.drain(..skip);
             }
+            found
         });
-        hits
+        added.unwrap_or_default()
     }
 
     /// Hits of the last week, newest first.
@@ -239,28 +231,44 @@ impl WatchStore {
     }
 }
 
-/// `(source, text)` of everything new since `since`.
-fn fresh_material(home: &Autonomy, since: f64, now: f64) -> Vec<(String, String)> {
+/// Something new a watch may be about.
+struct Material {
+    /// `memory:<id>` or `task:<id>`.
+    source: String,
+    text: String,
+    at: f64,
+}
+
+fn has_hit(watch: &Value, source: &str) -> bool {
+    watch
+        .get("hits")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|hit| field(hit, "source") == source)
+}
+
+/// Everything new since `since`.
+fn fresh_material(home: &Autonomy, since: f64, now: f64) -> Vec<Material> {
     let mut out = Vec::new();
     if let Some(memory) = home.memory() {
         for item in memory.items(&["fact", "episode", "open_loop"], 200, now) {
-            if item.changed_at() > since {
-                out.push((format!("memory:{}", item.id), item.text));
+            let at = item.changed_at();
+            if at > since {
+                out.push(Material { source: format!("memory:{}", item.id), text: item.text, at });
             }
         }
     }
     for task in home.queue.list(None) {
-        if num(&task, "created_at") > since || num(&task, "finished_at") > since {
-            let result = match task.get("result") {
-                Some(Value::String(s)) => s.clone(),
-                _ => String::new(),
-            };
-            let body = [text(&task, "title"), text(&task, "prompt"), clip(&result, 4000)]
+        let at = num(&task, "created_at").max(num(&task, "finished_at"));
+        if at > since {
+            let result = task.get("result").and_then(Value::as_str).unwrap_or("");
+            let body = [text(&task, "title"), text(&task, "prompt"), clip(result, 4000)]
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
-            out.push((format!("task:{}", text(&task, "id")), body));
+            out.push(Material { source: format!("task:{}", text(&task, "id")), text: body, at });
         }
     }
     out
@@ -318,7 +326,10 @@ mod tests {
         let (_d, home) = home();
         let store = WatchStore::for_home(&home);
         store.add("harga resin PLA", None, NOW).unwrap();
-        assert!(store.scan(&home, NOW).is_empty(), "the first scan only sets the mark");
+        let mut old = NewTask::new("Email lama");
+        old.prompt = "Pemasok: harga resin PLA turun 5 persen.".into();
+        home.queue.add(old, NOW - 10.0).unwrap();
+        assert!(store.scan(&home, NOW).is_empty(), "it was there before the watch");
         let mut t = NewTask::new("Email pemasok");
         t.prompt = "Pemasok: harga resin PLA naik 15 persen mulai Januari.".into();
         home.queue.add(t, NOW + 10.0).unwrap();
@@ -329,5 +340,30 @@ mod tests {
         assert!(store.scan(&home, NOW + 30.0).is_empty(), "the same source is not a new hit");
         assert_eq!(store.recent_hits(NOW + 40.0).len(), 1);
         assert!(store.recent_hits(NOW + HIT_FRESH_SECONDS + 60.0).is_empty());
+    }
+
+    #[test]
+    fn what_was_begun_before_a_scan_and_written_after_it_is_still_found() {
+        let (_d, home) = home();
+        let store = WatchStore::for_home(&home);
+        store.add("harga resin PLA", None, NOW).unwrap();
+        store.scan(&home, NOW + 100.0);
+        // Its time is that of the start of the work, before the scan.
+        home.queue.add(NewTask::new("Harga resin PLA naik lagi"), NOW + 50.0).unwrap();
+        assert_eq!(store.scan(&home, NOW + 200.0).len(), 1);
+        assert!(store.scan(&home, NOW + 300.0).is_empty());
+    }
+
+    #[test]
+    fn two_processes_that_scan_at_once_keep_a_hit_once() {
+        let (_d, home) = home();
+        let store = WatchStore::for_home(&home);
+        store.add("harga resin PLA", None, NOW).unwrap();
+        home.queue.add(NewTask::new("Harga resin PLA naik"), NOW + 1.0).unwrap();
+        let found: usize = std::thread::scope(|scope| {
+            let scans: Vec<_> = (0..4).map(|_| scope.spawn(|| store.scan(&home, NOW + 2.0).len())).collect();
+            scans.into_iter().map(|scan| scan.join().unwrap()).sum()
+        });
+        assert_eq!((found, store.recent_hits(NOW + 3.0).len()), (1, 1));
     }
 }
