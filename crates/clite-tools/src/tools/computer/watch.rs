@@ -167,8 +167,8 @@ pub(super) async fn start(display: Arc<dyn Display>, args: &Value, ctx: &ToolCon
     let handle = tokio::spawn(record(
         display,
         dir.clone(),
-        Duration::from_secs_f64(interval),
-        Duration::from_secs_f64(minutes * 60.0),
+        clite_core::seconds(interval),
+        clite_core::seconds(minutes * 60.0),
         limit,
         progress.clone(),
         stop.clone(),

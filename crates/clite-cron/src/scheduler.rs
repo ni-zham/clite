@@ -261,7 +261,7 @@ impl TickOptions {
             verify_output: config.get_bool("cron.verify_output", true),
             inactivity_timeout: config
                 .get_f64("cron.inactivity_timeout_seconds")
-                .map_or(d.inactivity_timeout, |s| Duration::from_secs_f64(s.max(0.0))),
+                .map_or(d.inactivity_timeout, clite_core::seconds),
         }
     }
 }

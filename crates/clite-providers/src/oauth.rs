@@ -525,8 +525,8 @@ pub async fn login_device_code(
     (options.on_device_prompt)(&verification_uri, &user_code, &complete);
     let timeout =
         options.timeout.unwrap_or(DEFAULT_DEVICE_TIMEOUT).as_secs_f64().min(n("expires_in", 300.0).max(0.0));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(timeout);
-    let mut interval = Duration::from_secs_f64(n("interval", 5.0).max(0.0)).max(options.min_poll_interval);
+    let deadline = tokio::time::Instant::now() + clite_core::seconds(timeout);
+    let mut interval = clite_core::seconds(n("interval", 5.0)).max(options.min_poll_interval);
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(interval).await;
         let form = vec![

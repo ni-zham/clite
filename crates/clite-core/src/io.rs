@@ -1,7 +1,7 @@
 //! Filesystem helpers.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -19,6 +19,25 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
 /// owner can read the result, whatever the file allowed before.
 pub fn atomic_write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     replace(path, data, true)
+}
+
+/// Make `dir` (and what is missing above it), or take over the one that is there: only the
+/// owner gets into it.
+pub fn private_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(())
+}
+
+/// The last `max` bytes of the file at `path`, and whether that is all of it.
+pub fn read_tail(path: &Path, max: u64) -> io::Result<(Vec<u8>, bool)> {
+    let mut file = File::open(path)?;
+    let skipped = file.metadata()?.len().saturating_sub(max);
+    file.seek(SeekFrom::Start(skipped))?;
+    let mut tail = Vec::new();
+    file.take(max).read_to_end(&mut tail)?;
+    Ok((tail, skipped == 0))
 }
 
 fn replace(path: &Path, data: &[u8], private: bool) -> io::Result<()> {

@@ -227,10 +227,10 @@ impl Journal {
     /// Remove journals not written to for more than `keep_days`. Returns how many went.
     /// `keep_days <= 0` keeps everything.
     pub fn prune(&self, keep_days: f64) -> usize {
-        if keep_days <= 0.0 {
+        if keep_days.is_nan() || keep_days <= 0.0 {
             return 0;
         }
-        let cutoff = std::time::Duration::from_secs_f64(keep_days * 86_400.0);
+        let cutoff = clite_core::seconds(keep_days * 86_400.0);
         let now = std::time::SystemTime::now();
         let mut removed = 0;
         // No write between the look at a journal's age and its end.
@@ -421,13 +421,7 @@ fn open_append(path: &Path) -> Result<File> {
 }
 
 fn create_private_dir(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+    clite_core::io::private_dir(dir).with_context(|| format!("creating {}", dir.display()))
 }
 
 fn check_id(id: &str) -> Result<()> {

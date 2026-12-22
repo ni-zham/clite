@@ -18,7 +18,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
 
 use clite_core::hooks::bus_for;
 use clite_core::{Config, Paths};
@@ -198,7 +197,7 @@ fn load(paths: &Paths, info: &mut PluginInfo) {
 pub fn load_all(paths: &Paths, config: &Config, cwd: &Path) -> Vec<PluginInfo> {
     let bus = bus_for(&paths.home);
     let timeout = config.get_f64("plugins.hook_callback_timeout").unwrap_or(30.0);
-    bus.set_timeout((timeout > 0.0).then(|| Duration::from_secs_f64(timeout)));
+    bus.set_timeout((timeout > 0.0).then(|| clite_core::seconds(timeout)));
     let mut plugins = discover(paths, cwd);
     let previous: Vec<String> = STATES
         .lock()

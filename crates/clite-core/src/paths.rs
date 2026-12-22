@@ -94,6 +94,10 @@ impl Paths {
     pub fn skills_dir(&self) -> PathBuf {
         self.home.join("skills")
     }
+    /// What the programs of this home log.
+    pub fn log_file(&self) -> PathBuf {
+        self.logs_dir().join("clite-rust.log")
+    }
     pub fn logs_dir(&self) -> PathBuf {
         self.home.join("logs")
     }

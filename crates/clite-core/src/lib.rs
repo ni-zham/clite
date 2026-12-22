@@ -14,6 +14,7 @@ pub mod paths;
 pub mod process;
 pub mod provider;
 pub mod signals;
+pub mod time;
 pub mod tool;
 pub mod types;
 
@@ -27,6 +28,7 @@ pub use events::{AgentEvent, EventSink, StatusKind, SubagentEvent};
 pub use lock::{FileLock, InstanceLock};
 pub use paths::Paths;
 pub use provider::{ChunkFn, Provider};
+pub use time::seconds;
 pub use tool::{Delegator, SessionState, Tool, ToolContext, tool_error, tool_result};
 pub use types::*;
 

@@ -348,7 +348,7 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
         task.get("origin").cloned().unwrap_or(Value::Null),
         ctx.deliver.clone(),
         home.broker.clone(),
-        Duration::from_secs_f64((settings.approval_timeout_minutes * 60.0).max(1.0)),
+        clite_core::seconds((settings.approval_timeout_minutes * 60.0).max(1.0)),
     );
     channel.poll = ctx.poll;
     channel.stop = cancel.clone();
@@ -393,12 +393,12 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
         provider: None,
         toolsets: Some(toolsets),
         origin: task.get("origin").filter(|o| !o.is_null()).cloned(),
-        inactivity_timeout: Duration::from_secs_f64(settings.inactivity_timeout.max(0.0)),
+        inactivity_timeout: clite_core::seconds(settings.inactivity_timeout),
         max_turns: Some(step_budget(settings.max_steps_per_task, difficulty.as_deref())),
         task_id: Some(id(&task).to_string()),
         run_seconds: Some(settings.run_seconds),
         // The gate's own timeout must not cut the operator's answer short.
-        approval_timeout: Some(Duration::from_secs_f64(settings.approval_timeout_minutes * 60.0 + 60.0)),
+        approval_timeout: Some(clite_core::seconds(settings.approval_timeout_minutes * 60.0 + 60.0)),
         cancel: cancel.clone(),
         // An outward action an earlier run already did is skipped before anyone is asked.
         gate: Some(RunGate(ledger.clone())),
@@ -406,7 +406,7 @@ pub async fn run_task(ctx: &LoopContext, mut task: Task, worker: &str) -> Value 
 
     // Renew the lease while the run is alive; a refused renewal means the task was cancelled
     // or taken over, and the stop switch or a shutdown stops the run too.
-    let renew_every = ctx.poll.min(Duration::from_secs_f64((settings.lease_seconds / 3.0).clamp(1.0, 60.0)));
+    let renew_every = ctx.poll.min(clite_core::seconds((settings.lease_seconds / 3.0).clamp(1.0, 60.0)));
     let run = ctx.runner.run_with(request, channel.clone());
     tokio::pin!(run);
     let result = loop {
@@ -806,7 +806,7 @@ impl AutonomyLoop {
         ctx.shutdown = stop.clone();
         ctx.channels = Some(channels);
         let interval = config.get_f64("autonomy.interval_seconds").filter(|s| *s > 0.0).unwrap_or(120.0);
-        (ctx, Duration::from_secs_f64(interval.max(5.0)))
+        (ctx, clite_core::seconds(interval.max(5.0)))
     }
 
     /// One tick with the current config and clock.

@@ -1,8 +1,23 @@
-//! Process helpers for the platforms without Unix process groups and signals.
+//! Process helpers: being asked to stop, and what platforms without Unix process groups and
+//! signals need.
 //!
 //! On Unix every command clite-rust starts leads its own process group, and stopping it signals
 //! that group. Windows has neither: a command gets its own console process group instead (so the
 //! console's Ctrl+C does not reach it), and stopping it ends its whole process tree.
+
+/// Wait until this process is asked to stop: Ctrl+C, or SIGTERM where there is one (what a
+/// service manager and `kill` send).
+pub async fn stop_requested() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
 
 /// `CREATE_NO_WINDOW`: a console program started this way opens no window of its own.
 #[cfg(windows)]

@@ -288,7 +288,7 @@ struct RawTailscale {
 
 fn seconds(value: Option<f64>, default: Duration) -> Duration {
     match value {
-        Some(s) if s > 0.0 => Duration::from_secs_f64(s),
+        Some(s) if s > 0.0 => clite_core::seconds(s),
         _ => default,
     }
 }

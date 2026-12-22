@@ -351,7 +351,7 @@ pub fn run_hook(hook: &ShellHook, args: &HookArgs) -> HookRun {
     };
     let stdout = read_all(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let stderr = read_all(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let deadline = started + Duration::from_secs_f64(hook.timeout);
+    let deadline = started + clite_core::seconds(hook.timeout);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),

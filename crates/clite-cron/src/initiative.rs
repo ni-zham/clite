@@ -41,7 +41,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use clite_core::Paths;
@@ -771,7 +770,7 @@ impl InitiativeLoop {
         let mut plan = Plan::new(crate::now(), last_user(&state), &settings_now().0);
         loop {
             let (settings, config) = settings_now();
-            let wait = Duration::from_secs_f64((plan.next(&settings) - crate::now()).clamp(0.0, 86_400.0));
+            let wait = clite_core::seconds((plan.next(&settings) - crate::now()).clamp(0.0, 86_400.0));
             tokio::select! {
                 _ = stop.cancelled() => return,
                 received = signals.recv() => match received {

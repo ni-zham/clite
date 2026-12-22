@@ -663,7 +663,7 @@ async fn current_host(key: &str, timeout: Duration) -> String {
 
 async fn run(action: &str, args: &Value, ctx: &ToolContext) -> Result<String, String> {
     let config = ctx.config.clone();
-    let timeout = Duration::from_secs_f64(seconds(&config, "browser.timeout_seconds", 30.0));
+    let timeout = clite_core::seconds(seconds(&config, "browser.timeout_seconds", 30.0));
     let max_chars = config.get_u64("browser.max_chars").filter(|m| *m > 0).unwrap_or(8000) as usize;
     let key = session_key(ctx);
     let manager = manager();
@@ -758,7 +758,7 @@ async fn page_for(
     }
     if running.is_none() {
         *running = Some(connect(&ctx.config, &ctx.paths.home).await?);
-        watch_idle(Duration::from_secs_f64(seconds(&ctx.config, "browser.idle_seconds", 300.0)));
+        watch_idle(clite_core::seconds(seconds(&ctx.config, "browser.idle_seconds", 300.0)));
     }
     let browser = running.as_mut().expect("just started");
     let session = open_page(browser, key, &ctx.config, timeout).await?;
@@ -836,7 +836,7 @@ impl Tool for BrowserTool {
         if let Err(()) = arg_int(&args, "ref") {
             return error("ref must be an element number");
         }
-        let step = Duration::from_secs_f64(seconds(&ctx.config, "browser.timeout_seconds", 30.0));
+        let step = clite_core::seconds(seconds(&ctx.config, "browser.timeout_seconds", 30.0));
         // Decided before the browser is held: asking someone can take minutes, and other
         // sessions' pages must not stall behind it.
         if INTERACTIVE_ACTIONS.contains(&action.as_str()) {

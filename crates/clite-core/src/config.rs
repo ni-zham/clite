@@ -21,6 +21,15 @@ pub struct Config {
     pub path: Option<PathBuf>,
 }
 
+/// How large a file attached to a message may be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachmentLimits {
+    /// `attachments.max_bytes`: a picture, or any file a chat platform brings.
+    pub bytes: u64,
+    /// `attachments.max_pdf_bytes`: a PDF, which is read page by page and not sent whole.
+    pub pdf_bytes: u64,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config { root: defaults(), path: None }
@@ -211,6 +220,13 @@ impl Config {
             Some(Value::Number(n)) => n.as_f64(),
             Some(Value::String(s)) => s.parse().ok(),
             _ => None,
+        }
+    }
+    pub fn attachment_limits(&self) -> AttachmentLimits {
+        let positive = |key, default| self.get_u64(key).filter(|v| *v > 0).unwrap_or(default);
+        AttachmentLimits {
+            bytes: positive("attachments.max_bytes", 5_000_000),
+            pdf_bytes: positive("attachments.max_pdf_bytes", 20_000_000),
         }
     }
     pub fn get_u64(&self, dotpath: &str) -> Option<u64> {

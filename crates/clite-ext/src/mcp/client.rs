@@ -354,7 +354,7 @@ impl McpServer {
             .unwrap_or(default);
         Arc::new(McpServer {
             name: name.to_string(),
-            timeout: Duration::from_secs_f64(seconds),
+            timeout: clite_core::seconds(seconds),
             paths: paths.clone(),
             config: config.clone(),
             shared: Arc::new(Shared {
@@ -852,8 +852,8 @@ impl McpServer {
         let mut st = self.state.lock().unwrap();
         st.failures += 1;
         let delay = backoff_seconds(st.failures);
-        st.retry_after = Some(Instant::now() + Duration::from_secs_f64(delay));
-        Duration::from_secs_f64(delay)
+        st.retry_after = Some(Instant::now() + clite_core::seconds(delay));
+        clite_core::seconds(delay)
     }
 
     pub fn clear_failure(&self) {

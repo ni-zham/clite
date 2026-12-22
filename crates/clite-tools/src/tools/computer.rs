@@ -13,7 +13,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use clite_computer::{
@@ -385,7 +384,7 @@ impl Tool for ComputerTool {
                 tokio::select! {
                     biased;
                     _ = ctx.cancel.cancelled() => return error("interrupted"),
-                    _ = tokio::time::sleep(Duration::from_secs_f64(seconds)) => {}
+                    _ = tokio::time::sleep(clite_core::seconds(seconds)) => {}
                 }
                 return json!({"waited_seconds": seconds}).to_string();
             }

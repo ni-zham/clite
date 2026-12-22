@@ -94,7 +94,7 @@ pub fn build_client(base_url: &str) -> Result<reqwest::Client, ProviderError> {
 
 fn timeout_of(secs: f64) -> Duration {
     let secs = if secs.is_finite() && secs > 0.0 { secs } else { DEFAULT_TIMEOUT_SECS };
-    Duration::from_secs_f64(secs.min(86_400.0))
+    clite_core::seconds(secs.min(86_400.0))
 }
 
 fn silence(secs: Duration) -> ProviderError {

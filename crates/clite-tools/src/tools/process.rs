@@ -424,7 +424,7 @@ impl Tool for ProcessTool {
                     .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
                     .filter(|t| *t > 0.0)
                     .unwrap_or(60.0);
-                let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+                let deadline = Instant::now() + clite_core::seconds(timeout);
                 let finished = loop {
                     if managed.finished() {
                         break true;

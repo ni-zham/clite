@@ -15,7 +15,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
-use std::time::Duration;
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -233,7 +232,7 @@ async fn speak(
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                _ = tokio::time::sleep(Duration::from_secs_f64(pause.min(3600.0))) => {}
+                _ = tokio::time::sleep(clite_core::seconds(pause.min(3600.0))) => {}
             }
         }
     }
@@ -297,7 +296,7 @@ impl Provider for MockProvider {
 mod tests {
     use super::*;
     use clite_core::{Message, RequestParams, ToolSchema};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     const NUDGE: &str = "[System note: several turns have passed without a memory update. If this conversation revealed something worth keeping across sessions (a preference, a correction, a fact about the user's environment, a convention), save it with the memory tool. If nothing qualifies, carry on and do not mention this note.]";
 

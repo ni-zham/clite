@@ -109,6 +109,27 @@ impl EventSink {
     }
 }
 
+/// Do `work`, whose events come in at `events`, and hand on each of them as it comes; the last
+/// one before this returns.
+pub async fn with_events<T>(
+    work: impl Future<Output = T>,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    mut hand_on: impl FnMut(AgentEvent),
+) -> T {
+    tokio::pin!(work);
+    let result = loop {
+        tokio::select! {
+            biased;
+            Some(event) = events.recv() => hand_on(event),
+            result = &mut work => break result,
+        }
+    };
+    while let Ok(event) = events.try_recv() {
+        hand_on(event);
+    }
+    result
+}
+
 impl std::fmt::Debug for EventSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("EventSink")
