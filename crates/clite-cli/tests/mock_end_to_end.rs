@@ -516,6 +516,65 @@ impl Agents {
     }
 }
 
+/// `serve` as the desktop app starts it: once it is up, with its port and the pipe that holds it.
+fn serve_for_an_app(home: &Home, watch: bool) -> (Listening, std::process::ChildStdin, u16) {
+    use std::io::BufRead;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_clite-rust"));
+    command
+        .args(["--provider", "mock", "serve", "--host", "127.0.0.1", "--port", "0"])
+        .env("CLITE_RUST_HOME", home.dir.path().join("home"))
+        .env("CLITE_SESSION_TOKEN", "fake-session-token-not-real")
+        .env_remove("CLITE_HOME")
+        .current_dir(home.dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if watch {
+        command.env("CLITE_SERVE_UNTIL_STDIN_CLOSES", "1");
+    }
+    let mut server = Listening(command.spawn().unwrap());
+    let (stdin, stdout) = (server.0.stdin.take().unwrap(), server.0.stdout.take().unwrap());
+    let ready = std::io::BufReader::new(stdout).lines().map_while(Result::ok);
+    let port = ready.filter_map(|l| l.strip_prefix("CLITE_BACKEND_READY port=")?.parse().ok()).next();
+    (server, stdin, port.expect("a ready line"))
+}
+
+/// The server an app runs for itself ends when the app closes its end, or dies; another server
+/// does not mind that nothing comes on its standard input.
+#[test]
+fn a_server_run_by_an_app_ends_with_it() {
+    let home = Home::new();
+    let (mut server, app, port) = serve_for_an_app(&home, true);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    assert!(server.0.try_wait().unwrap().is_none());
+    drop(app);
+    assert_eq!(server.0.wait().unwrap().code(), Some(0));
+
+    let (mut server, input, port) = serve_for_an_app(&home, false);
+    drop(input);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(server.0.try_wait().unwrap().is_none());
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+}
+
+/// The token of the server that runs it would let a command of the agent answer the agent's own
+/// approval requests.
+#[cfg(unix)]
+#[test]
+fn a_command_does_not_get_the_session_token() {
+    let home = Home::new();
+    let show = r#"!terminal {"command": "echo token=[$CLITE_SESSION_TOKEN] path=[${PATH:+set}]"}"#;
+    let out = Command::new(env!("CARGO_BIN_EXE_clite-rust"))
+        .args(["--provider", "mock", "-q", show])
+        .env("CLITE_RUST_HOME", home.dir.path().join("home"))
+        .env("CLITE_SESSION_TOKEN", "fake-session-token-not-real")
+        .env_remove("CLITE_HOME")
+        .current_dir(home.dir.path())
+        .output()
+        .unwrap();
+    assert!(stdout(&out).contains("token=[] path=[set]"), "{}{}", stdout(&out), stderr(&out));
+}
+
 /// `agents serve`, killed when it goes.
 struct Listening(std::process::Child);
 

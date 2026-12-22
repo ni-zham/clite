@@ -6,7 +6,9 @@
 //!   knows it and it never appears on a command line; otherwise one is made and, for a person
 //!   at a terminal, printed inside the dashboard URL;
 //! - once the socket is bound, exactly one line `CLITE_BACKEND_READY port=<n>` goes to stdout.
-//!   With port 0 this is how the parent learns the port.
+//!   With port 0 this is how the parent learns the port;
+//! - with `CLITE_SERVE_UNTIL_STDIN_CLOSES` beside the token the server stops when its standard
+//!   input closes: the parent wants that, or it died.
 
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
@@ -30,6 +32,7 @@ use crate::tokens::new_secret;
 
 pub const BACKEND_READY_SENTINEL: &str = "CLITE_BACKEND_READY";
 pub const SESSION_TOKEN_ENV: &str = "CLITE_SESSION_TOKEN";
+pub const UNTIL_STDIN_ENV: &str = "CLITE_SERVE_UNTIL_STDIN_CLOSES";
 const LOOPBACK: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 
 #[derive(Debug, Clone)]
@@ -193,6 +196,9 @@ pub async fn serve(hub: Arc<Hub>, options: ServeOptions) -> anyhow::Result<i32> 
     }
     let inherited = std::env::var(SESSION_TOKEN_ENV).map(|t| t.trim().to_string()).unwrap_or_default();
     let token = if inherited.is_empty() { new_secret() } else { inherited.clone() };
+    // Whoever has it runs the agent: the agent's own commands and answers must not show it.
+    clite_core::credentials::register(&token);
+    let owned = !inherited.is_empty() && std::env::var_os(UNTIL_STDIN_ENV).is_some();
     let bind_host = options.host.trim_start_matches('[').trim_end_matches(']').to_string();
     let listener = TcpListener::bind((bind_host.as_str(), options.port)).await?;
     let port = listener.local_addr()?.port();
@@ -253,9 +259,15 @@ pub async fn serve(hub: Arc<Hub>, options: ServeOptions) -> anyhow::Result<i32> 
         }
     };
     tokio::pin!(served);
+    let stop = async {
+        tokio::select! {
+            _ = stop_requested() => {}
+            _ = stdin_closed(), if owned => {}
+        }
+    };
     tokio::select! {
         result = &mut served => result?,
-        _ = stop_requested() => {
+        _ = stop => {
             stopping.cancel();
             // The turns that run are stopped and stored, while their clients can still hear of
             // it. Open sockets may hold a graceful stop forever, so they get a moment only.
@@ -273,6 +285,19 @@ pub async fn serve(hub: Arc<Hub>, options: ServeOptions) -> anyhow::Result<i32> 
         }
     }
     Ok(0)
+}
+
+/// Wait until nobody holds the other end of our standard input any more.
+async fn stdin_closed() {
+    let (closed, wait) = tokio::sync::oneshot::channel();
+    // A thread of its own: the runtime would wait for the read when it ends.
+    let reader = std::thread::Builder::new().name("stdin".into()).spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = closed.send(());
+    });
+    if reader.is_err() || wait.await.is_err() {
+        std::future::pending::<()>().await
+    }
 }
 
 fn open_browser(url: &str) {

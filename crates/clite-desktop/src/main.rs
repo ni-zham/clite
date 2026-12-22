@@ -17,7 +17,7 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::{Fullscreen, Icon, Window, WindowBuilder};
 use wry::{NewWindowResponse, WebView, WebViewBuilder};
 
-use clite_desktop::backend::{self, RunningBackend};
+use clite_desktop::backend::{self, Backend};
 use clite_desktop::menu::{self, Action, Entry, Platform, Zoom};
 use clite_desktop::policy::{Navigation, decide_navigation, decide_navigation_with, same_host_other_port};
 use clite_desktop::{DISPLAY_NAME, icon};
@@ -195,8 +195,10 @@ fn open_external(url: &str) {
     let result = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
     #[cfg(not(any(target_os = "macos", windows)))]
     let result = std::process::Command::new("xdg-open").arg(url).spawn();
-    if let Err(e) = result {
-        eprintln!("clite-desktop: could not open {url}: {e}");
+    match result {
+        // Waited for, so that no finished process is left while the app runs.
+        Ok(mut opener) => drop(std::thread::spawn(move || opener.wait())),
+        Err(e) => eprintln!("clite-desktop: could not open {url}: {e}"),
     }
 }
 
@@ -290,7 +292,7 @@ fn main() -> wry::Result<()> {
         builder.build_gtk(vbox)?
     };
 
-    let running: Arc<Mutex<Option<RunningBackend>>> = Arc::new(Mutex::new(None));
+    let server = Arc::new(Backend::default());
     {
         let proxy = event_loop.create_proxy();
         if let Err(e) = ctrlc::set_handler(move || {
@@ -301,18 +303,15 @@ fn main() -> wry::Result<()> {
     }
     {
         let proxy = event_loop.create_proxy();
-        let running = running.clone();
+        let server = server.clone();
         let origin = origin.clone();
         std::thread::spawn(move || {
             let command = backend::default_command(args.profile.as_deref());
-            match backend::start_backend(&command, args.cwd.as_deref(), backend::DEFAULT_START_TIMEOUT) {
-                Ok(server) => {
-                    let url = server.url.clone();
-                    let pages = backend::plugin_page_origin(&server.origin, &server.token);
-                    *origin.lock().unwrap() =
-                        Some(Allowed { backend: server.origin.clone(), token: server.token.clone(), pages });
-                    *running.lock().unwrap() = Some(server);
-                    let _ = proxy.send_event(UserEvent::Ready(url));
+            match server.start(&command, args.cwd.as_deref(), backend::DEFAULT_START_TIMEOUT) {
+                Ok(at) => {
+                    let pages = backend::plugin_page_origin(&at.origin, &at.token);
+                    *origin.lock().unwrap() = Some(Allowed { backend: at.origin, token: at.token, pages });
+                    let _ = proxy.send_event(UserEvent::Ready(at.url));
                 }
                 Err(message) => {
                     let _ = proxy.send_event(UserEvent::Failed(message));
@@ -343,19 +342,19 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(UserEvent::Menu(action)) => {
                 if run_menu_action(action, &window, &webview, &mut zoom) {
-                    stop_and_exit(&running, control_flow);
+                    stop_and_exit(&server, &window, control_flow);
                 }
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. }
-            | Event::UserEvent(UserEvent::Quit) => stop_and_exit(&running, control_flow),
+            | Event::UserEvent(UserEvent::Quit) => stop_and_exit(&server, &window, control_flow),
             _ => {}
         }
     });
 }
 
-fn stop_and_exit(running: &Mutex<Option<RunningBackend>>, control_flow: &mut ControlFlow) {
-    if let Some(mut server) = running.lock().unwrap().take() {
-        server.stop();
-    }
+/// The window goes at once; the server may need a moment to end the turns that run.
+fn stop_and_exit(server: &Backend, window: &Window, control_flow: &mut ControlFlow) {
+    window.set_visible(false);
+    server.stop();
     *control_flow = ControlFlow::Exit;
 }

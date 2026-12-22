@@ -5,14 +5,16 @@
 //! - the session token goes in the environment, never on the command line, so it does not
 //!   show in a process listing;
 //! - once listening, the server prints one line, `CLITE_BACKEND_READY port=<n>`, to stdout.
-//!   With `--port 0` that line is how the app learns the port.
+//!   With `--port 0` that line is how the app learns the port;
+//! - it stops when its standard input closes, which happens too when the app dies.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,12 +22,16 @@ use base64::Engine;
 
 pub const READY_SENTINEL: &str = "CLITE_BACKEND_READY";
 pub const TOKEN_ENV: &str = "CLITE_SESSION_TOKEN";
+/// Tells the server to stop when its standard input closes.
+pub const UNTIL_STDIN_ENV: &str = "CLITE_SERVE_UNTIL_STDIN_CLOSES";
 /// A full command line that replaces the `clite-rust` executable (development).
 pub const BACKEND_ENV: &str = "CLITE_DESKTOP_BACKEND";
 pub const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(30);
 const STDERR_LINES: usize = 40;
-/// How long a stopped server gets to close its sessions before it is killed.
-const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long a stopped server gets before it is killed: it gives the turns that run 15 seconds
+/// to end their commands and store what they did. A server without any ends at once.
+const STOP_GRACE: Duration = Duration::from_secs(20);
+const POLL: Duration = Duration::from_millis(50);
 
 #[cfg(windows)]
 const CLI_NAME: &str = "clite-rust.exe";
@@ -125,23 +131,11 @@ impl RunningBackend {
         self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
     }
 
-    /// Ask the server to stop (Ctrl-C, which it handles by closing its sessions; on Windows its
-    /// process tree is ended), and kill it if it has not stopped after a few seconds.
+    /// Stop the server and wait until it is gone.
     pub fn stop(&mut self) {
-        let Some(mut child) = self.child.take() else { return };
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
+        if let Some(child) = self.child.take() {
+            end(child);
         }
-        interrupt(&child);
-        let deadline = Instant::now() + STOP_GRACE;
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
     }
 }
 
@@ -151,19 +145,88 @@ impl Drop for RunningBackend {
     }
 }
 
+/// The server of the window: its start and its stop come from different threads, and the user may
+/// close the window before it is up.
+#[derive(Debug, Default)]
+pub struct Backend {
+    leaving: AtomicBool,
+    /// Locked for as long as the start takes, so that a stop waits for its end.
+    running: Mutex<Option<RunningBackend>>,
+}
+
+/// Where the server answers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Address {
+    pub origin: String,
+    pub token: String,
+    pub url: String,
+}
+
+impl Backend {
+    /// [`start_backend`], given up when [`Backend::stop`] is called.
+    pub fn start(
+        &self,
+        command: &BackendCommand,
+        cwd: Option<&Path>,
+        timeout: Duration,
+    ) -> Result<Address, String> {
+        let mut running = self.running.lock().unwrap();
+        let server = start_backend(command, cwd, timeout, &self.leaving)?;
+        let address =
+            Address { origin: server.origin.clone(), token: server.token.clone(), url: server.url.clone() };
+        *running = Some(server);
+        Ok(address)
+    }
+
+    /// Stop the server, also one that is still starting, and wait until it is gone.
+    pub fn stop(&self) {
+        self.leaving.store(true, Ordering::SeqCst);
+        if let Some(mut server) = self.running.lock().unwrap().take() {
+            server.stop();
+        }
+    }
+}
+
+/// Ask `child` to stop, which it does by closing its sessions, and kill it when it does not.
+fn end(mut child: Child) {
+    // Once it is known to be over, its id may name another process.
+    if !matches!(child.try_wait(), Ok(None)) {
+        return;
+    }
+    ask_to_stop(&mut child);
+    let deadline = Instant::now() + STOP_GRACE;
+    while Instant::now() < deadline {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(POLL);
+    }
+    kill_tree(&child);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// SIGTERM. Not Ctrl-C's signal: a program started in the background of a script ignores that
+/// one, and so does all it starts.
 #[cfg(unix)]
-fn interrupt(child: &Child) {
+fn ask_to_stop(child: &mut Child) {
     let _ = Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
+        .args(["-TERM", &child.id().to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
 }
 
-/// A server started without a console gets no Ctrl-C on Windows: end it and everything it
-/// started (tool commands, MCP servers) with `taskkill /T /F`, which a plain kill would leave.
+/// Without a console there is no signal to send; the closed standard input says it.
+#[cfg(not(unix))]
+fn ask_to_stop(child: &mut Child) {
+    drop(child.stdin.take());
+}
+
+/// End the server and everything it started (tool commands, MCP servers), which a plain kill
+/// would leave.
 #[cfg(windows)]
-fn interrupt(child: &Child) {
+fn kill_tree(child: &Child) {
     use std::os::windows::process::CommandExt;
     let _ = Command::new("taskkill")
         .args(["/F", "/T", "/PID", &child.id().to_string()])
@@ -174,10 +237,8 @@ fn interrupt(child: &Child) {
         .status();
 }
 
-#[cfg(not(any(unix, windows)))]
-fn interrupt(_child: &Child) {
-    // No signal to send: `stop` kills it after the grace.
-}
+#[cfg(not(windows))]
+fn kill_tree(_child: &Child) {}
 
 /// `CREATE_NO_WINDOW`: the server and the commands it runs share a console that has no
 /// window, so none flashes up beside the app.
@@ -221,27 +282,35 @@ pub fn plugin_page_origin(backend_origin: &str, token: &str) -> Option<String> {
 const PAGES_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Start the server and wait for its ready line. On failure the message carries the last
-/// lines the server wrote to stderr.
+/// lines the server wrote to stderr. Given up as soon as `leaving` is set.
 pub fn start_backend(
     command: &BackendCommand,
     cwd: Option<&Path>,
     timeout: Duration,
+    leaving: &AtomicBool,
 ) -> Result<RunningBackend, String> {
+    let gone = || "the app was closed before the backend was ready".to_string();
+    if leaving.load(Ordering::SeqCst) {
+        return Err(gone());
+    }
     let token = create_token();
     let mut cmd = Command::new(&command.program);
+    // The write end of its standard input is ours, and closes with us however we end.
     cmd.args(&command.args)
         .env(TOKEN_ENV, &token)
-        .stdin(Stdio::null())
+        .env(UNTIL_STDIN_ENV, "1")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    // Ctrl-C in our terminal is for us: we stop the server then. Asked twice, it would not take
+    // the time to close its sessions.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NO_WINDOW);
     let program = command.program.to_string_lossy().to_string();
     let mut child = cmd.spawn().map_err(|e| format!("could not start the backend ({program}): {e}"))?;
 
@@ -251,59 +320,69 @@ pub fn start_backend(
     {
         let lines = stderr_lines.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            each_line(stderr, |line| {
                 let mut lines = lines.lock().unwrap();
-                lines.push_back(line);
+                lines.push_back(line.trim_end().to_string());
                 while lines.len() > STDERR_LINES {
                     lines.pop_front();
                 }
-            }
+            });
             let _ = stderr_tx.send(());
         });
     }
-    let (tx, rx) = mpsc::channel();
+    let (tx, ready) = mpsc::channel();
     let stdout = child.stdout.take().expect("stdout is piped");
     std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let mut sent = false;
-        // Keep reading after the ready line so the pipe never fills and stalls the server.
-        while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
-            if !sent && let Some(port) = parse_ready_line(&line) {
-                let _ = tx.send(Some(port));
-                sent = true;
+        each_line(stdout, |line| {
+            if let Some(port) = parse_ready_line(line) {
+                let _ = tx.send(port);
             }
-            line.clear();
-        }
-        if !sent {
-            let _ = tx.send(None);
-        }
+        })
     });
 
-    let fail = |mut child: Child, message: String| -> String {
-        let _ = child.kill();
-        let _ = child.wait();
-        // A grandchild may hold stderr open; what arrived within a moment is enough.
-        let _ = stderr_done.recv_timeout(Duration::from_millis(500));
-        let lines = stderr_lines.lock().unwrap();
-        if lines.is_empty() {
-            message
-        } else {
-            format!("{message}\n{}", lines.iter().cloned().collect::<Vec<_>>().join("\n"))
+    let deadline = Instant::now() + timeout;
+    let why = loop {
+        if leaving.load(Ordering::SeqCst) {
+            break gone();
+        }
+        match ready.recv_timeout(POLL) {
+            Ok(port) => {
+                let origin = format!("http://127.0.0.1:{port}");
+                let url = dashboard_url(port, &token);
+                return Ok(RunningBackend { port, token, origin, url, child: Some(child) });
+            }
+            Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(RecvTimeoutError::Timeout) => {
+                break format!("the backend did not become ready within {}s", timeout.as_secs());
+            }
+            // It closed its output: it is ending, or it will not say its port any more.
+            Err(RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(POLL);
+                break match child.try_wait() {
+                    Ok(Some(status)) => match status.code() {
+                        Some(code) => format!("the backend exited with code {code} before it was ready"),
+                        None => "the backend exited with a signal before it was ready".to_string(),
+                    },
+                    _ => "the backend closed its output before it was ready".to_string(),
+                };
+            }
         }
     };
-    match rx.recv_timeout(timeout) {
-        Ok(Some(port)) => {
-            let origin = format!("http://127.0.0.1:{port}");
-            let url = dashboard_url(port, &token);
-            Ok(RunningBackend { port, token, origin, url, child: Some(child) })
-        }
-        Ok(None) => {
-            let code = child.wait().ok().and_then(|s| s.code());
-            let code = code.map_or_else(|| "a signal".to_string(), |c| format!("code {c}"));
-            Err(fail(child, format!("the backend exited with {code} before it was ready")))
-        }
-        Err(_) => Err(fail(child, format!("the backend did not become ready within {}s", timeout.as_secs()))),
+    end(child);
+    // A grandchild may hold stderr open; what arrived within a moment is enough.
+    let _ = stderr_done.recv_timeout(Duration::from_millis(500));
+    let said = stderr_lines.lock().unwrap().iter().cloned().collect::<Vec<String>>().join("\n");
+    Err(if said.is_empty() { why } else { format!("{why}\n{said}") })
+}
+
+/// Hand every line of `output` to `see` until it closes. Whatever is in it, it is read to the
+/// end: a pipe that nobody reads fills up and stalls the server.
+fn each_line(output: impl Read, mut see: impl FnMut(&str)) {
+    let mut reader = BufReader::new(output);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        see(&String::from_utf8_lossy(&line));
+        line.clear();
     }
 }
 
@@ -370,6 +449,10 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains("token")), "the token never goes on the command line");
     }
 
+    /// Nobody closes the app.
+    #[cfg(unix)]
+    static STAYS: AtomicBool = AtomicBool::new(false);
+
     #[cfg(unix)]
     fn sh(script: &str) -> BackendCommand {
         BackendCommand { program: "sh".into(), args: vec!["-c".into(), script.into()] }
@@ -382,11 +465,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let seen = dir.path().join("token");
         let script = format!(
-            "printf '%s' \"${TOKEN_ENV}\" > '{}'; echo starting; echo 'CLITE_BACKEND_READY port=4321'; \
-             trap 'exit 0' INT; while true; do sleep 0.05; done",
-            seen.display()
+            "trap 'echo asked > \"$0.end\"; exit 0' TERM; printf '%s' \"${TOKEN_ENV}\" > \"$0\"; \
+             echo starting; echo 'CLITE_BACKEND_READY port=4321'; while true; do sleep 0.05; done"
         );
-        let mut backend = start_backend(&sh(&script), None, Duration::from_secs(10)).unwrap();
+        let mut command = sh(&script);
+        command.args.push(seen.clone().into());
+        let mut backend = start_backend(&command, None, Duration::from_secs(10), &STAYS).unwrap();
         assert_eq!(backend.port, 4321);
         assert_eq!(backend.origin, "http://127.0.0.1:4321");
         assert!(backend.url.ends_with(&format!("#token={}", backend.token)));
@@ -395,24 +479,69 @@ mod tests {
         let started = Instant::now();
         backend.stop();
         assert!(!backend.is_running());
-        assert!(started.elapsed() < STOP_GRACE, "Ctrl-C should stop it without the kill");
+        assert!(started.elapsed() < STOP_GRACE, "it should stop without the kill");
+        assert!(dir.path().join("token.end").exists(), "it was asked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_the_app_stops_a_backend_that_is_still_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let mut command = sh("echo $$ > \"$0.new\"; mv \"$0.new\" \"$0\"; exec sleep 60");
+        command.args.push(pid.clone().into());
+        let backend = Arc::new(Backend::default());
+        let start = {
+            let backend = backend.clone();
+            std::thread::spawn(move || backend.start(&command, None, Duration::from_secs(60)))
+        };
+        while !pid.exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        backend.stop();
+        let pid = std::fs::read_to_string(&pid).unwrap();
+        let alive = Command::new("kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().unwrap();
+        assert!(!alive.success(), "nothing is left behind");
+        assert!(start.join().unwrap().unwrap_err().contains("closed before"));
+        // A start after the stop starts nothing.
+        let err = backend.start(&sh("exit 1"), None, Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("closed before"), "{err}");
+    }
+
+    /// The server's output is read to the end, whatever bytes it holds: nobody else empties it.
+    #[cfg(unix)]
+    #[test]
+    fn output_that_is_not_text_does_not_stall_the_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let done = dir.path().join("done");
+        let mut command =
+            sh("printf '\\377\\n' >&2; printf '\\377\\n'; echo 'CLITE_BACKEND_READY port=4321'; \
+             head -c 300000 /dev/zero >&2; head -c 300000 /dev/zero; touch \"$0\"; exec sleep 60");
+        command.args.push(done.clone().into());
+        let mut backend = start_backend(&command, None, Duration::from_secs(10), &STAYS).unwrap();
+        let since = Instant::now();
+        while !done.exists() && since.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(done.exists(), "it could not write any more");
+        backend.stop();
     }
 
     #[cfg(unix)]
     #[test]
     fn a_backend_that_dies_or_hangs_says_why() {
-        let died = start_backend(&sh("echo 'no provider set' >&2; exit 3"), None, Duration::from_secs(10))
-            .unwrap_err();
+        let died = sh("echo 'no provider set' >&2; exit 3");
+        let died = start_backend(&died, None, Duration::from_secs(10), &STAYS).unwrap_err();
         assert!(died.contains("exited with code 3"), "{died}");
         assert!(died.contains("no provider set"), "{died}");
 
-        let hung =
-            start_backend(&sh("echo waiting >&2; sleep 30"), None, Duration::from_millis(300)).unwrap_err();
+        let hung = sh("echo waiting >&2; exec sleep 30");
+        let hung = start_backend(&hung, None, Duration::from_millis(300), &STAYS).unwrap_err();
         assert!(hung.contains("did not become ready"), "{hung}");
         assert!(hung.contains("waiting"), "{hung}");
 
         let missing = BackendCommand { program: "/nonexistent/clite-rust".into(), args: Vec::new() };
-        let err = start_backend(&missing, None, Duration::from_secs(1)).unwrap_err();
+        let err = start_backend(&missing, None, Duration::from_secs(1), &STAYS).unwrap_err();
         assert!(err.contains("could not start the backend"), "{err}");
     }
 
