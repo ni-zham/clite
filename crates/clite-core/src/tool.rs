@@ -140,6 +140,12 @@ pub trait Tool: Send + Sync {
     fn read_only(&self) -> bool {
         false
     }
+    /// Whether the tool ends its own work when `ctx.cancel` fires (a command is killed, a task
+    /// sent to another agent is canceled there). An interrupt waits a moment for such a tool;
+    /// any other is dropped where it is.
+    fn winds_down(&self) -> bool {
+        false
+    }
     /// Run the tool. Returns the text that enters the conversation (usually JSON).
     async fn call(&self, args: Value, ctx: &ToolContext) -> String;
 }

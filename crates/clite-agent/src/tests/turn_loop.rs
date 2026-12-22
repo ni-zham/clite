@@ -275,3 +275,53 @@ async fn vision_analyze_asks_the_helper_model_and_returns_only_its_text() {
     assert!(results[1].contains("not an image"), "{results:?}");
     assert!(results[2].contains("path is required"), "{results:?}");
 }
+
+/// Whether a process whose command line holds `marker` is alive (not a zombie).
+#[cfg(target_os = "linux")]
+fn runs(marker: &str) -> bool {
+    std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
+        let line = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+        String::from_utf8_lossy(&line).replace('\0', " ").contains(marker)
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_interrupt_ends_the_command_that_runs() {
+    // Several rounds: whether the command was told to stop used to be a matter of luck.
+    let mut left = 0;
+    for round in 0..12 {
+        let h = harness();
+        let marker = format!("sleep 73{:02}.{}", round, std::process::id());
+        let provider = Scripted::new(vec![Step::Reply(calls(&[(
+            "c1",
+            "terminal",
+            json!({"command": format!("echo begun; {marker}")}),
+        )]))]);
+        let source =
+            Arc::new(Source { providers: vec![("test".into(), provider.clone())], fallbacks: vec![] });
+        let mut setup = h.setup(config(QUIET), source);
+        setup.tools = clite_tools::builtin_tools();
+        let agent = Agent::new(setup, None, route("test"), provider);
+        assert!(agent.try_begin_turn());
+        let turn = {
+            let agent = agent.clone();
+            tokio::spawn(async move { agent.run_turn(Message::user("go"), EventSink::none()).await })
+        };
+        let begun = Instant::now();
+        while !runs(&marker) {
+            assert!(begun.elapsed() < Duration::from_secs(10), "the command never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        agent.interrupt();
+        let report = tokio::time::timeout(Duration::from_secs(10), turn).await.unwrap().unwrap();
+        agent.end_turn();
+        assert!(report.interrupted, "{report:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if runs(&marker) {
+            left += 1;
+            let _ = std::process::Command::new("pkill").args(["-f", &marker]).status();
+        }
+    }
+    assert_eq!(left, 0, "commands still running after the interrupt");
+}

@@ -40,6 +40,8 @@ pub const EMPTY_RESPONSE_TEXT: &str =
     "(The model returned an empty response. Try rephrasing, or switch models with /model.)";
 pub const REFUSAL_TEXT: &str = "(The model declined to respond to this request.)";
 pub const TOOL_INTERRUPTED: &str = "interrupted: the user stopped this tool while it ran";
+/// How long an interrupt waits for a tool that ends its own work (see [`Tool::winds_down`]).
+const WIND_DOWN: Duration = Duration::from_secs(8);
 
 /// Builds providers for routes, and lists fallbacks. The default goes through
 /// `clite-providers`; tests script their own.
@@ -572,6 +574,7 @@ impl Agent {
             return false;
         }
         self.ensure_session(); // a session that never had a turn is not stored yet
+        self.close_open_tool_calls(messages::lost_result());
         self.append_message(message);
         self.end_turn();
         true
@@ -821,6 +824,8 @@ impl Agent {
             // subagents included).
             clite_tools::checkpoints::begin_turn(&self.session_state, &self.setup.paths, &self.session_id);
         }
+        // Open only when an earlier process died in the middle of its turn.
+        self.close_open_tool_calls(messages::lost_result());
         self.append_message(user);
 
         let route = self.route();
@@ -1406,9 +1411,17 @@ impl Agent {
                     Err(blocked) => blocked,
                     Ok(hook_args) => {
                         let started = Instant::now();
+                        let mut running = tool.call(hook_args.clone(), &ctx);
                         let result = tokio::select! {
-                            r = tool.call(hook_args.clone(), &ctx) => r,
-                            _ = cancel.cancelled() => tool_error(TOOL_INTERRUPTED),
+                            r = &mut running => r,
+                            _ = cancel.cancelled() => {
+                                // Dropped here, a command would run on without anyone.
+                                let ended = match tool.winds_down() {
+                                    true => tokio::time::timeout(WIND_DOWN, running).await.ok(),
+                                    false => None,
+                                };
+                                ended.unwrap_or_else(|| tool_error(TOOL_INTERRUPTED))
+                            }
                         };
                         let result = hook.transform(&hook_args, result).await;
                         let result = crate::deps::truncate_output(&result, &self.setup.config);
@@ -1469,27 +1482,23 @@ impl Agent {
 
     // ── finishing ────────────────────────────────────────────────────────────────────────
 
-    /// Give every unanswered tool call a result, so the stored transcript is always one a
+    /// Give every unanswered tool call `result`, so the stored transcript is always one a
     /// provider accepts on the next turn.
-    fn close_open_tool_calls(&self) {
+    fn close_open_tool_calls(&self, result: String) {
         let messages = self.messages();
         let mut answered: HashSet<String> =
             messages.iter().filter(|m| m.role == Role::Tool).filter_map(|m| m.tool_call_id.clone()).collect();
         for m in &messages {
             for c in &m.tool_calls {
                 if answered.insert(c.id.clone()) {
-                    self.append_message(Message::tool_result(
-                        c.id.clone(),
-                        c.name.clone(),
-                        messages::interrupted_result(),
-                    ));
+                    self.append_message(Message::tool_result(c.id.clone(), c.name.clone(), result.clone()));
                 }
             }
         }
     }
 
     async fn finalize_turn(&self, st: TurnState, user_text: &str) -> TurnReport {
-        self.close_open_tool_calls();
+        self.close_open_tool_calls(messages::interrupted_result());
         let final_text = match st.final_response.clone() {
             Some(t) => t,
             None if st.error.is_some() && !st.interrupted => {

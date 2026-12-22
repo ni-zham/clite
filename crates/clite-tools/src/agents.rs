@@ -291,6 +291,9 @@ impl Tool for AgentSendTool {
     fn toolset(&self) -> &str {
         "agents"
     }
+    fn winds_down(&self) -> bool {
+        true
+    }
     fn description(&self) -> &str {
         "Pass a task to another AI agent (see a2a_list) and get its result. Write `message` as a \
          self-contained brief: what to do, the context it needs, and what to send back. Optional \

@@ -69,6 +69,9 @@ impl Tool for TerminalTool {
     fn toolset(&self) -> &str {
         "terminal"
     }
+    fn winds_down(&self) -> bool {
+        true
+    }
     fn description(&self) -> &str {
         "Run a shell command. The working directory persists between calls, so `cd` carries over. \
          Output is stdout and stderr merged. For long-running work (servers, watchers, builds over a \

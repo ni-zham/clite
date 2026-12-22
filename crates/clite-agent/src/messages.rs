@@ -19,6 +19,12 @@ pub fn cancelled_result() -> String {
     json!({"error": "cancelled: the user interrupted before this tool ran"}).to_string()
 }
 
+/// For a call the process died on: nothing tells how far the tool got.
+pub fn lost_result() -> String {
+    json!({"error": "no result: C-lite stopped while this tool ran. It may have done its work, or part of it; check before running it again"})
+        .to_string()
+}
+
 pub const CUT_OFF_ERROR: &str = "This call was cut off by the output limit before its arguments were complete, so it was not \
 run. Send it again, and split a long argument (a large file, say) across several smaller calls.";
 

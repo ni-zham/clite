@@ -36,6 +36,9 @@ impl Tool for DelegateTaskTool {
     fn toolset(&self) -> &str {
         "delegation"
     }
+    fn winds_down(&self) -> bool {
+        true
+    }
     fn description(&self) -> &str {
         "Run one or more subagents, each on a focused task, and get back only their final reports. Use it \
          to keep large intermediate output (research, wide code searches, log analysis) out of your own \

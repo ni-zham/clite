@@ -158,6 +158,9 @@ impl Tool for ExecuteCodeTool {
     fn toolset(&self) -> &str {
         "terminal"
     }
+    fn winds_down(&self) -> bool {
+        true
+    }
     fn description(&self) -> &str {
         "Run a short Python program and get back its stdout, stderr and exit code. Use it to \
          compute, parse or reshape data in one step instead of chaining shell commands. The \

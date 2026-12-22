@@ -199,3 +199,60 @@ async fn compress_refuses_while_a_turn_runs() {
     assert!(matches!(agent.compress_between_turns(None).await, Compression::Busy));
     agent.end_turn();
 }
+
+// ── a process that died in the middle of a turn ─────────────────────────────────────────
+
+/// Every tool result comes directly after the message that made the call, as providers demand.
+fn assert_results_follow_calls(messages: &[Message]) {
+    for (i, m) in messages.iter().enumerate().filter(|(_, m)| !m.tool_calls.is_empty()) {
+        let mut called: Vec<&str> = m.tool_calls.iter().map(|c| c.id.as_str()).collect();
+        let mut next: Vec<&str> = messages[i + 1..]
+            .iter()
+            .take_while(|r| r.role == Role::Tool)
+            .filter_map(|r| r.tool_call_id.as_deref())
+            .collect();
+        called.sort_unstable();
+        next.sort_unstable();
+        assert_eq!(next, called, "{messages:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_call_cut_off_by_a_crash_is_answered_before_the_conversation_goes_on() {
+    for between_turns in [false, true] {
+        let h = harness();
+        // What a process leaves behind that died while the second of two tools ran.
+        let tool_calls = calls(&[("c1", "write", json!({})), ("c2", "write", json!({}))]).tool_calls;
+        let cut_off = Message { tool_calls, ..Message::assistant("") };
+        h.store.create_session("s1", "cli", "test-model", None).unwrap();
+        h.store
+            .append_messages(
+                "s1",
+                &[Message::user("save both"), cut_off, Message::tool_result("c1", "write", "{\"ok\": 1}")],
+            )
+            .unwrap();
+
+        let provider = Scripted::named("test", vec![], Some("ok"));
+        let source =
+            Arc::new(Source { providers: vec![("test".into(), provider.clone())], fallbacks: vec![] });
+        let agent =
+            Agent::new(h.setup(config(QUIET), source), Some("s1".into()), route("test"), provider.clone());
+        if between_turns {
+            assert!(agent.append_between_turns(Message::assistant("Shall I go on?")));
+        }
+        for text in ["go on", "and now?"] {
+            assert!(agent.try_begin_turn());
+            let report = agent.run_turn(Message::user(text), EventSink::none()).await;
+            agent.end_turn();
+            assert!(report.completed, "{report:?}");
+        }
+        for request in provider.requests.lock().unwrap().iter() {
+            assert_results_follow_calls(&request.messages);
+        }
+        let stored = h.store.load_messages("s1").unwrap();
+        assert_results_follow_calls(&stored);
+        // The tool may have run: the model must not read that it did not.
+        assert_eq!(stored[3].tool_call_id.as_deref(), Some("c2"));
+        assert!(stored[3].text().contains("may have"), "{}", stored[3].text());
+    }
+}
