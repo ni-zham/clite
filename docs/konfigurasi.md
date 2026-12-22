@@ -257,6 +257,27 @@ Token bot di `.env` (misalnya `TELEGRAM_BOT_TOKEN`). Platform yang tersedia: `te
 | `cron.max_concurrent_jobs` | `4` | Tugas yang jalan bersamaan |
 | `cron.verify_output` | `true` | Periksa hasil tugas sebelum dikirim |
 | `autonomy.enabled` | `false` | Loop tugas otonom dan peninjauan goal |
+| `autonomy.escalate_to` | `""` | Ke mana pertanyaan dan permintaan izin dikirim: sebuah chat (`telegram:123456`), atau `cli` untuk dijawab dari terminal. Kosong: aksi berisiko langsung ditolak |
+
+Batas `cron.max_concurrent_jobs` berlaku untuk semua proses C-lite di home yang sama. Kalau C-lite
+dihentikan di tengah jalan, job yang terpotong dijadwalkan lagi (statusnya `stopped`), dan tugas
+otonom balik ke antrean tanpa mengurangi jatah percobaannya.
+
+Loop otonom dilihat dan dikendalikan dengan `clite-rust tasks`:
+
+| Perintah | Fungsi |
+| --- | --- |
+| `tasks` | Loop aktif atau tidak, pemakaian hari ini, dan semua yang menunggu jawaban |
+| `tasks list [--all]`, `tasks show <id>` | Antrean, dan rincian satu tugas |
+| `tasks add "<perintah>"` | Masukkan tugas (`--title`, `--priority`, `--after <id>`, `--plan`) |
+| `tasks proposals`, `tasks approve\|reject <id>` | Usulan dari C-lite |
+| `tasks allow\|deny <id>` | Jawab permintaan izin untuk aksi berisiko, sekali pakai |
+| `tasks reply <id> <jawaban>`, `tasks cancel <id>` | Jawab tugas yang bertanya, atau batalkan |
+| `tasks stop [alasan]`, `tasks start` | Rem darurat untuk semua kerja tanpa pengawas, lalu lepas lagi |
+| `tasks tick`, `tasks daemon` | Satu putaran sekarang, atau loop di terminal ini. Gateway sudah menjalankannya sendiri |
+
+File `.md` atau `.txt` yang ditaruh di `cron/autonomy/inbox/` jadi tugas setelah isinya berhenti
+berubah; selama antrean penuh, filenya menunggu.
 
 ## Inisiatif (C-lite menyapa duluan)
 

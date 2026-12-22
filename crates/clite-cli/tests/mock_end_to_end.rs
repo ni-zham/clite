@@ -1,5 +1,6 @@
 //! The binary end to end with the offline mock provider, in a throwaway home.
 
+use std::io::BufRead;
 use std::process::{Command, Output, Stdio};
 
 struct Home {
@@ -13,13 +14,19 @@ impl Home {
     fn run(&self, args: &[&str]) -> Output {
         self.run_with_input(args, "")
     }
-    fn run_with_input(&self, args: &[&str], input: &str) -> Output {
-        use std::io::Write;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_clite-rust"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_clite-rust"));
+        command
             .args(args)
             .env("CLITE_RUST_HOME", self.dir.path().join("home"))
             .env_remove("CLITE_HOME")
-            .current_dir(self.dir.path())
+            .current_dir(self.dir.path());
+        command
+    }
+    fn run_with_input(&self, args: &[&str], input: &str) -> Output {
+        use std::io::Write;
+        let mut child = self
+            .command(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -452,6 +459,56 @@ fn cron_and_goals_from_the_command_line() {
 }
 
 /// Two homes on loopback: one listens as "clite", the other is the peer "sender" with its token.
+#[test]
+fn the_autonomous_loop_from_the_command_line() {
+    let home = Home::new();
+    let tasks = |args: &[&str]| home.run(&[&["--provider", "mock", "tasks"], args].concat());
+    let said = |args: &[&str]| {
+        let out = tasks(args);
+        assert!(out.status.success(), "{args:?}: {}{}", stdout(&out), stderr(&out));
+        stdout(&out)
+    };
+    assert!(said(&["status"]).contains("Autonomous work is off"));
+    let marker = home.dir.path().join("marker");
+    std::fs::create_dir(&marker).unwrap();
+    let work = format!(r#"!terminal {{"command": "rm -rf {}"}}"#, marker.display());
+    let queued = said(&["add", &work, "--title", "Clean up", "--priority", "high"]);
+    let task = queued.strip_prefix("Queued ").and_then(|q| q.split(' ').next()).unwrap().to_string();
+    let listed = said(&["list"]);
+    assert!(listed.contains(&task) && listed.contains("pending") && listed.contains("high"), "{listed}");
+
+    // Stopped, nothing runs; started again, it does.
+    said(&["stop", "on", "holiday"]);
+    assert!(said(&["tick"]).contains("Nothing ran: stopped: on holiday"));
+    assert!(said(&["status"]).contains("STOPPED by cli"));
+    assert!(said(&["start"]).starts_with("Unattended work may go on."));
+    assert!(said(&["start"]).starts_with("It was not stopped."));
+
+    // What the run may not do on its own waits for a yes from another terminal.
+    let mut tick =
+        home.command(&["--provider", "mock", "tasks", "tick"]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = std::io::BufReader::new(tick.stdout.take().unwrap()).lines().map(Result::unwrap);
+    let asked = lines.next().expect("nobody was asked");
+    let request =
+        asked.strip_prefix("Waiting for your yes: ").and_then(|l| l.split(' ').next()).expect(&asked);
+    assert!(said(&["status"]).contains(&format!("{request}  run `rm -rf")));
+    assert!(marker.exists(), "it did not wait");
+    assert!(said(&["allow", request]).starts_with("Allowed: run `rm -rf"));
+    let ran: Vec<String> = lines.collect();
+    assert!(tick.wait().unwrap().success() && ran.iter().any(|l| l.contains("Clean up: done")), "{ran:?}");
+    assert!(!marker.exists(), "{ran:?}");
+    let late = tasks(&["deny", request]);
+    assert!(!late.status.success() && stderr(&late).contains("is approved already"), "{}", stderr(&late));
+    let shown = said(&["show", &task]);
+    assert!(shown.contains("done, priority high, from user") && shown.contains("Result:"), "{shown}");
+    assert!(said(&["list"]).starts_with("Nothing is queued"));
+    assert!(said(&["list", "--all"]).contains(&task));
+    let audit = std::fs::read_to_string(home.dir.path().join("home/cron/autonomy/audit.jsonl")).unwrap();
+    for event in ["\"stop\"", "\"start\"", "\"approval_answered\"", "\"task_add\""] {
+        assert!(audit.contains(event), "{event}: {audit}");
+    }
+}
+
 struct Agents {
     serving: Home,
     sending: Home,

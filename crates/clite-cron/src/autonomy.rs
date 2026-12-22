@@ -877,6 +877,7 @@ pub async fn autonomy_tick(ctx: &LoopContext, force: bool) -> Vec<Value> {
 pub struct AutonomyLoop {
     pub paths: Paths,
     pub runner: Arc<dyn JobRunner>,
+    /// `None`: a loop in a terminal, without a gateway beside it.
     pub deliver: Option<Arc<dyn Deliverer>>,
 }
 
@@ -907,6 +908,10 @@ impl AutonomyLoop {
         let mut ctx = LoopContext::for_home(&self.paths, &config, self.runner.clone(), deliver);
         ctx.shutdown = stop.clone();
         ctx.channels = Some(channels);
+        if self.deliver.is_none() {
+            // No chat to ask in: whoever started this loop answers with `tasks allow|deny`.
+            ctx.settings.escalate_to = "cli".into();
+        }
         let interval = config.get_f64("autonomy.interval_seconds").filter(|s| *s > 0.0).unwrap_or(120.0);
         Ok((ctx, clite_core::seconds(interval.max(5.0))))
     }

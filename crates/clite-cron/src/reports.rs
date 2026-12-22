@@ -209,7 +209,8 @@ fn titles(items: &[&Task], prefix: &str, limit: usize) -> String {
         .join("\n")
 }
 
-fn spent_line(home: &Autonomy, now: f64, lead: &str) -> String {
+/// Today's tokens and cost in one sentence.
+pub fn spent_line(home: &Autonomy, now: f64, lead: &str) -> String {
     let today = home.guard.today(now);
     let tokens = today["tokens"].as_u64().unwrap_or(0);
     let grouped = {

@@ -122,6 +122,11 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<CronCommand>,
     },
+    /// The autonomous loop: what is queued, what waits for your yes, the stop switch.
+    Tasks {
+        #[command(subcommand)]
+        action: Option<TasksCommand>,
+    },
     /// Long-term goals the autonomous loop reviews on its own (with autonomy.enabled).
     Goals {
         #[command(subcommand)]
@@ -383,6 +388,62 @@ pub enum CronCommand {
         #[arg(long)]
         unsilence: bool,
     },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum TasksCommand {
+    /// Whether the loop works, what it used today, and what waits for you.
+    Status,
+    /// List the queued work.
+    List {
+        /// The finished tasks too.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Everything about one task: its prompt, its result, what happened to it.
+    Show { task_id: String },
+    /// Queue work for the loop.
+    Add {
+        /// Everything the unattended run needs to know.
+        prompt: String,
+        #[arg(long)]
+        title: Option<String>,
+        /// low, normal, high or urgent.
+        #[arg(long, default_value = "normal")]
+        priority: String,
+        /// Only once this task is done (repeatable).
+        #[arg(long, value_name = "TASK_ID")]
+        after: Vec<String>,
+        /// Break it into steps before doing it.
+        #[arg(long)]
+        plan: bool,
+    },
+    /// Cancel a task; a run of it is stopped.
+    Cancel { task_id: String },
+    /// What C-lite suggests doing.
+    Proposals,
+    /// Accept a proposal: it is queued.
+    Approve { task_id: String },
+    /// Decline a proposal: it is not suggested again.
+    Reject { task_id: String, reason: Vec<String> },
+    /// Answer a task that asked something, or say how to go on with one that was given up.
+    Reply {
+        task_id: String,
+        #[arg(required = true)]
+        answer: Vec<String>,
+    },
+    /// Allow what a run waits to do, this once (`tasks status` shows the ids).
+    Allow { request_id: String },
+    /// Refuse what a run waits to do.
+    Deny { request_id: String, reason: Vec<String> },
+    /// Stop unattended work: nothing new starts, and running tasks go back to the queue.
+    Stop { reason: Vec<String> },
+    /// Let unattended work go on after a stop.
+    Start,
+    /// One round now, even with autonomy.enabled off.
+    Tick,
+    /// Keep the loop running in this terminal (the gateway does so on its own).
+    Daemon,
 }
 
 #[derive(Debug, Clone, Subcommand)]

@@ -342,29 +342,33 @@ impl Background {
     }
 }
 
+/// What the loops hear of, until `stop`: files that other processes write (a TUI session's
+/// journal, a file in the inbox) become a signal here, so that they wake for it instead of waiting
+/// for their clock, and the plugins bring their own discoverers.
+pub fn listen(paths: &Paths, config: &Config, stop: &CancellationToken) {
+    clite_cron::wake::watch_files(
+        paths.journal_dir(),
+        clite_cron::cron_dir(paths).join("autonomy").join("inbox"),
+        Duration::from_secs(5),
+        stop.child_token(),
+    );
+    let cwd = std::env::current_dir().unwrap_or_else(|_| paths.home.clone());
+    clite_ext::plugins::ensure_loaded(paths, config, &cwd);
+}
+
 /// Start it, until `stop`; outputs go to chats through the gateway running in this process.
 pub fn spawn_background(paths: Paths, global: &GlobalArgs, stop: CancellationToken) -> Background {
     let runner = Arc::new(AgentRunner::new(paths.clone(), global));
     let deliver: Option<Arc<dyn Deliverer>> = Some(Arc::new(GatewayDeliverer));
     let scheduler = Scheduler::new(paths.clone(), runner.clone(), deliver.clone()).spawn(stop.clone());
-    // What other processes write (a TUI session's journal, a file in the inbox) becomes a
-    // signal here, so the loops below wake for it instead of waiting for their clock.
-    clite_cron::wake::watch_files(
-        paths.journal_dir(),
-        clite_cron::cron_dir(&paths).join("autonomy").join("inbox"),
-        std::time::Duration::from_secs(5),
-        stop.child_token(),
-    );
+    let config = Config::load(&paths.config_file()).unwrap_or_default();
+    listen(&paths, &config, &stop);
     // C-lite may open a conversation in the operator's chat (`initiative.*`), through the gateway
     // so the message joins that chat's session and its answers are recorded.
     let post = Arc::new(clite_cron::initiative::GatewayPost);
     let initiative =
         clite_cron::initiative::InitiativeLoop { paths: paths.clone(), runner: runner.clone(), post }
             .spawn(stop.clone());
-    // The plugins' own discoverers join the autonomous loop when the plugins load.
-    let config = Config::load(&paths.config_file()).unwrap_or_default();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| paths.home.clone());
-    clite_ext::plugins::ensure_loaded(&paths, &config, &cwd);
     // The autonomous task loop reads `autonomy.enabled` on every tick: off, it does nothing.
     let autonomy = clite_cron::AutonomyLoop::new(paths, runner, deliver).spawn(stop);
     Background(vec![scheduler, initiative, autonomy])

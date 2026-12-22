@@ -13,6 +13,7 @@ mod journal;
 mod memory;
 mod repl;
 mod skills;
+mod tasks;
 
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
@@ -175,6 +176,9 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(Command::Hosts { action }) => Ok(hosts::command(&paths, &config, action).await),
         Some(Command::Cron { action }) => {
             cron::command(paths, config, &global, action.unwrap_or(cli::CronCommand::List)).await
+        }
+        Some(Command::Tasks { action }) => {
+            tasks::command(paths, config, &global, action.unwrap_or(cli::TasksCommand::Status)).await
         }
         Some(Command::Goals { action }) => {
             Ok(cron::goals(&paths, &config, action.unwrap_or(cli::GoalsCommand::List)))

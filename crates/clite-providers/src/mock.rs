@@ -37,6 +37,9 @@ static DIRECTIVE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)^!(\w+)\s*(.*)$").
 static WORDS: Lazy<Regex> = Lazy::new(|| Regex::new(r"\S+\s*").unwrap());
 /// How delegation frames a subagent's goal.
 const TASK_HEADING: &str = "# Task\n\n";
+/// How the autonomous loop frames a queued task, after the words it starts with.
+const QUEUED_START: &str = "You are working autonomously";
+const QUEUED_HEADING: &str = "\n\n## Task: ";
 /// How fast `!stream` speaks when not told: about a model's pace, in words a second.
 const STREAM_WORDS_PER_SECOND: f64 = 30.0;
 /// Prefixes the simulated prompt cache holds, oldest dropped first.
@@ -148,6 +151,12 @@ fn plan(last: &Value, offered: &[String]) -> Plan {
     // A subagent's message is its goal under a "# Task" heading: the directive is the goal.
     if let Some(rest) = prompt.strip_prefix(TASK_HEADING) {
         prompt = rest.split("\n\n# Context").next().unwrap_or("").trim().to_string();
+    } else if let Some((start, rest)) = prompt.split_once(QUEUED_HEADING)
+        && start.starts_with(QUEUED_START)
+    {
+        // Its title, its prompt, then further sections.
+        let task = rest.split_once('\n').map_or("", |(_, task)| task);
+        prompt = task.split("\n\n## ").next().unwrap_or("").trim().to_string();
     }
     let Some(caps) = DIRECTIVE.captures(&prompt) else {
         return Plan::Speak { text: format!("You said: {prompt}"), delay: 0.0 };

@@ -42,6 +42,7 @@ clite-rust dashboard                # server + buka dashboard di browser
 clite-rust serve                    # server HTTP/WebSocket untuk dashboard dan aplikasi
 clite-rust gateway                  # gateway chat
 clite-rust cron list|add|run|...    # tugas terjadwal
+clite-rust tasks                    # loop otonom: antrean, permintaan izin, stop dan start
 clite-rust mcp list|add|test|serve  # sambungkan MCP server, atau jalankan clite-rust sebagai MCP server
 ```
 
@@ -87,7 +88,7 @@ Kunci yang tersedia: [docs/konfigurasi.md](docs/konfigurasi.md).
 
 ## Struktur
 
-Workspace Cargo dengan 16 crate di `crates/`:
+Workspace Cargo dengan 17 crate di `crates/`:
 
 | Crate | Isi |
 | --- | --- |
@@ -105,6 +106,7 @@ Workspace Cargo dengan 16 crate di `crates/`:
 | `clite-gateway` | Gateway chat: Telegram, Discord, Slack, WhatsApp |
 | `clite-cron` | Tugas terjadwal, goal jangka panjang, loop tugas otonom, inisiatif dan model kebiasaan user |
 | `clite-mcp-server` | clite-rust sebagai MCP server (stdio, dan Streamable HTTP dengan autentikasi) |
+| `clite-a2a` | Konektor antar-agen: klien dan server A2A |
 | `clite-computer` | Tangkapan layar, input mouse/keyboard, dan perekam contoh (belajar dari user) untuk tool `computer` |
 | `clite-desktop` | Aplikasi desktop: jendela native yang menjalankan `clite-rust serve` dan membuka dashboard |
 
