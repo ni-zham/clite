@@ -105,7 +105,7 @@ pub fn import_legacy_lessons(directory: &Path, memory: &dyn CronMemory) -> usize
     if !path.exists() {
         return 0;
     }
-    let Ok(_lock) = clite_state::FileLock::acquire(&directory.join(".lessons.lock")) else { return 0 };
+    let Ok(_lock) = clite_core::FileLock::acquire(&directory.join(".lessons.lock")) else { return 0 };
     let Ok(raw) = std::fs::read_to_string(&path) else { return 0 }; // moved meanwhile
     let items: Vec<Value> = match serde_json::from_str::<Value>(&raw) {
         Ok(Value::Array(items)) => items,

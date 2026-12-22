@@ -13,8 +13,10 @@
 //! * The keyword arguments are one JSON object, so a new key never breaks an older callback.
 
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 use once_cell::sync::Lazy;
@@ -73,6 +75,8 @@ struct Registration {
     plugin: String,
     label: String,
     callback: HookFn,
+    /// Calls that ran into the time limit and have not come back yet.
+    stuck: Arc<AtomicUsize>,
 }
 
 /// Hook registrations for one home.
@@ -105,12 +109,13 @@ impl HookBus {
         if !is_valid_hook(name) {
             return Err(format!("unknown hook {name:?}; valid hooks: {}", VALID_HOOKS.join(", ")));
         }
-        let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         self.hooks.write().unwrap().entry(name.to_string()).or_default().push(Registration {
             id,
             plugin: plugin.to_string(),
             label: label.to_string(),
             callback,
+            stuck: Arc::default(),
         });
         Ok(id)
     }
@@ -194,24 +199,58 @@ enum Failure {
     Error(String),
 }
 
+type Answer = Result<Option<Value>, String>;
+
+/// One call of a callback on its own thread, as the thread and the caller see it.
+enum Call {
+    Running,
+    Finished(Answer),
+    /// The caller stopped waiting.
+    GivenUp,
+}
+
+/// Run the callback for at most `limit`. A callback that is still stuck in an earlier call is
+/// not started again: each time would leave one more thread behind.
 fn call_with_timeout(
     registration: &Registration,
     args: &HookArgs,
     limit: Duration,
 ) -> Result<Option<Value>, Failure> {
-    let (tx, rx) = std::sync::mpsc::channel();
+    let stuck = registration.stuck.clone();
+    if stuck.load(Ordering::SeqCst) > 0 {
+        return Err(Failure::TimedOut);
+    }
+    let shared = Arc::new((Mutex::new(Call::Running), Condvar::new()));
+    let call = shared.clone();
     let callback = registration.callback.clone();
     let args = args.clone();
-    let spawned =
-        std::thread::Builder::new().name(format!("clite-hook-{}", registration.label)).spawn(move || {
-            let _ = tx.send(callback(&args));
-        });
-    if let Err(e) = spawned {
-        return Err(Failure::Error(format!("could not start the callback: {e}")));
-    }
-    match rx.recv_timeout(limit) {
-        Ok(result) => result.map_err(Failure::Error),
-        Err(_) => Err(Failure::TimedOut),
+    let run = move || {
+        let answer = catch_unwind(AssertUnwindSafe(|| callback(&args)))
+            .unwrap_or_else(|_| Err("the callback panicked".to_string()));
+        let mut state = call.0.lock().unwrap();
+        if matches!(*state, Call::GivenUp) {
+            stuck.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+        *state = Call::Finished(answer);
+        call.1.notify_one();
+    };
+    std::thread::Builder::new()
+        .name(format!("clite-hook-{}", registration.label))
+        .spawn(run)
+        .map_err(|e| Failure::Error(format!("could not start the callback: {e}")))?;
+    let (state, done) = &*shared;
+    let mut state = done
+        .wait_timeout_while(state.lock().unwrap(), limit, |call| matches!(call, Call::Running))
+        .unwrap()
+        .0;
+    match std::mem::replace(&mut *state, Call::GivenUp) {
+        Call::Finished(answer) => answer.map_err(Failure::Error),
+        Call::Running | Call::GivenUp => {
+            // Under the lock, so the thread sees this count when it comes back.
+            registration.stuck.fetch_add(1, Ordering::SeqCst);
+            Err(Failure::TimedOut)
+        }
     }
 }
 
@@ -377,6 +416,45 @@ mod tests {
         assert_eq!(out[0]["action"], "block");
         assert!(out[0]["message"].as_str().unwrap().contains("timed out"));
         assert!(bus.invoke("post_tool_call", &HookArgs::new()).is_empty());
+    }
+
+    #[test]
+    fn a_stuck_callback_is_not_started_again_until_it_comes_back() {
+        let bus = HookBus::new();
+        bus.set_timeout(Some(Duration::from_millis(50)));
+        let started = Arc::new(AtomicUsize::new(0));
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let count = started.clone();
+        let stuck = cb(move |_| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = gate.lock().unwrap().recv();
+            }
+            Ok(None)
+        });
+        bus.register("pre_tool_call", "p", "guard", stuck).unwrap();
+        for _ in 0..5 {
+            assert_eq!(bus.invoke("pre_tool_call", &HookArgs::new())[0]["action"], "block");
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 1, "one thread, however often it is asked");
+        // It comes back: the guard decides again.
+        open.send(()).unwrap();
+        let again = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            bus.invoke("pre_tool_call", &HookArgs::new()).is_empty()
+        });
+        assert!(again, "the callback stayed out after it had returned");
+    }
+
+    #[test]
+    fn a_callback_that_panics_is_a_failure_and_not_a_timeout() {
+        let bus = HookBus::new();
+        bus.set_timeout(Some(Duration::from_secs(30)));
+        bus.register("pre_tool_call", "p", "guard", cb(|_| panic!("on purpose"))).unwrap();
+        let started = std::time::Instant::now();
+        let out = bus.invoke("pre_tool_call", &HookArgs::new());
+        assert!(out[0]["message"].as_str().unwrap().contains("panicked"), "{out:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

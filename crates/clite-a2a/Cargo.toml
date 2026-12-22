@@ -10,7 +10,6 @@ publish.workspace = true
 
 [dependencies]
 clite-core.workspace = true
-clite-state.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 tokio.workspace = true

@@ -28,8 +28,8 @@ impl CronHistory {
         CronHistory { path: directory.join("history.json"), directory }
     }
 
-    fn lock(&self) -> std::io::Result<clite_state::FileLock> {
-        clite_state::FileLock::acquire(&self.directory.join(".history.lock"))
+    fn lock(&self) -> std::io::Result<clite_core::FileLock> {
+        clite_core::FileLock::acquire(&self.directory.join(".history.lock"))
     }
 
     fn load(&self) -> Data {

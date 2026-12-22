@@ -30,8 +30,5 @@ sha1 = "0.10"
 tracing.workspace = true
 reqwest.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [dev-dependencies]
 tempfile.workspace = true

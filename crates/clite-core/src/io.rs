@@ -1,26 +1,240 @@
 //! Filesystem helpers.
 
-use std::io::Write;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
-/// Write `data` to `path` atomically: a temp file in the same directory, fsync, rename.
-pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::lock::FileLock;
+
+/// Write `data` to `path` atomically: a temp file in the same directory, fsync, rename. A file
+/// that is already there keeps its permissions (and its owner, where that is allowed).
+pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    replace(path, data, false)
+}
+
+/// [`atomic_write`] for what is nobody else's business (keys, tokens, conversations): only the
+/// owner can read the result, whatever the file allowed before.
+pub fn atomic_write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    replace(path, data, true)
+}
+
+fn replace(path: &Path, data: &[u8], private: bool) -> io::Result<()> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(
-        ".{}.{}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        uuid::Uuid::new_v4().simple()
-    ));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-    }
-    if let Ok(meta) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
-    }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    // Part of the name only: with the whole of a long one the temp file's would be too long.
+    let name: String = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").chars().take(40).collect();
+    let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let written = (|| {
+        let old = std::fs::metadata(path).ok();
+        let mut file = create(&tmp, private || old.is_some())?;
+        // Before the data goes in: the temp file is never open to more people than the target.
+        if let Some(old) = &old {
+            keep_access(&file, old, private);
+        }
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
-    })
+    }
+    written
+}
+
+/// A new file; with `private`, only the owner can open it.
+fn create(path: &Path, private: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    options.open(path)
+}
+
+/// Give `file` the owner and (unless `private`) the permissions `old` has. Best effort: only
+/// root may hand a file to somebody else.
+fn keep_access(file: &File, old: &std::fs::Metadata, private: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(new) = file.metadata()
+            && (new.uid(), new.gid()) != (old.uid(), old.gid())
+        {
+            let _ = std::os::unix::fs::fchown(file, Some(old.uid()), Some(old.gid()));
+        }
+    }
+    if !private {
+        let _ = file.set_permissions(old.permissions());
+    }
+}
+
+// ── small JSON files several processes change ─────────────────────────────────────────────
+
+/// The JSON file at `path`; `None` when there is none, or an empty one. One that cannot be read,
+/// or that holds something else (`InvalidData`), is an error: neither is the same as no file.
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let named = |kind, e: &dyn std::fmt::Display| io::Error::new(kind, format!("{}: {e}", path.display()));
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(named(e.kind(), &e)),
+    };
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    serde_json::from_slice(&bytes).map(Some).map_err(|e| named(io::ErrorKind::InvalidData, &e))
+}
+
+/// Change the JSON file at `path`, readable by the owner only. It is locked (`lock` is the lock
+/// file) from the read to the write, so that of two changes at the same time neither is lost.
+/// `change` says whether there is something to write. A file that is not what it should be is
+/// kept beside the new one, as `<name>.corrupt-<time>`; one that cannot be read is an error.
+pub fn update_json<T, R>(path: &Path, lock: &Path, change: impl FnOnce(&mut T) -> (R, bool)) -> io::Result<R>
+where
+    T: DeserializeOwned + Serialize + Default,
+{
+    let _lock = FileLock::acquire(lock)?;
+    let (mut value, corrupt) = match read_json::<T>(path) {
+        Ok(value) => (value.unwrap_or_default(), false),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => (T::default(), true),
+        Err(e) => return Err(e),
+    };
+    let (result, changed) = change(&mut value);
+    if changed {
+        if corrupt {
+            let kept = keep_corrupt(path)?;
+            tracing::warn!("{} could not be read; it is kept as {}", path.display(), kept.display());
+        }
+        let text = serde_json::to_string_pretty(&value).map_err(io::Error::other)? + "\n";
+        atomic_write_private(path, text.as_bytes())?;
+    }
+    Ok(result)
+}
+
+/// Copy a damaged file aside before something else is written in its place.
+pub fn keep_corrupt(path: &Path) -> io::Result<PathBuf> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let seconds =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let copy = (0..)
+        .map(|n| match n {
+            0 => path.with_file_name(format!("{name}.corrupt-{seconds}")),
+            n => path.with_file_name(format!("{name}.corrupt-{seconds}-{n}")),
+        })
+        .find(|copy| !copy.exists())
+        .expect("a free name");
+    atomic_write_private(&copy, &std::fs::read(path)?)?;
+    Ok(copy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory in the target's place: the rename fails after the temp file is written.
+        let target = dir.path().join("taken");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("inside"), "x").unwrap();
+        assert!(atomic_write(&target, b"data").is_err());
+        assert!(atomic_write_private(&target, b"data").is_err());
+        assert_eq!(names(dir.path()), ["taken"]);
+    }
+
+    #[test]
+    fn the_longest_name_a_file_can_have_can_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "n".repeat(255);
+        atomic_write(&dir.path().join(&name), b"data").unwrap();
+        assert_eq!(names(dir.path()), [name]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permissions_are_kept_and_private_means_the_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let script = dir.path().join("run.sh");
+        std::fs::write(&script, "old").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o750)).unwrap();
+        atomic_write(&script, b"new").unwrap();
+        assert_eq!((mode(&script), std::fs::read_to_string(&script).unwrap().as_str()), (0o750, "new"));
+
+        let keys = dir.path().join("made/for/it/keys.json");
+        atomic_write_private(&keys, b"1").unwrap();
+        assert_eq!(mode(&keys), 0o600);
+        // One that was open to others is closed.
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o644)).unwrap();
+        atomic_write_private(&keys, b"2").unwrap();
+        assert_eq!((mode(&keys), std::fs::read_to_string(&keys).unwrap().as_str()), (0o600, "2"));
+        assert_eq!(names(keys.parent().unwrap()), ["keys.json"]);
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_and_an_unreadable_one_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, lock) = (dir.path().join("list.json"), dir.path().join(".list.lock"));
+        let add = |n: u32| {
+            update_json(&path, &lock, |list: &mut Vec<u32>| {
+                list.push(n);
+                (list.len(), true)
+            })
+        };
+        assert_eq!(read_json::<Vec<u32>>(&path).unwrap(), None);
+        assert_eq!((add(1).unwrap(), add(2).unwrap()), (1, 2));
+        assert_eq!(read_json::<Vec<u32>>(&path).unwrap(), Some(vec![1, 2]));
+
+        std::fs::write(&path, "[1, 2").unwrap();
+        assert_eq!(read_json::<Vec<u32>>(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // Looking changes nothing, not even beside it.
+        update_json(&path, &lock, |_: &mut Vec<u32>| ((), false)).unwrap();
+        assert_eq!(names(dir.path()), [".list.lock", "list.json"]);
+        assert_eq!(add(3).unwrap(), 1);
+        let kept = names(dir.path()).into_iter().find(|n| n.starts_with("list.json.corrupt-")).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join(kept)).unwrap(), "[1, 2");
+
+        // A directory in its place stands for whatever cannot be read.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(add(4).is_err());
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn changes_made_at_the_same_time_all_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, lock) = (dir.path().join("list.json"), dir.path().join(".list.lock"));
+        std::thread::scope(|scope| {
+            for n in 0..8u32 {
+                let (path, lock) = (&path, &lock);
+                scope.spawn(move || {
+                    for i in 0..10 {
+                        update_json(path, lock, |list: &mut Vec<u32>| (list.push(n * 10 + i), true)).unwrap();
+                    }
+                });
+            }
+        });
+        let mut list = read_json::<Vec<u32>>(&path).unwrap().unwrap();
+        list.sort();
+        assert_eq!(list, (0..80).collect::<Vec<_>>());
+    }
 }

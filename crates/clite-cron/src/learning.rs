@@ -46,14 +46,8 @@ pub fn judge_lessons(memory: Option<&dyn CronMemory>, ids: &[i64], status: &str)
 /// `<home>/skills/.usage.json`: count whether a run that used skill `name` ended verified.
 pub fn record_skill_outcome(skills_dir: &Path, name: &str, success: bool, now: f64) {
     let path = skills_dir.join(".usage.json");
-    let written = (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(skills_dir)?;
-        let _lock = clite_state::FileLock::acquire(&skills_dir.join(".usage.lock"))?;
-        let mut usage = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
+    let lock = skills_dir.join(".usage.lock");
+    let written = clite_core::io::update_json(&path, &lock, |usage: &mut serde_json::Map<String, Value>| {
         let entry = usage.entry(name.to_string()).or_insert_with(
             || json!({"use_count": 0, "created_by": "user", "created_at": now, "last_used_at": null}),
         );
@@ -62,9 +56,9 @@ pub fn record_skill_outcome(skills_dir: &Path, name: &str, success: bool, now: f
         }
         let key = if success { "successes" } else { "failures" };
         let count = entry.get(key).and_then(Value::as_i64).unwrap_or(0) + 1;
-        entry.as_object_mut().unwrap().insert(key.into(), json!(count));
-        crate::write_json(&path, &Value::Object(usage))
-    })();
+        entry[key] = json!(count);
+        ((), true)
+    });
     if let Err(e) = written {
         tracing::debug!("could not record the outcome of skill {name}: {e}");
     }

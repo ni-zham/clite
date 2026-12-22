@@ -198,15 +198,20 @@ fn pair(paths: &Paths, action: PairAction) -> i32 {
                 1
             }
         },
-        PairAction::Revoke { platform, user_id } => {
-            if store.revoke(&platform, &user_id) {
+        PairAction::Revoke { platform, user_id } => match store.revoke(&platform, &user_id) {
+            Ok(true) => {
                 println!("Revoked {user_id} on {platform}.");
                 0
-            } else {
+            }
+            Ok(false) => {
                 eprintln!("{user_id} was not approved on {platform}.");
                 1
             }
-        }
+            Err(e) => {
+                eprintln!("{user_id} on {platform} is still approved: {e}");
+                1
+            }
+        },
     }
 }
 

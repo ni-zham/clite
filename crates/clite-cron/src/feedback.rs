@@ -115,7 +115,7 @@ impl Feedback {
     }
 
     fn change<R>(&self, f: impl FnOnce(&mut Map<String, Value>) -> R) -> Option<R> {
-        let _lock = clite_state::FileLock::acquire(&self.directory.join(".feedback.lock")).ok()?;
+        let _lock = clite_core::FileLock::acquire(&self.directory.join(".feedback.lock")).ok()?;
         let mut data = self.read();
         let result = f(&mut data);
         for (key, limit) in LIMITS {

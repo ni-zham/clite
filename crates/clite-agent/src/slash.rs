@@ -796,18 +796,13 @@ fn handle_model(rt: &Runtime, args: &str) -> SlashResult {
     let mut text = format!("Switched to {} via {}.", new_route.model, new_route.provider);
     if persist {
         let path = paths.config_file();
-        let result = crate::settings::set_config_value(
+        let result = crate::settings::set_config_values(
             &path,
-            "model.default",
-            serde_yaml::Value::String(new_route.model.clone()),
+            [
+                ("model.default", serde_yaml::Value::String(new_route.model.clone())),
+                ("model.provider", serde_yaml::Value::String(new_route.provider.clone())),
+            ],
         )
-        .and_then(|_| {
-            crate::settings::set_config_value(
-                &path,
-                "model.provider",
-                serde_yaml::Value::String(new_route.provider.clone()),
-            )
-        })
         .and_then(|_| clite_core::Config::load(&path));
         match result {
             Ok(saved) => {

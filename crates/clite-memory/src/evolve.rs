@@ -22,13 +22,13 @@
 //! the scores and the failed checks, and answers with a JSON change.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use async_trait::async_trait;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use clite_core::config::{edit_user_settings, set_value, unset_value, value_at};
 use clite_core::{Config, Paths};
 
 use crate::evals::EvalError;
@@ -100,7 +100,6 @@ pub const MAX_SKILLS: usize = 3;
 pub const MAX_SKILL_CHARS: usize = 6000;
 static SKILL_NAME: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{2,48}$").unwrap());
 static JSON_OBJECT: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)\{.*\}").unwrap());
-static ARCHIVE_LOCK: Mutex<()> = Mutex::new(());
 
 fn eerr<T>(message: impl Into<String>) -> Result<T, EvalError> {
     Err(EvalError(message.into()))
@@ -318,89 +317,29 @@ pub fn skill_text(skill: &Skill) -> String {
 
 // ── config files ─────────────────────────────────────────────────────────────────────────
 
-fn read_yaml(path: &Path) -> anyhow::Result<serde_yaml::Value> {
-    let empty = || serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
-    match std::fs::read_to_string(path) {
-        Ok(text) if !text.trim().is_empty() => {
-            let value: serde_yaml::Value = serde_yaml::from_str(&text)
-                .map_err(|e| anyhow::anyhow!("{}: invalid YAML: {e}", path.display()))?;
-            Ok(if value.is_mapping() { value } else { empty() })
-        }
-        Ok(_) => Ok(empty()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(empty()),
-        Err(e) => Err(anyhow::anyhow!("{}: {e}", path.display())),
-    }
-}
-
-fn write_yaml(path: &Path, root: &serde_yaml::Value) -> anyhow::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("yaml.tmp");
-    std::fs::write(&tmp, serde_yaml::to_string(root)?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-fn set_path(root: &mut serde_yaml::Value, dotted: &str, value: serde_yaml::Value) {
-    let parts: Vec<&str> = dotted.split('.').collect();
-    let mut node = root;
-    for (i, part) in parts.iter().enumerate() {
-        if !node.is_mapping() {
-            *node = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
-        }
-        let map = node.as_mapping_mut().expect("a mapping");
-        let key = serde_yaml::Value::String(part.to_string());
-        if i == parts.len() - 1 {
-            map.insert(key, value);
-            return;
-        }
-        node = map.entry(key).or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
-    }
-}
-
-fn get_path<'a>(root: &'a serde_yaml::Value, dotted: &str) -> Option<&'a serde_yaml::Value> {
-    dotted.split('.').try_fold(root, |node, part| node.get(part))
-}
-
-/// Remove a dotted key and the sections it leaves empty; whether it was set.
-fn unset_path(root: &mut serde_yaml::Value, dotted: &str) -> bool {
-    fn remove(node: &mut serde_yaml::Value, parts: &[&str]) -> bool {
-        let Some(map) = node.as_mapping_mut() else { return false };
-        match parts {
-            [] => false,
-            [last] => map.remove(*last).is_some(),
-            [head, rest @ ..] => {
-                let Some(child) = map.get_mut(*head) else { return false };
-                let removed = remove(child, rest);
-                if removed && child.as_mapping().is_some_and(|m| m.is_empty()) {
-                    map.remove(*head);
-                }
-                removed
-            }
-        }
-    }
-    let parts: Vec<&str> = dotted.split('.').collect();
-    remove(root, &parts)
-}
-
 fn to_yaml(value: &Value) -> serde_yaml::Value {
     serde_yaml::to_value(value).unwrap_or(serde_yaml::Value::Null)
+}
+
+/// Every setting a variant changes, by dotted key.
+fn settings_of(variant: &Variant) -> Vec<(&str, serde_yaml::Value)> {
+    let mut settings: Vec<_> =
+        variant.config.iter().map(|(key, value)| (key.as_str(), to_yaml(value))).collect();
+    if !variant.prompt_append.is_empty() {
+        settings.push((PROMPT_KEY, serde_yaml::Value::String(variant.prompt_append.clone())));
+    }
+    settings
 }
 
 /// Apply `variant` to a throwaway eval home: its seeded `config.yaml` and its skills.
 pub fn overlay_for(variant: &Variant) -> impl Fn(&Path) -> anyhow::Result<()> + Send + Sync + use<> {
     let variant = variant.clone();
     move |home: &Path| {
-        let path = home.join("config.yaml");
-        let mut data = read_yaml(&path)?;
-        for (key, value) in &variant.config {
-            set_path(&mut data, key, to_yaml(value));
-        }
-        if !variant.prompt_append.is_empty() {
-            set_path(&mut data, PROMPT_KEY, serde_yaml::Value::String(variant.prompt_append.clone()));
-        }
-        write_yaml(&path, &data)?;
+        edit_user_settings(&home.join("config.yaml"), |settings| {
+            for (key, value) in settings_of(&variant) {
+                set_value(settings, key, value);
+            }
+        })?;
         for skill in &variant.skills {
             let target = home.join("skills").join(&skill.name).join("SKILL.md");
             std::fs::create_dir_all(target.parent().expect("a parent"))?;
@@ -431,8 +370,7 @@ pub fn save_entry(paths: &Paths, entry: &Value) -> Result<(), EvalError> {
     let path = archive_path(paths);
     let directory = path.parent().expect("a parent").to_path_buf();
     std::fs::create_dir_all(&directory).map_err(|e| EvalError(format!("{}: {e}", directory.display())))?;
-    let _guard = ARCHIVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let _lock = clite_state::FileLock::acquire(&directory.join(".archive.lock"))
+    let _lock = clite_core::FileLock::acquire(&directory.join(".archive.lock"))
         .map_err(|e| EvalError(format!("cannot lock the archive: {e}")))?;
     let mut entries: Vec<Value> =
         load_archive(paths).into_iter().filter(|e| e["id"] != entry["id"]).collect();
@@ -861,39 +799,41 @@ pub fn promote(paths: &Paths, config: &Config, variant_id: &str) -> Result<Value
     }
     // Validated again: the archive file may have been edited.
     let variant = Variant::from_value(&entry["variant"])?;
-    let fail = |e: anyhow::Error| EvalError(format!("{e:#}"));
-    let config_file = paths.config_file();
-    let mut raw = read_yaml(&config_file).map_err(fail)?;
-    // What the user's own file says (null: not set there), so rollback can unset it again.
-    let mut previous = Map::new();
-    let mut keys: Vec<&str> = variant.config.keys().map(String::as_str).collect();
-    if !variant.prompt_append.is_empty() {
-        keys.push(PROMPT_KEY);
-    }
-    for key in keys {
-        let value = get_path(&raw, key).map(|v| serde_json::to_value(v).unwrap_or(Value::Null));
-        previous.insert(key.to_string(), value.unwrap_or(Value::Null));
-    }
     for skill in &variant.skills {
-        if paths.skills_dir().join(&skill.name).join("SKILL.md").exists() {
+        // The whole directory: taking a promotion back removes it.
+        if paths.skills_dir().join(&skill.name).exists() {
             return eerr(format!("a skill named {} already exists; not overwritten", skill.name));
         }
     }
-    for (key, value) in &variant.config {
-        set_path(&mut raw, key, to_yaml(value));
-    }
-    if !variant.prompt_append.is_empty() {
-        set_path(&mut raw, PROMPT_KEY, serde_yaml::Value::String(variant.prompt_append.clone()));
-    }
-    write_yaml(&config_file, &raw).map_err(fail)?;
+    // The skills first: when one cannot be written, the settings are still as they were.
     let mut written = Vec::new();
+    let take_back = |written: &[String]| {
+        for name in written {
+            let _ = std::fs::remove_dir_all(paths.skills_dir().join(name));
+        }
+    };
     for skill in &variant.skills {
         let target = paths.skills_dir().join(&skill.name).join("SKILL.md");
-        let saved = std::fs::create_dir_all(target.parent().expect("a parent"))
-            .and_then(|_| std::fs::write(&target, skill_text(skill)));
-        saved.map_err(|e| EvalError(format!("{}: {e}", target.display())))?;
         written.push(skill.name.clone());
+        if let Err(e) = clite_core::io::atomic_write(&target, skill_text(skill).as_bytes()) {
+            take_back(&written);
+            return eerr(format!("{}: {e}", target.display()));
+        }
     }
+    // What the user's own file said (null: not set there), so rollback can unset it again.
+    let previous = edit_user_settings(&paths.config_file(), |settings| {
+        let mut previous = Map::new();
+        for (key, value) in settings_of(&variant) {
+            let before = value_at(settings, key).map(|v| serde_json::to_value(v).unwrap_or(Value::Null));
+            previous.insert(key.to_string(), before.unwrap_or(Value::Null));
+            set_value(settings, key, value);
+        }
+        previous
+    })
+    .map_err(|e| {
+        take_back(&written);
+        EvalError(format!("{e:#}"))
+    })?;
     entry["status"] = json!("promoted");
     entry["promoted_at"] = json!(now());
     entry["previous"] = Value::Object(previous);
@@ -913,17 +853,16 @@ pub fn rollback(paths: &Paths, config: &Config, variant_id: &str) -> Result<Valu
             entry["status"].as_str().unwrap_or("None")
         ));
     }
-    let fail = |e: anyhow::Error| EvalError(format!("{e:#}"));
-    let config_file = paths.config_file();
-    let mut raw = read_yaml(&config_file).map_err(fail)?;
-    for (key, value) in entry["previous"].as_object().into_iter().flatten() {
-        if value.is_null() {
-            unset_path(&mut raw, key);
-        } else {
-            set_path(&mut raw, key, to_yaml(value));
+    edit_user_settings(&paths.config_file(), |settings| {
+        for (key, value) in entry["previous"].as_object().into_iter().flatten() {
+            if value.is_null() {
+                unset_value(settings, key);
+            } else {
+                set_value(settings, key, to_yaml(value));
+            }
         }
-    }
-    write_yaml(&config_file, &raw).map_err(fail)?;
+    })
+    .map_err(|e| EvalError(format!("{e:#}")))?;
     for name in entry["skills_written"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         // Only a plain skill name: the archive file may have been edited.
         if SKILL_NAME.is_match(name) {

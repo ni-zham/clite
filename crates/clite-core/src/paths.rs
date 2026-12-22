@@ -61,8 +61,14 @@ impl Paths {
         Paths { home: home.into(), legacy_home: None }
     }
 
+    /// Create the home and its usual directories. A new home is the owner's alone: it holds
+    /// the conversations and the credentials.
     pub fn ensure(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.home)?;
+        let mut new = std::fs::DirBuilder::new();
+        new.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
+        new.create(&self.home)?;
         for d in ["sessions", "logs", "memories", "skills", "cache"] {
             std::fs::create_dir_all(self.home.join(d))?;
         }
@@ -146,13 +152,29 @@ pub fn parse_env(text: &str) -> Vec<(String, String)> {
         if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             continue;
         }
-        let mut v = v.trim().to_string();
-        if v.len() >= 2
-            && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
-        {
-            v = v[1..v.len() - 1].to_string();
+        out.push((k.to_string(), unquote(v.trim())));
+    }
+    out
+}
+
+/// A value without its quotes. Within double quotes `\"` and `\\` stand for the character alone;
+/// any other backslash is itself (`"C:\temp"`).
+fn unquote(value: &str) -> String {
+    let within = |quote| value.strip_prefix(quote).and_then(|v: &str| v.strip_suffix(quote));
+    if let Some(inner) = within('\'') {
+        return inner.to_string();
+    }
+    let Some(inner) = within('"') else { return value.to_string() };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match chars.peek() {
+            Some(&next) if c == '\\' && matches!(next, '"' | '\\') => {
+                out.push(next);
+                chars.next();
+            }
+            _ => out.push(c),
         }
-        out.push((k.to_string(), v));
     }
     out
 }
@@ -164,5 +186,23 @@ mod tests {
     fn env_parsing() {
         let v = parse_env("# c\nexport A=1\nB = \"two\"\nbad line\nC='x y'\n");
         assert_eq!(v, vec![("A".into(), "1".into()), ("B".into(), "two".into()), ("C".into(), "x y".into())]);
+        let value = |line: &str| parse_env(line).remove(0).1;
+        assert_eq!(value(r#"A="say \"hi\" \\o/""#), r#"say "hi" \o/"#);
+        assert_eq!(value(r#"A="C:\temp""#), r"C:\temp");
+        assert_eq!(value(r"A='as \\ is'"), r"as \\ is");
+        assert_eq!(value(r#"A=""#), r#"""#, "one quote is no pair");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_new_home_is_private_and_an_old_one_stays_as_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let new = Paths::at(dir.path().join("home"));
+        new.ensure().unwrap();
+        assert_eq!(mode(&new.home), 0o700);
+        std::fs::set_permissions(&new.home, std::fs::Permissions::from_mode(0o750)).unwrap();
+        new.ensure().unwrap();
+        assert_eq!(mode(&new.home), 0o750);
     }
 }

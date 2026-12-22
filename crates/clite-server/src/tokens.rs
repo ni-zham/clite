@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use clite_state::FileLock;
+use clite_core::io::{read_json, update_json};
 
 /// Long enough that guessing is hopeless; the file only ever holds its hash.
 pub const TOKEN_BYTES: usize = 32;
@@ -102,32 +102,27 @@ impl TokenStore {
         &self.path
     }
 
-    fn lock(&self) -> Result<FileLock, TokenError> {
-        let mut name = self.path.as_os_str().to_owned();
-        name.push(".lock");
-        FileLock::acquire(Path::new(&name))
-            .map_err(|e| TokenError(format!("could not lock the token file: {e}")))
-    }
-
     fn load(&self) -> Vec<TokenRecord> {
-        let Ok(text) = std::fs::read_to_string(&self.path) else { return Vec::new() };
-        let Ok(document) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
-        let Some(entries) = document.get("tokens").and_then(Value::as_array) else { return Vec::new() };
-        entries
-            .iter()
-            .filter_map(|entry| serde_json::from_value::<TokenRecord>(entry.clone()).ok())
-            .filter(|r| {
-                r.created_at.is_finite()
-                    && r.expires_at.is_none_or(f64::is_finite)
-                    && r.last_used_at.is_none_or(f64::is_finite)
-            })
-            .collect()
+        let document = read_json::<Value>(&self.path).unwrap_or_else(|e| {
+            tracing::warn!("access tokens: {e}");
+            None
+        });
+        records_of(&document.unwrap_or_default())
     }
 
-    fn save(&self, records: &[TokenRecord]) -> Result<(), TokenError> {
-        let text = serde_json::to_string_pretty(&json!({ "tokens": records })).unwrap_or_default() + "\n";
-        write_private(&self.path, &text)
-            .map_err(|e| TokenError(format!("could not save the token file: {e}")))
+    /// Change the records under the file's lock, saving when `change` says so.
+    fn change<R>(&self, change: impl FnOnce(&mut Vec<TokenRecord>) -> (R, bool)) -> Result<R, TokenError> {
+        let mut lock = self.path.as_os_str().to_owned();
+        lock.push(".lock");
+        update_json(&self.path, Path::new(&lock), |document: &mut Value| {
+            let mut records = records_of(document);
+            let (result, changed) = change(&mut records);
+            if changed {
+                *document = json!({ "tokens": records });
+            }
+            (result, changed)
+        })
+        .map_err(|e| TokenError(format!("could not change the token file: {e}")))
     }
 
     pub fn list(&self) -> Vec<TokenRecord> {
@@ -156,11 +151,6 @@ impl TokenStore {
         {
             return Err(TokenError("token lifetime must be a finite, positive number of days".into()));
         }
-        let _lock = self.lock()?;
-        let mut records = self.load();
-        if records.iter().any(|r| r.name == clean) {
-            return Err(TokenError(format!("a token named '{clean}' already exists; revoke it first")));
-        }
         let secret = new_secret();
         let record = TokenRecord {
             name: clean,
@@ -169,21 +159,27 @@ impl TokenStore {
             expires_at: ttl_days.map(|d| at + d * 86_400.0),
             last_used_at: None,
         };
-        records.push(record.clone());
-        self.save(&records)?;
+        let added = self.change(|records| {
+            let free = records.iter().all(|r| r.name != record.name);
+            if free {
+                records.push(record.clone());
+            }
+            (free, free)
+        })?;
+        if !added {
+            let name = &record.name;
+            return Err(TokenError(format!("a token named '{name}' already exists; revoke it first")));
+        }
         Ok((record, secret))
     }
 
     pub fn revoke(&self, name: &str) -> Result<bool, TokenError> {
-        let clean = name.trim();
-        let _lock = self.lock()?;
-        let records = self.load();
-        let kept: Vec<TokenRecord> = records.iter().filter(|r| r.name != clean).cloned().collect();
-        if kept.len() == records.len() {
-            return Ok(false);
-        }
-        self.save(&kept)?;
-        Ok(true)
+        self.change(|records| {
+            let before = records.len();
+            records.retain(|r| r.name != name.trim());
+            let removed = records.len() < before;
+            (removed, removed)
+        })
     }
 
     /// The record a presented token belongs to, or None. Digests are compared, every one of
@@ -207,18 +203,30 @@ impl TokenStore {
     }
 
     pub fn touch(&self, name: &str) {
-        let Ok(_lock) = self.lock() else { return };
-        let mut records = self.load();
-        let at = now();
-        let mut changed = false;
-        for record in records.iter_mut().filter(|r| r.name == name) {
-            record.last_used_at = Some(at);
-            changed = true;
-        }
-        if changed {
-            let _ = self.save(&records);
-        }
+        let _ = self.change(|records| {
+            let record = records.iter_mut().find(|r| r.name == name);
+            let known = record.is_some();
+            if let Some(record) = record {
+                record.last_used_at = Some(now());
+            }
+            ((), known)
+        });
     }
+}
+
+/// The records in the token file; an entry that is not one is left out.
+fn records_of(document: &Value) -> Vec<TokenRecord> {
+    let entries = document.get("tokens").and_then(Value::as_array);
+    entries
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| serde_json::from_value::<TokenRecord>(entry.clone()).ok())
+        .filter(|r| {
+            r.created_at.is_finite()
+                && r.expires_at.is_none_or(f64::is_finite)
+                && r.last_used_at.is_none_or(f64::is_finite)
+        })
+        .collect()
 }
 
 fn check_name(name: &str) -> Result<String, TokenError> {
@@ -235,26 +243,4 @@ fn check_name(name: &str) -> Result<String, TokenError> {
         ));
     }
     Ok(clean.to_string())
-}
-
-/// Write `text` to `path` atomically, readable by the owner only.
-pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)
 }

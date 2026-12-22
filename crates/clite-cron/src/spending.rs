@@ -44,7 +44,7 @@ pub async fn announce_budget_level(
     let level = guard.budget_level(now);
     let path = guard.directory.join("budget_level.json");
     let previous = {
-        let _lock = clite_state::FileLock::acquire(&guard.directory.join(".budget_level.lock")).ok()?;
+        let _lock = clite_core::FileLock::acquire(&guard.directory.join(".budget_level.lock")).ok()?;
         let previous = std::fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use clite_core::{Config, Paths, Usage};
+use clite_core::{Config, InstanceLock, Paths, Usage};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -472,37 +472,12 @@ type Pending<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Value> + S
 
 // ── the tick ─────────────────────────────────────────────────────────────────────────────
 
-/// An exclusive, non-blocking OS lock on `cron/.tick.lock`, released when dropped or when
-/// the process exits.
-pub struct TickLock {
-    _file: std::fs::File,
-}
-
-impl TickLock {
-    pub fn try_acquire(cron_dir: &Path) -> Option<TickLock> {
-        std::fs::create_dir_all(cron_dir).ok()?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(cron_dir.join(".tick.lock"))
-            .ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            // SAFETY: flock on a descriptor we own; released when the file is closed.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                return None;
-            }
-        }
-        // The standard library's lock (`LockFileEx` on Windows); released when the file closes.
-        #[cfg(not(unix))]
-        if file.try_lock().is_err() {
-            return None;
-        }
-        Some(TickLock { _file: file })
-    }
+/// One tick at a time over every process: held for the whole tick.
+pub fn tick_lock(cron_dir: &Path) -> Option<InstanceLock> {
+    InstanceLock::try_acquire(&cron_dir.join(".tick.lock")).unwrap_or_else(|e| {
+        tracing::warn!("no cron tick: its lock cannot be taken: {e}");
+        None
+    })
 }
 
 /// Run every due job once. Returns one outcome per run; empty when another tick holds the
@@ -518,7 +493,7 @@ pub async fn tick(
     if !options.enabled {
         return Vec::new();
     }
-    let Some(_lock) = TickLock::try_acquire(&store.directory) else { return Vec::new() };
+    let Some(_lock) = tick_lock(&store.directory) else { return Vec::new() };
     let history = CronHistory::new(&store.directory);
     if let Some(deliver) = deliver {
         history

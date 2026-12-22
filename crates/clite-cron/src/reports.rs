@@ -218,7 +218,7 @@ pub async fn daily_digest(home: &Autonomy, deliver: &Deliver, settings: &Autonom
     let dir = &home.queue.directory;
     let path = dir.join("digest.json");
     let last = {
-        let Ok(_lock) = clite_state::FileLock::acquire(&dir.join(".digest.lock")) else { return false };
+        let Ok(_lock) = clite_core::FileLock::acquire(&dir.join(".digest.lock")) else { return false };
         let last = read_json(&path).get("sent_at").and_then(Value::as_f64).unwrap_or(0.0);
         if last <= 0.0 || now - last < 86400.0 {
             if last <= 0.0 {
@@ -267,7 +267,7 @@ pub async fn daily_digest(home: &Autonomy, deliver: &Deliver, settings: &Autonom
     let job = json!({"id": "digest", "name": "C-lite daily", "deliver": target, "origin": null});
     if let Err(e) = deliver.as_ref().unwrap().deliver(&job, &lines.join("\n\n")).await {
         tracing::warn!("daily digest not delivered: {e}");
-        if let Ok(_lock) = clite_state::FileLock::acquire(&dir.join(".digest.lock")) {
+        if let Ok(_lock) = clite_core::FileLock::acquire(&dir.join(".digest.lock")) {
             let _ = write_json(&path, &json!({"sent_at": last})); // give the claim back
         }
         return false;
@@ -285,7 +285,7 @@ fn brief_due(home: &Autonomy, settings: &AutonomySettings, now: f64) -> Option<f
     let dir = &home.queue.directory;
     let path = dir.join("brief.json");
     let today = local.format("%Y-%m-%d").to_string();
-    let _lock = clite_state::FileLock::acquire(&dir.join(".digest.lock")).ok()?;
+    let _lock = clite_core::FileLock::acquire(&dir.join(".digest.lock")).ok()?;
     let data = read_json(&path);
     if data.is_empty() {
         let _ = write_json(&path, &json!({"date": today, "sent_at": now})); // the first brief is tomorrow's
@@ -302,7 +302,7 @@ fn brief_due(home: &Autonomy, settings: &AutonomySettings, now: f64) -> Option<f
 fn give_back(home: &Autonomy) {
     let dir = &home.queue.directory;
     let path = dir.join("brief.json");
-    if let Ok(_lock) = clite_state::FileLock::acquire(&dir.join(".digest.lock")) {
+    if let Ok(_lock) = clite_core::FileLock::acquire(&dir.join(".digest.lock")) {
         let previous = read_json(&path).get("previous").cloned().unwrap_or_else(|| json!({}));
         let _ = write_json(&path, &previous);
     }

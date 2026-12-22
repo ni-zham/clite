@@ -233,8 +233,8 @@ impl JobStore {
         Zone::parse(&self.timezone).map_err(|e| JobError(e.0))
     }
 
-    fn lock(&self) -> Result<clite_state::FileLock, JobError> {
-        clite_state::FileLock::acquire(&self.directory.join(".jobs.lock"))
+    fn lock(&self) -> Result<clite_core::FileLock, JobError> {
+        clite_core::FileLock::acquire(&self.directory.join(".jobs.lock"))
             .map_err(|e| JobError(format!("cannot lock {}: {e}", self.directory.display())))
     }
 

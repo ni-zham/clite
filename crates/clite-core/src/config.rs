@@ -1,11 +1,16 @@
 //! Configuration: built-in defaults deep-merged with `<home>/config.yaml`.
 //!
-//! Values are kept as a YAML tree so unknown keys survive a save; typed reads go through
+//! Values are kept as a YAML tree, so unknown keys survive a change; typed reads go through
 //! `get_*` with dotted paths ("compression.threshold").
+//!
+//! The file holds what the user set and nothing else: the defaults stay in the program, where a
+//! new version can change them. Every change to it goes through [`edit_user_settings`].
 
 use std::path::{Path, PathBuf};
 
 use serde_yaml::{Mapping, Value};
+
+use crate::lock::FileLock;
 
 pub const DEFAULTS_YAML: &str = include_str!("defaults.yaml");
 
@@ -43,23 +48,129 @@ pub fn deep_merge(base: &mut Value, over: Value) {
     }
 }
 
+// ── the user's file ──────────────────────────────────────────────────────────────────────
+
+fn parts(dotpath: &str) -> Vec<&str> {
+    dotpath.split('.').filter(|p| !p.is_empty()).collect()
+}
+
+/// The value at a dotted path of `root`.
+pub fn value_at<'a>(root: &'a Value, dotpath: &str) -> Option<&'a Value> {
+    dotpath.split('.').try_fold(root, |node, part| node.as_mapping()?.get(part))
+}
+
+/// Set a dotted path of `root`, creating the sections on the way.
+pub fn set_value(root: &mut Value, dotpath: &str, value: Value) {
+    let mut node = root;
+    for part in parts(dotpath) {
+        if !node.is_mapping() {
+            *node = Value::Mapping(Mapping::new());
+        }
+        let map = node.as_mapping_mut().expect("a mapping");
+        node = map.entry(Value::String(part.to_string())).or_insert(Value::Null);
+    }
+    *node = value;
+}
+
+/// Remove a dotted path of `root` and the sections that leaves empty. Whether it was set.
+pub fn unset_value(root: &mut Value, dotpath: &str) -> bool {
+    fn remove(node: &mut Value, parts: &[&str]) -> bool {
+        let Some(map) = node.as_mapping_mut() else { return false };
+        match parts {
+            [] => false,
+            [last] => map.remove(*last).is_some(),
+            [head, rest @ ..] => {
+                let Some(child) = map.get_mut(*head) else { return false };
+                let removed = remove(child, rest);
+                if removed && child.as_mapping().is_some_and(|m| m.is_empty()) {
+                    map.remove(*head);
+                }
+                removed
+            }
+        }
+    }
+    remove(root, &parts(dotpath))
+}
+
+/// What the user's file at `path` says, without the defaults. A missing or empty file is an
+/// empty mapping.
+pub fn read_user_settings(path: &Path) -> anyhow::Result<Value> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
+    };
+    let value: Value = match text.trim() {
+        "" => Value::Null,
+        _ => serde_yaml::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("{}: invalid YAML: {e}", path.display()))?,
+    };
+    match value {
+        Value::Null => Ok(Value::Mapping(Mapping::new())),
+        Value::Mapping(_) => Ok(value),
+        _ => anyhow::bail!("{}: expected settings (`name: value`)", path.display()),
+    }
+}
+
+/// Change the user's file at `path`: `change` gets what it says (no defaults), and what it made
+/// of that is written back. The file is locked from the read to the write, also against other
+/// processes, so of two changes made at the same time neither is lost.
+pub fn edit_user_settings<R>(path: &Path, change: impl FnOnce(&mut Value) -> R) -> anyhow::Result<R> {
+    let _lock = lock_settings(path)?;
+    let before = read_user_settings(path)?;
+    let mut root = before.clone();
+    let result = change(&mut root);
+    if root != before {
+        crate::io::atomic_write(path, serde_yaml::to_string(&root)?.as_bytes())
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    }
+    Ok(result)
+}
+
+fn lock_settings(path: &Path) -> anyhow::Result<FileLock> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.yaml");
+    let lock = path.with_file_name(format!(".{name}.lock"));
+    FileLock::acquire(&lock).map_err(|e| anyhow::anyhow!("{}: {e}", lock.display()))
+}
+
+/// Carry into `target` what differs between `before` and `after`.
+fn carry_changes(target: &mut Value, before: &Value, after: &Value) {
+    let (Some(old), Some(new)) = (before.as_mapping(), after.as_mapping()) else {
+        if before != after {
+            *target = after.clone();
+        }
+        return;
+    };
+    if !target.is_mapping() {
+        *target = Value::Mapping(Mapping::new());
+    }
+    let map = target.as_mapping_mut().expect("a mapping");
+    for (key, value) in new {
+        match old.get(key) {
+            Some(was) if was == value => {}
+            Some(was) if was.is_mapping() && value.is_mapping() => {
+                carry_changes(map.entry(key.clone()).or_insert(Value::Null), was, value);
+            }
+            _ => {
+                map.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    for key in old.keys().filter(|key| !new.contains_key(key)) {
+        map.remove(key);
+    }
+}
+
 impl Config {
     /// Load `path` over the defaults. A missing file gives the defaults.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
+        Ok(Config::over(read_user_settings(path)?, path))
+    }
+
+    fn over(user: Value, path: &Path) -> Self {
         let mut root = defaults();
-        match std::fs::read_to_string(path) {
-            Ok(text) if !text.trim().is_empty() => {
-                let user: Value = serde_yaml::from_str(&text)
-                    .map_err(|e| anyhow::anyhow!("{}: invalid YAML: {e}", path.display()))?;
-                if !user.is_null() {
-                    deep_merge(&mut root, user);
-                }
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
-        }
-        Ok(Config { root, path: Some(path.to_path_buf()) })
+        deep_merge(&mut root, user);
+        Config { root, path: Some(path.to_path_buf()) }
     }
 
     /// Build from a YAML string over the defaults (tests).
@@ -77,11 +188,7 @@ impl Config {
     }
 
     pub fn get(&self, dotpath: &str) -> Option<&Value> {
-        let mut cur = &self.root;
-        for part in dotpath.split('.') {
-            cur = cur.as_mapping()?.get(Value::String(part.to_string()))?;
-        }
-        Some(cur)
+        value_at(&self.root, dotpath)
     }
 
     pub fn get_str(&self, dotpath: &str) -> String {
@@ -127,41 +234,23 @@ impl Config {
         self.get(dotpath).and_then(|v| serde_json::to_value(v).ok())
     }
 
-    /// Set a dotted path, creating mappings on the way.
+    /// Set a dotted path, creating mappings on the way. In memory only: see
+    /// [`Config::update_file`] for the file.
     pub fn set(&mut self, dotpath: &str, value: Value) {
-        let parts: Vec<&str> = dotpath.split('.').collect();
-        let mut cur = &mut self.root;
-        for (i, part) in parts.iter().enumerate() {
-            if !cur.is_mapping() {
-                *cur = Value::Mapping(Mapping::new());
-            }
-            let map = cur.as_mapping_mut().unwrap();
-            let key = Value::String(part.to_string());
-            if i == parts.len() - 1 {
-                map.insert(key, value);
-                return;
-            }
-            if !map.contains_key(&key) {
-                map.insert(key.clone(), Value::Mapping(Mapping::new()));
-            }
-            cur = map.get_mut(&key).unwrap();
-        }
+        set_value(&mut self.root, dotpath, value);
     }
 
-    /// Write the full tree to `self.path` atomically (temp file + rename).
-    pub fn save(&self) -> anyhow::Result<()> {
-        let path = self.path.as_ref().ok_or_else(|| anyhow::anyhow!("config has no path"))?;
-        let text = serde_yaml::to_string(&self.root)?;
-        crate::io::atomic_write(path, text.as_bytes())?;
-        Ok(())
-    }
-
-    /// Read-modify-write of the file on disk (keeps other writers' changes), then reload.
-    pub fn update_file(path: &Path, f: impl FnOnce(&mut Config)) -> anyhow::Result<Config> {
-        let mut c = Config::load(path)?;
-        f(&mut c);
-        c.save()?;
-        Ok(c)
+    /// Change the file at `path` through its configuration: `change` sees and sets values with
+    /// the defaults in place, and only what it changed goes into the user's file. Returns the
+    /// configuration after the change.
+    pub fn update_file(path: &Path, change: impl FnOnce(&mut Config)) -> anyhow::Result<Config> {
+        edit_user_settings(path, |user| {
+            let mut config = Config::over(user.clone(), path);
+            let before = config.root.clone();
+            change(&mut config);
+            carry_changes(user, &before, &config.root);
+            config
+        })
     }
 }
 
@@ -176,6 +265,11 @@ pub const BUSY_MODE_STAMP: &str = ".migrations/busy_input_mode_queue";
 /// Returns whether the file was changed.
 pub fn migrate_busy_input_mode(home: &Path, config_file: &Path) -> bool {
     let stamp = home.join(BUSY_MODE_STAMP);
+    if stamp.exists() {
+        return false;
+    }
+    // Not while another process changes the file, or does this same step.
+    let Ok(_lock) = lock_settings(config_file) else { return false };
     if stamp.exists() {
         return false;
     }
@@ -264,12 +358,55 @@ mod tests {
         assert_eq!(c.get_u64("compression.protect_last_n"), Some(20));
     }
     #[test]
-    fn set_and_save() {
+    fn an_update_writes_what_it_changed_and_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("config.yaml");
+        let read = || read_user_settings(&p).unwrap();
         let c = Config::update_file(&p, |c| c.set("model.default", Value::String("m".into()))).unwrap();
         assert_eq!(c.get_str("model.default"), "m");
-        let again = Config::load(&p).unwrap();
-        assert_eq!(again.get_str("model.default"), "m");
+        assert_eq!(c.get_u64("compression.protect_last_n"), Some(20), "the defaults are in place");
+        assert_eq!(Config::load(&p).unwrap().get_str("model.default"), "m");
+        assert_eq!(read(), serde_yaml::from_str::<Value>("model:\n  default: m\n").unwrap());
+
+        // A setting of the user's stays; an entry taken out of a section goes.
+        std::fs::write(&p, "mine: 1\nmcp_servers:\n  a: {command: x}\n  b: {command: y}\n").unwrap();
+        Config::update_file(&p, |c| {
+            let mut servers = c.get("mcp_servers").and_then(Value::as_mapping).cloned().unwrap();
+            servers.remove("a");
+            servers.insert("c".into(), Value::Bool(true));
+            c.set("mcp_servers", Value::Mapping(servers));
+        })
+        .unwrap();
+        let expected = "mine: 1\nmcp_servers:\n  b: {command: y}\n  c: true\n";
+        assert_eq!(read(), serde_yaml::from_str::<Value>(expected).unwrap());
+
+        // A file that cannot be read as settings is an error, never something to overwrite.
+        std::fs::write(&p, "- a list\n").unwrap();
+        assert!(Config::update_file(&p, |c| c.set("x", Value::Null)).is_err());
+        assert!(Config::load(&p).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "- a list\n");
+    }
+
+    #[test]
+    fn changes_made_at_the_same_time_all_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.yaml");
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let p = &p;
+                scope.spawn(move || {
+                    for i in 0..10 {
+                        let key = format!("section.k{n}_{i}");
+                        if n % 2 == 0 {
+                            edit_user_settings(p, |root| set_value(root, &key, Value::Bool(true))).unwrap();
+                        } else {
+                            Config::update_file(p, |c| c.set(&key, Value::Bool(true))).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        let kept = read_user_settings(&p).unwrap();
+        assert_eq!(kept["section"].as_mapping().unwrap().len(), 80);
     }
 }

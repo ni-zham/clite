@@ -207,7 +207,11 @@ pub fn config(paths: &Paths, config: Option<&Config>, action: Option<ConfigComma
     match action.unwrap_or(ConfigCommand::Show { all: false }) {
         ConfigCommand::Path => println!("{}", path.display()),
         ConfigCommand::Show { all } => {
-            let value = if all { need_config()?.root().clone() } else { settings::read_user_config(&path)? };
+            let value = if all {
+                need_config()?.root().clone()
+            } else {
+                clite_core::config::read_user_settings(&path)?
+            };
             let empty = value.as_mapping().is_some_and(|m| m.is_empty());
             if empty {
                 println!("# (empty: every setting is at its default)");
@@ -280,9 +284,13 @@ pub fn model(
             return Ok(1);
         }
     };
-    let path = paths.config_file();
-    settings::set_config_value(&path, "model.default", serde_yaml::Value::String(route.model.clone()))?;
-    settings::set_config_value(&path, "model.provider", serde_yaml::Value::String(route.provider.clone()))?;
+    settings::set_config_values(
+        &paths.config_file(),
+        [
+            ("model.default", serde_yaml::Value::String(route.model.clone())),
+            ("model.provider", serde_yaml::Value::String(route.provider.clone())),
+        ],
+    )?;
     println!("Default model: {} via {}", route.model, route.provider);
     Ok(0)
 }

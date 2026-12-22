@@ -176,7 +176,7 @@ pub async fn enforce_integrity(
     let marker = channels.directory.join(INTEGRITY_ALERT);
     let real = {
         let _ = std::fs::create_dir_all(&channels.directory);
-        let Ok(_lock) = clite_state::FileLock::acquire(&channels.directory.join(INTEGRITY_LOCK)) else {
+        let Ok(_lock) = clite_core::FileLock::acquire(&channels.directory.join(INTEGRITY_LOCK)) else {
             return Vec::new();
         };
         let problems = integrity.check();

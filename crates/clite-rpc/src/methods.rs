@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use clite_agent::agent::Compression;
-use clite_agent::settings::set_config_value;
+use clite_agent::settings::{set_config_value, set_config_values};
 use clite_core::{Config, Paths};
 use clite_state::{ListFilter, MemoryStore, MemoryTarget, SessionDb};
 
@@ -892,16 +892,16 @@ fn setup_apply(server: &RpcServer, params: Value) -> Outcome {
             .ok_or_else(|| RpcError::failed(format!("{} takes no API key", profile.display_name)))?;
         secrets::save_secret(&paths, var, key).map_err(RpcError::from)?;
     }
-    let file = paths.config_file();
-    let set = |k: &str, v: &str| set_config_value(&file, k, serde_yaml::Value::String(v.to_string()));
-    set("model.provider", &profile.name).map_err(RpcError::from)?;
     let model = p.model.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| profile.default_model.clone());
+    let mut values = vec![("model.provider", profile.name.as_str())];
     if !model.is_empty() {
-        set("model.default", &model).map_err(RpcError::from)?;
+        values.push(("model.default", &model));
     }
-    if let Some(url) = p.base_url.filter(|u| !u.trim().is_empty()) {
-        set("model.base_url", url.trim()).map_err(RpcError::from)?;
+    if let Some(url) = p.base_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        values.push(("model.base_url", url));
     }
+    let values = values.into_iter().map(|(k, v)| (k, serde_yaml::Value::String(v.to_string())));
+    set_config_values(&paths.config_file(), values).map_err(RpcError::from)?;
     Ok(json!({"provider": profile.name, "model": model}))
 }
 

@@ -37,8 +37,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use clite_core::InstanceLock;
 use clite_core::Paths;
-use clite_state::InstanceLock;
 
 use crate::config::{AgentsConfig, Listen, Network, Policy};
 use crate::net::{self, WhoIs};

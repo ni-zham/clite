@@ -254,11 +254,14 @@ impl ModeCell {
         self.mode.store(mode.to_u8(), std::sync::atomic::Ordering::SeqCst);
         true
     }
-    /// Step to the next mode and return it.
+    /// Step to the next mode and return it. Every call steps once, also when two arrive together.
     pub fn cycle(&self) -> PermissionMode {
-        let next = self.get().next(self.bypass_allowed);
-        self.set(next);
-        next
+        use std::sync::atomic::Ordering::SeqCst;
+        let next = |mode| PermissionMode::from_u8(mode).next(self.bypass_allowed);
+        let step = |mode| Some(next(mode).to_u8());
+        match self.mode.fetch_update(SeqCst, SeqCst, step) {
+            Ok(before) | Err(before) => next(before),
+        }
     }
     pub fn bypass_allowed(&self) -> bool {
         self.bypass_allowed

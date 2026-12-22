@@ -205,7 +205,7 @@ impl GoalStore {
         &self,
         f: impl FnOnce(&mut Vec<Value>) -> Result<R, GoalError>,
     ) -> Result<R, GoalError> {
-        let _lock = clite_state::FileLock::acquire(&self.directory.join(".goals.lock"))
+        let _lock = clite_core::FileLock::acquire(&self.directory.join(".goals.lock"))
             .map_err(|e| GoalError(format!("cannot lock the goal list: {e}")))?;
         let mut goals = self.raw();
         let result = f(&mut goals)?;

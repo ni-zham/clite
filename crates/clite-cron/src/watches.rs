@@ -110,7 +110,7 @@ impl WatchStore {
 
     fn change<T>(&self, f: impl FnOnce(&mut Map<String, Value>) -> T) -> Option<T> {
         std::fs::create_dir_all(&self.directory).ok()?;
-        let _lock = clite_state::FileLock::acquire(&self.directory.join(".watches.lock")).ok()?;
+        let _lock = clite_core::FileLock::acquire(&self.directory.join(".watches.lock")).ok()?;
         let mut data = self.read();
         let out = f(&mut data);
         let bytes = serde_json::to_vec_pretty(&data).ok()?;

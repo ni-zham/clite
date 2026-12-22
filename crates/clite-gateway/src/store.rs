@@ -6,7 +6,6 @@
 use std::path::{Path, PathBuf};
 
 use clite_core::Config;
-use clite_state::FileLock;
 use serde_json::{Map, Value, json};
 
 use crate::event::{ChatType, SessionSource};
@@ -16,54 +15,21 @@ fn now() -> f64 {
 }
 
 fn read_object(path: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| match v {
-            Value::Object(m) => Some(m),
-            _ => None,
+    clite_core::io::read_json(path)
+        .unwrap_or_else(|e| {
+            tracing::warn!("gateway: {e}");
+            None
         })
         .unwrap_or_default()
 }
 
-/// Write `data` atomically, readable by the owner only.
-fn write_object(path: &Path, data: &Map<String, Value>) -> std::io::Result<()> {
-    use std::io::Write;
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(
-        ".{}.{}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("f"),
-        uuid::Uuid::new_v4().simple()
-    ));
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        file.write_all(
-            serde_json::to_string_pretty(&Value::Object(data.clone())).unwrap_or_default().as_bytes(),
-        )?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
+/// Change the file's object under its lock, saving when `change` says so. `failed` is the
+/// answer when it could not be read or written: what was not stored did not happen.
+fn update<R>(path: &Path, failed: R, change: impl FnOnce(&mut Map<String, Value>) -> (R, bool)) -> R {
+    clite_core::io::update_json(path, &path.with_extension("lock"), change).unwrap_or_else(|e| {
+        tracing::warn!("gateway: could not change {}: {e}", path.display());
+        failed
     })
-}
-
-/// Run `f` on the file's object under its lock, saving when it says so.
-fn update<R>(path: &Path, f: impl FnOnce(&mut Map<String, Value>) -> (R, bool)) -> R {
-    let _lock = FileLock::acquire(&path.with_extension("lock")).ok();
-    let mut data = read_object(path);
-    let (result, changed) = f(&mut data);
-    if changed && let Err(e) = write_object(path, &data) {
-        tracing::warn!("could not write {}: {e}", path.display());
-    }
-    result
 }
 
 // ── session keys ─────────────────────────────────────────────────────────────────────────
@@ -103,7 +69,7 @@ impl SessionMap {
         read_object(&self.path).get(key).filter(|v| v.is_object()).cloned()
     }
     pub fn set(&self, key: &str, session_id: &str, source: &SessionSource, last_activity: Option<f64>) {
-        update(&self.path, |data| {
+        update(&self.path, (), |data| {
             data.insert(
                 key.to_string(),
                 json!({"session_id": session_id, "source": source.to_value(), "last_activity": last_activity.unwrap_or_else(now)}),
@@ -112,7 +78,7 @@ impl SessionMap {
         })
     }
     pub fn touch(&self, key: &str, at: Option<f64>) {
-        update(&self.path, |data| match data.get_mut(key).and_then(Value::as_object_mut) {
+        update(&self.path, (), |data| match data.get_mut(key).and_then(Value::as_object_mut) {
             Some(entry) => {
                 entry.insert("last_activity".into(), json!(at.unwrap_or_else(now)));
                 ((), true)
@@ -124,7 +90,7 @@ impl SessionMap {
         read_object(&self.path).into_values().filter(Value::is_object).collect()
     }
     pub fn reset(&self, key: &str) {
-        update(&self.path, |data| ((), data.remove(key).is_some()))
+        update(&self.path, (), |data| ((), data.remove(key).is_some()))
     }
 }
 
@@ -152,7 +118,7 @@ impl HomeChannels {
         })
     }
     pub fn set(&self, platform: &str, chat_id: &str) {
-        update(&self.path, |data| {
+        update(&self.path, (), |data| {
             data.insert(platform.to_string(), json!(chat_id));
             ((), true)
         })
@@ -249,7 +215,7 @@ impl PairingStore {
         at: Option<f64>,
     ) -> Option<String> {
         let current = at.unwrap_or_else(now);
-        update(&self.path, |data| {
+        update(&self.path, None, |data| {
             let last = section(data, "requests")
                 .get(&format!("{platform}:{user_id}"))
                 .and_then(Value::as_f64)
@@ -286,7 +252,8 @@ impl PairingStore {
     pub fn approve(&self, platform: &str, code: &str, at: Option<f64>) -> Result<Option<PairedUser>, String> {
         let current = at.unwrap_or_else(now);
         let normalized = code.trim().to_uppercase();
-        update(&self.path, |data| {
+        let failed = Err(format!("the approval could not be stored in {}", self.path.display()));
+        update(&self.path, failed, |data| {
             let failures = section(data, "failures")
                 .get(platform)
                 .cloned()
@@ -327,14 +294,16 @@ impl PairingStore {
         })
     }
 
-    pub fn revoke(&self, platform: &str, user_id: &str) -> bool {
-        update(&self.path, |data| {
+    /// Whether the user was approved; `Err` when the change could not be stored.
+    pub fn revoke(&self, platform: &str, user_id: &str) -> Result<bool, String> {
+        let failed = Err(format!("the change could not be stored in {}", self.path.display()));
+        update(&self.path, failed, |data| {
             let removed = section(data, "approved")
                 .get_mut(platform)
                 .and_then(Value::as_object_mut)
                 .and_then(|users| users.remove(user_id))
                 .is_some();
-            (removed, removed)
+            (Ok(removed), removed)
         })
     }
 

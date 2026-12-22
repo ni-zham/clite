@@ -714,14 +714,9 @@ pub fn runs_dir(paths: &Paths) -> PathBuf {
 }
 
 pub(crate) fn write_json_atomic(path: &Path, value: &Value) -> Result<(), EvalError> {
-    let fail = |e: std::io::Error| EvalError(format!("{}: {e}", path.display()));
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(fail)?;
-    }
     let text = serde_json::to_string_pretty(value).map_err(|e| EvalError(e.to_string()))?;
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, text).map_err(fail)?;
-    std::fs::rename(&tmp, path).map_err(fail)
+    clite_core::io::atomic_write(path, text.as_bytes())
+        .map_err(|e| EvalError(format!("{}: {e}", path.display())))
 }
 
 /// Save a run as `<home>/evals/runs/<stamp>-<4 hex>-<suite>-<model>.json`.

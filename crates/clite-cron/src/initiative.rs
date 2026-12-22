@@ -226,7 +226,7 @@ impl InitiativeState {
 
     fn change<T>(&self, f: impl FnOnce(&mut Map<String, Value>) -> T) -> Option<T> {
         let _ = std::fs::create_dir_all(&self.directory);
-        let _lock = clite_state::FileLock::acquire(&self.directory.join(".initiative.lock")).ok()?;
+        let _lock = clite_core::FileLock::acquire(&self.directory.join(".initiative.lock")).ok()?;
         let mut data = self.read();
         let out = f(&mut data);
         if let Some(asked) = data.get_mut("asked").and_then(Value::as_array_mut) {

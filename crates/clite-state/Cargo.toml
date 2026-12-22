@@ -23,8 +23,5 @@ tracing.workspace = true
 regex.workspace = true
 once_cell.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [dev-dependencies]
 tempfile.workspace = true

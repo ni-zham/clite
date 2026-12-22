@@ -159,7 +159,7 @@ impl OperatorBroker {
     }
 
     fn change<R>(&self, f: impl FnOnce(&mut Vec<Value>) -> R) -> Option<R> {
-        let _lock = clite_state::FileLock::acquire(&self.directory.join(".operator.lock")).ok()?;
+        let _lock = clite_core::FileLock::acquire(&self.directory.join(".operator.lock")).ok()?;
         let mut entries = self.read();
         let result = f(&mut entries);
         let excess = entries.len().saturating_sub(KEEP);

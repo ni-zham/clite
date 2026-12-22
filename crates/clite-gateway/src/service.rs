@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use clite_core::InstanceLock;
 use clite_core::Paths;
-use clite_state::InstanceLock;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 

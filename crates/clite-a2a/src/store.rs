@@ -16,12 +16,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use clite_core::Paths;
-use clite_state::FileLock;
+use clite_core::io::{atomic_write_private, read_json, update_json};
 
 use crate::trace::Trace;
 use crate::types::Task;
@@ -41,26 +42,13 @@ pub(crate) fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
-fn read_list<T: for<'de> Deserialize<'de>>(path: &Path) -> Vec<T> {
-    std::fs::read_to_string(path).ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default()
-}
-
-fn write_list<T: Serialize>(path: &Path, items: &[T]) -> std::io::Result<()> {
-    write_private(path, items)
-}
-
-fn write_private<T: Serialize + ?Sized>(path: &Path, value: &T) -> std::io::Result<()> {
-    let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    clite_core::io::atomic_write(path, text.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+fn read_list<T: DeserializeOwned>(path: &Path) -> Vec<T> {
+    read_json(path)
+        .unwrap_or_else(|e| {
+            tracing::warn!("agents: {e}");
+            None
+        })
+        .unwrap_or_default()
 }
 
 // ── incoming tokens ──────────────────────────────────────────────────────────────────────
@@ -103,30 +91,27 @@ impl TokenStore {
         getrandom::getrandom(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
         let token =
             format!("{TOKEN_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes));
-        let _lock = FileLock::acquire(&self.lock)?;
-        let mut records: Vec<TokenRecord> = read_list(&self.path);
-        records.retain(|r| r.peer != peer);
-        records.push(TokenRecord {
-            peer: peer.to_string(),
-            digest: digest(&token),
-            created_at: now(),
-            last_used_at: None,
-        });
-        write_list(&self.path, &records)?;
+        update_json(&self.path, &self.lock, |records: &mut Vec<TokenRecord>| {
+            records.retain(|r| r.peer != peer);
+            records.push(TokenRecord {
+                peer: peer.to_string(),
+                digest: digest(&token),
+                created_at: now(),
+                last_used_at: None,
+            });
+            ((), true)
+        })?;
         Ok(token)
     }
 
     /// Remove `peer`'s token; `true` when there was one.
     pub fn revoke(&self, peer: &str) -> std::io::Result<bool> {
-        let _lock = FileLock::acquire(&self.lock)?;
-        let mut records: Vec<TokenRecord> = read_list(&self.path);
-        let before = records.len();
-        records.retain(|r| r.peer != peer);
-        if records.len() == before {
-            return Ok(false);
-        }
-        write_list(&self.path, &records)?;
-        Ok(true)
+        update_json(&self.path, &self.lock, |records: &mut Vec<TokenRecord>| {
+            let before = records.len();
+            records.retain(|r| r.peer != peer);
+            let removed = records.len() < before;
+            (removed, removed)
+        })
     }
 
     /// The peer this token belongs to, compared in constant time against every record.
@@ -146,12 +131,14 @@ impl TokenStore {
 
     /// Note that `peer`'s token was just used (best effort).
     pub fn touch(&self, peer: &str) {
-        let Ok(_lock) = FileLock::acquire(&self.lock) else { return };
-        let mut records: Vec<TokenRecord> = read_list(&self.path);
-        if let Some(record) = records.iter_mut().find(|r| r.peer == peer) {
-            record.last_used_at = Some(now());
-            let _ = write_list(&self.path, &records);
-        }
+        let _ = update_json(&self.path, &self.lock, |records: &mut Vec<TokenRecord>| {
+            let record = records.iter_mut().find(|r| r.peer == peer);
+            let known = record.is_some();
+            if let Some(record) = record {
+                record.last_used_at = Some(now());
+            }
+            ((), known)
+        });
     }
 }
 
@@ -194,27 +181,27 @@ impl OutboundStore {
 
     /// Insert or update the record of `task_id`.
     pub fn upsert(&self, mut record: OutboundRecord) -> std::io::Result<()> {
-        let _lock = FileLock::acquire(&self.lock)?;
-        let mut records: Vec<OutboundRecord> = read_list(&self.path);
-        record.updated_at = now();
-        match records.iter_mut().find(|r| r.task_id == record.task_id) {
-            Some(existing) => {
-                existing.state = record.state;
-                existing.updated_at = record.updated_at;
-                if !record.context_id.is_empty() {
-                    existing.context_id = record.context_id;
+        update_json(&self.path, &self.lock, |records: &mut Vec<OutboundRecord>| {
+            record.updated_at = now();
+            match records.iter_mut().find(|r| r.task_id == record.task_id) {
+                Some(existing) => {
+                    existing.state = record.state;
+                    existing.updated_at = record.updated_at;
+                    if !record.context_id.is_empty() {
+                        existing.context_id = record.context_id;
+                    }
+                }
+                None => {
+                    if record.created_at == 0.0 {
+                        record.created_at = record.updated_at;
+                    }
+                    records.push(record);
                 }
             }
-            None => {
-                if record.created_at == 0.0 {
-                    record.created_at = record.updated_at;
-                }
-                records.push(record);
-            }
-        }
-        let excess = records.len().saturating_sub(KEEP_OUTBOUND);
-        records.drain(..excess);
-        write_list(&self.path, &records)
+            let excess = records.len().saturating_sub(KEEP_OUTBOUND);
+            records.drain(..excess);
+            ((), true)
+        })
     }
 }
 
@@ -285,13 +272,13 @@ impl InboundStore {
             .map(|f| f.path())
             .filter(|p| p.extension().is_some_and(|e| e == "json"))
             .filter_map(|path| {
-                let read = std::fs::read(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|raw| serde_json::from_slice(&raw).map_err(|e| e.to_string()))
-                    .and_then(|r: InboundRecord| match self.path(&r.task.id) == path {
-                        true => Ok(r),
-                        false => Err(format!("it holds task {}", r.task.id)),
-                    });
+                let read = read_json::<InboundRecord>(&path).map_err(|e| e.to_string()).and_then(|r| {
+                    let record = r.ok_or_else(|| "it is empty".to_string())?;
+                    match self.path(&record.task.id) == path {
+                        true => Ok(record),
+                        false => Err(format!("it holds task {}", record.task.id)),
+                    }
+                });
                 read.inspect_err(|e| tracing::warn!("agents: {} is skipped: {e}", path.display())).ok()
             })
             .collect();
@@ -300,7 +287,8 @@ impl InboundStore {
     }
 
     pub fn put(&self, record: &InboundRecord) -> std::io::Result<()> {
-        write_private(&self.path(&record.task.id), record)
+        let text = serde_json::to_string_pretty(record).map_err(std::io::Error::other)?;
+        atomic_write_private(&self.path(&record.task.id), text.as_bytes())
     }
 
     pub fn remove(&self, task_id: &str) {

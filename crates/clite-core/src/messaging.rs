@@ -116,10 +116,12 @@ fn origins() -> &'static Mutex<HashMap<String, SessionOrigin>> {
 
 /// Register the running gateway (`None` when it stops).
 pub fn set_active(gateway: Option<Arc<dyn MessageGateway>>) {
-    *active_cell().write().unwrap() = gateway;
-    if active_cell().read().unwrap().is_none() {
+    let mut active = active_cell().write().unwrap();
+    // Still under the lock: a gateway that registers next does not lose the chats it adds.
+    if gateway.is_none() {
         origins().lock().unwrap().clear();
     }
+    *active = gateway;
 }
 
 /// The running gateway in this process, if any.

@@ -364,7 +364,7 @@ impl TaskQueue {
         &self,
         change: impl FnOnce(&mut Vec<Task>) -> Result<R, TaskError>,
     ) -> Result<R, TaskError> {
-        let _lock = clite_state::FileLock::acquire(&self.directory.join(".tasks.lock"))
+        let _lock = clite_core::FileLock::acquire(&self.directory.join(".tasks.lock"))
             .map_err(|e| TaskError(format!("cannot lock the task queue: {e}")))?;
         let mut tasks = self.load()?;
         let result = change(&mut tasks)?;

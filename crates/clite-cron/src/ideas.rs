@@ -94,7 +94,7 @@ fn write_state(dir: &Path, data: &Map<String, Value>) {
 
 fn with_state<T>(dir: &Path, change: impl FnOnce(&mut Map<String, Value>) -> T) -> Option<T> {
     let _ = std::fs::create_dir_all(dir);
-    let _lock = clite_state::FileLock::acquire(&dir.join(".ideas.lock")).ok()?;
+    let _lock = clite_core::FileLock::acquire(&dir.join(".ideas.lock")).ok()?;
     let mut data = read_state(dir);
     let out = change(&mut data);
     write_state(dir, &data);

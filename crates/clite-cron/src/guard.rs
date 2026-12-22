@@ -124,8 +124,8 @@ impl Guard {
         Guard::new(crate::cron_dir(paths).join("autonomy"), Limits::from_config(config))
     }
 
-    fn lock(&self) -> std::io::Result<clite_state::FileLock> {
-        clite_state::FileLock::acquire(&self.directory.join(".guard.lock"))
+    fn lock(&self) -> std::io::Result<clite_core::FileLock> {
+        clite_core::FileLock::acquire(&self.directory.join(".guard.lock"))
     }
     fn stop_path(&self) -> PathBuf {
         self.directory.join("STOP")

@@ -116,9 +116,9 @@ impl Channels {
         self.directory.join("channel.json")
     }
 
-    fn lock(&self) -> Option<clite_state::FileLock> {
+    fn lock(&self) -> Option<clite_core::FileLock> {
         let _ = std::fs::create_dir_all(&self.directory);
-        clite_state::FileLock::acquire(&self.directory.join(".channels.lock")).ok()
+        clite_core::FileLock::acquire(&self.directory.join(".channels.lock")).ok()
     }
 
     // ── fallback channels ────────────────────────────────────────────────────────────────

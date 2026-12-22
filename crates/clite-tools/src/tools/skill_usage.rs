@@ -4,16 +4,10 @@
 //! Kept in `<home>/skills/.usage.json`, outside every SKILL.md, so recording a view never
 //! rewrites a skill file. The curator reads it to find agent-created skills nobody uses.
 
-use std::fs::{File, OpenOptions};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::PathBuf;
 
 use clite_core::Paths;
 use serde_json::{Map, Value, json};
-
-/// Read-modify-write of one JSON file: serialised in this process and, with `flock`, across
-/// processes, or two concurrent views lose one another's update.
-static LOCK: Mutex<()> = Mutex::new(());
 
 pub fn usage_path(paths: &Paths) -> PathBuf {
     paths.skills_dir().join(".usage.json")
@@ -36,46 +30,28 @@ pub fn load_usage(paths: &Paths) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-#[cfg(unix)]
-fn flock(file: &File) {
-    use std::os::unix::io::AsRawFd;
-    // SAFETY: flock on a descriptor we own; released when the file is closed.
-    unsafe {
-        libc::flock(file.as_raw_fd(), libc::LOCK_EX);
-    }
-}
-
-#[cfg(not(unix))]
-fn flock(file: &File) {
-    // Released when the file is closed, like flock.
-    let _ = file.lock();
-}
-
-fn update(paths: &Paths, name: &str, change: impl FnOnce(&mut Map<String, Value>)) {
+/// Change the file under its lock, which the autonomous loop takes too. Bookkeeping: a failure
+/// is noted and never breaks a skill view.
+fn change(paths: &Paths, change: impl FnOnce(&mut Map<String, Value>) -> bool) {
     let path = usage_path(paths);
-    let Some(dir) = path.parent().map(Path::to_path_buf) else { return };
-    let _process = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    if std::fs::create_dir_all(&dir).is_err() {
-        return; // bookkeeping must never break a skill view
+    let lock = path.with_file_name(".usage.lock");
+    if let Err(e) = clite_core::io::update_json(&path, &lock, |usage| ((), change(usage))) {
+        tracing::debug!("skill usage was not recorded: {e}");
     }
-    let Ok(lock) = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".usage.lock"))
-    else {
-        return;
-    };
-    flock(&lock);
-    let mut usage = load_usage(paths);
-    let entry = usage.entry(name.to_string()).or_insert_with(
-        || json!({"use_count": 0, "created_by": "user", "created_at": now(), "last_used_at": null}),
-    );
-    if !entry.is_object() {
-        *entry = json!({"use_count": 0, "created_by": "user", "created_at": now(), "last_used_at": null});
-    }
-    if let Value::Object(map) = entry {
-        change(map);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(&Value::Object(usage)) {
-        let _ = clite_core::io::atomic_write(&path, text.as_bytes());
-    }
+}
+
+fn update(paths: &Paths, name: &str, set: impl FnOnce(&mut Map<String, Value>)) {
+    change(paths, |usage| {
+        let new = || json!({"use_count": 0, "created_by": "user", "created_at": now(), "last_used_at": null});
+        let entry = usage.entry(name.to_string()).or_insert_with(new);
+        if !entry.is_object() {
+            *entry = new();
+        }
+        if let Value::Object(map) = entry {
+            set(map);
+        }
+        true
+    })
 }
 
 fn count(map: &Map<String, Value>, key: &str) -> i64 {
@@ -110,14 +86,7 @@ pub fn record_outcome(paths: &Paths, name: &str, success: bool) {
 
 /// Forget a skill's entry (it was removed).
 pub fn forget(paths: &Paths, name: &str) {
-    let path = usage_path(paths);
-    let _process = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut usage = load_usage(paths);
-    if usage.remove(name).is_some()
-        && let Ok(text) = serde_json::to_string_pretty(&Value::Object(usage))
-    {
-        let _ = clite_core::io::atomic_write(&path, text.as_bytes());
-    }
+    change(paths, |usage| usage.remove(name).is_some())
 }
 
 #[cfg(test)]

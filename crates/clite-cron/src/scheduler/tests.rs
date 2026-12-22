@@ -209,8 +209,8 @@ async fn disabled_scheduling_and_a_held_lock_run_nothing() {
     let runner = FakeRunner::answering("ok");
     let off = TickOptions { enabled: false, ..options() };
     assert!(tick(&store, &runner, None, &off, NOW + 1800.0).await.is_empty());
-    let held = TickLock::try_acquire(&store.directory).unwrap();
-    assert!(TickLock::try_acquire(&store.directory).is_none());
+    let held = tick_lock(&store.directory).unwrap();
+    assert!(tick_lock(&store.directory).is_none());
     assert!(tick(&store, &runner, None, &options(), NOW + 1800.0).await.is_empty());
     drop(held);
     assert_eq!(tick(&store, &runner, None, &options(), NOW + 1800.0).await.len(), 1);

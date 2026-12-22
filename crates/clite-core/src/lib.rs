@@ -8,6 +8,7 @@ pub mod error;
 pub mod events;
 pub mod hooks;
 pub mod io;
+pub mod lock;
 pub mod messaging;
 pub mod paths;
 pub mod process;
@@ -23,6 +24,7 @@ pub use approval::{
 pub use config::Config;
 pub use error::ProviderError;
 pub use events::{AgentEvent, EventSink, StatusKind, SubagentEvent};
+pub use lock::{FileLock, InstanceLock};
 pub use paths::Paths;
 pub use provider::{ChunkFn, Provider};
 pub use tool::{Delegator, SessionState, Tool, ToolContext, tool_error, tool_result};

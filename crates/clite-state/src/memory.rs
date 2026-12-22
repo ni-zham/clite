@@ -18,9 +18,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use clite_core::FileLock;
 use serde::Serialize;
 
-use crate::lock::FileLock;
 use crate::threats;
 
 pub const ENTRY_DELIMITER: &str = "\n§\n";

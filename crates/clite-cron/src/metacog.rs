@@ -292,7 +292,7 @@ pub fn record_calibration(directory: &Path, task_id: &str, assessment: &Assessme
     });
     let written = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(directory)?;
-        let _lock = clite_state::FileLock::acquire(&directory.join(".calibration.lock"))?;
+        let _lock = clite_core::FileLock::acquire(&directory.join(".calibration.lock"))?;
         let mut entries = read_entries(directory);
         entries.push(entry);
         let keep = entries.len().saturating_sub(CALIBRATION_KEEP);
