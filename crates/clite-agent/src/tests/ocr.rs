@@ -5,37 +5,54 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 
 const OCR_MODEL: &str = "ocr-model";
+/// What each answered OCR call reports.
+const OCR_USAGE: Usage = Usage {
+    input_tokens: 1000,
+    output_tokens: 50,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
+    reasoning_tokens: 0,
+};
 
 fn fixture(name: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ocr").join(name)
 }
 
-/// One provider for both routes: requests for `ocr-model` are OCR calls (answered from the
-/// picture's bytes, or failed), everything else is the main model.
+/// How the OCR model behaves.
+enum Ocr {
+    /// Answers from the picture's bytes.
+    Answers,
+    /// Answers with no text (and still reports what the call used).
+    Empty,
+    Fails,
+    /// Answers this many calls, then hangs until interrupted.
+    HangsAfter(usize),
+}
+
+/// One provider for both routes: requests for `ocr-model` are OCR calls, everything else is the
+/// main model.
 struct Reader {
     requests: Mutex<Vec<ChatRequest>>,
     ocr_calls: AtomicUsize,
     in_flight: AtomicUsize,
     most_in_flight: AtomicUsize,
-    fail_ocr: bool,
-    hang_ocr: bool,
+    ocr: Ocr,
 }
 
 impl Reader {
     fn new(fail_ocr: bool) -> Arc<Self> {
-        Self::build(fail_ocr, false)
+        Self::build(if fail_ocr { Ocr::Fails } else { Ocr::Answers })
     }
     fn hanging() -> Arc<Self> {
-        Self::build(false, true)
+        Self::build(Ocr::HangsAfter(0))
     }
-    fn build(fail_ocr: bool, hang_ocr: bool) -> Arc<Self> {
+    fn build(ocr: Ocr) -> Arc<Self> {
         Arc::new(Reader {
             requests: Mutex::new(Vec::new()),
             ocr_calls: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             most_in_flight: AtomicUsize::new(0),
-            fail_ocr,
-            hang_ocr,
+            ocr,
         })
     }
     fn main_requests(&self) -> Vec<ChatRequest> {
@@ -67,8 +84,8 @@ impl Provider for Reader {
         if request.model != OCR_MODEL {
             return Ok(text("done"));
         }
-        self.ocr_calls.fetch_add(1, Ordering::SeqCst);
-        if self.hang_ocr {
+        let earlier = self.ocr_calls.fetch_add(1, Ordering::SeqCst);
+        if matches!(self.ocr, Ocr::HangsAfter(n) if earlier >= n) {
             cancel.cancelled().await;
             return Err(ProviderError::Cancelled);
         }
@@ -76,11 +93,12 @@ impl Provider for Reader {
         self.most_in_flight.fetch_max(now, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(60)).await;
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
-        if self.fail_ocr {
-            return Err(ProviderError::BadResponse("ocr is down".into()));
-        }
-        let url = data_urls(&request.messages[0]).pop().unwrap_or_default();
-        Ok(text(&format!("OCR[{}]", url.len())))
+        let answer = match self.ocr {
+            Ocr::Fails => return Err(ProviderError::BadResponse("ocr is down".into())),
+            Ocr::Empty => String::new(),
+            _ => format!("OCR[{}]", data_urls(&request.messages[0]).pop().unwrap_or_default().len()),
+        };
+        Ok(NormalizedResponse { usage: Some(OCR_USAGE), ..text(&answer) })
     }
 }
 
@@ -334,6 +352,148 @@ async fn interrupting_while_the_files_are_read_ends_the_turn() {
     assert!(outcome.interrupted);
     assert!(provider.main_requests().is_empty(), "the main model was not asked");
     assert!(!rt.agent().is_busy());
+}
+
+// ── what reading costs ───────────────────────────────────────────────────────────────────
+
+/// USD per million tokens. A main call (100 in, 10 out) costs $0.0002, an OCR call (1000 in,
+/// 50 out) $0.0022.
+const PRICED: &str = "pricing:\n  overrides:\n    test-model: {input: 1.0, output: 10.0}\n    ocr-model: {input: 2.0, output: 4.0}\n";
+const MAIN_COST: f64 = 0.0002;
+const OCR_COST: f64 = 0.0022;
+
+fn tokens(usage: Usage) -> (u64, u64) {
+    (usage.input_tokens, usage.output_tokens)
+}
+
+fn assert_cost(got: Option<f64>, want: f64) {
+    assert!(got.is_some_and(|c| (c - want).abs() < 1e-12), "{got:?}, not {want}");
+}
+
+/// What the store holds for the session: tokens, model calls and cost.
+fn stored(h: &Harness, id: &str) -> ((u64, u64), u64, Option<f64>) {
+    let info = h.store.get_session(id).unwrap().expect("a stored session");
+    let (calls, cost) = h.store.session_cost(id).unwrap();
+    (tokens(info.usage), calls, cost)
+}
+
+#[tokio::test]
+async fn what_the_ocr_model_used_counts_for_the_turn_and_the_session() {
+    let h = harness();
+    let provider = Reader::new(false);
+    let rt = runtime(&h, &format!("{WITH_OCR}{PRICED}"), provider.clone());
+    let (a, b) = (picture(&h, "a.png", 1), picture(&h, "b.png", 2));
+    rt.queue_image(&a).unwrap();
+    rt.queue_image(&b).unwrap();
+    let (sink, mut rx) = EventSink::channel();
+    let report = rt.run_turn_report("baca".into(), sink).await.unwrap();
+
+    // Two pictures and the main model's answer, each at its own model's price.
+    let total = 2.0 * OCR_COST + MAIN_COST;
+    assert_eq!((tokens(report.usage), report.api_calls), ((2100, 110), 3));
+    assert_cost(report.cost_usd, total);
+    assert_eq!((tokens(rt.usage()), rt.api_call_total()), ((2100, 110), 3));
+    assert_cost(rt.cost_usd(), total);
+    // The session was new when the files were read; the store has it all the same.
+    let (kept, calls, cost) = stored(&h, &rt.session_id());
+    assert_eq!((kept, calls), ((2100, 110), 3));
+    assert_cost(cost, total);
+    let shown = rt.slash("/usage").await.text;
+    assert!(shown.contains(&format!("Estimated cost:     ${total:.4}")), "{shown}");
+    assert!(!shown.contains("Not in the cost"), "both models have a price: {shown}");
+    // The surface hears of every call, and the context gauge only follows the conversation.
+    let heard: Vec<(String, u64)> = drain(&mut rx)
+        .into_iter()
+        .filter_map(|e| match e {
+            AgentEvent::Usage { usage, model } => Some((model, usage.input_tokens)),
+            _ => None,
+        })
+        .collect();
+    let ocr = (OCR_MODEL.to_string(), 1000);
+    assert_eq!(heard, vec![ocr.clone(), ocr, ("test-model".to_string(), 100)]);
+    assert_eq!(rt.context_usage().used_tokens, 100);
+
+    // From the cache: nothing more is spent on reading.
+    rt.queue_image(&a).unwrap();
+    let report = rt.run_turn_report("lagi".into(), EventSink::none()).await.unwrap();
+    assert_eq!((tokens(report.usage), report.api_calls), ((100, 10), 1));
+    assert_cost(report.cost_usd, MAIN_COST);
+    assert_cost(rt.cost_usd(), total + MAIN_COST);
+}
+
+#[tokio::test]
+async fn an_ocr_call_is_priced_at_its_own_provider() {
+    let h = harness();
+    let provider = Reader::new(false);
+    let yaml = "auxiliary:\n  ocr:\n    provider: mock\n    model: ocr-model\n\
+        pricing:\n  overrides:\n    \"mock:ocr-model\": {input: 2.0, output: 4.0}\n    \
+        \"test:ocr-model\": {input: 900.0, output: 900.0}\n";
+    let rt = runtime(&h, yaml, provider.clone());
+    rt.queue_image(&picture(&h, "nota.png", 1)).unwrap();
+    let report = rt.run_turn_report("baca".into(), EventSink::none()).await.unwrap();
+    assert_eq!(provider.ocr_calls.load(Ordering::SeqCst), 1);
+    // The main model has no price here: its tokens count, its cost is not guessed, and /usage
+    // does not pass the OCR model's share off as the whole.
+    assert_eq!(tokens(report.usage), (1100, 60));
+    assert_cost(report.cost_usd, OCR_COST);
+    let id = rt.session_id();
+    for reopened in [false, true] {
+        if reopened {
+            rt.slash("/new").await;
+            assert!(!rt.slash("/usage").await.text.contains("Not in the cost"), "nothing was called yet");
+            rt.slash(&format!("/resume {id}")).await;
+        }
+        let shown = rt.slash("/usage").await.text;
+        assert!(shown.contains(&format!("Estimated cost:     ${OCR_COST:.4}\n")), "{shown}");
+        assert!(shown.contains("Not in the cost:    test-model (no price known"), "{shown}");
+    }
+}
+
+#[tokio::test]
+async fn an_empty_ocr_answer_is_paid_for_and_a_failed_call_is_not() {
+    for (ocr, spent, calls) in [(Ocr::Empty, (1100, 60), 2), (Ocr::Fails, (100, 10), 1)] {
+        let h = harness();
+        let rt = runtime(&h, WITH_OCR, Reader::build(ocr));
+        rt.queue_image(&picture(&h, "foto.png", 1)).unwrap();
+        let report = rt.run_turn_report("lihat".into(), EventSink::none()).await.unwrap();
+        assert_eq!((tokens(report.usage), report.api_calls), (spent, calls));
+        assert_eq!(report.cost_usd, None, "nothing here has a price");
+    }
+}
+
+#[tokio::test]
+async fn reading_that_was_interrupted_still_counts_what_it_spent() {
+    let h = harness();
+    let provider = Reader::build(Ocr::HangsAfter(1));
+    let rt = runtime(&h, &format!("{WITH_OCR}{PRICED}ocr:\n  max_parallel: 1\n"), provider.clone());
+    rt.queue_image(&picture(&h, "a.png", 1)).unwrap();
+    rt.queue_image(&picture(&h, "b.png", 2)).unwrap();
+    let turn = {
+        let rt = rt.clone();
+        tokio::spawn(async move { rt.run_turn_report("baca".into(), EventSink::none()).await.unwrap() })
+    };
+    // The first picture was read; the second hangs.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while provider.ocr_calls.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the second call starts");
+    rt.interrupt();
+    let report = tokio::time::timeout(Duration::from_secs(5), turn).await.expect("stops").unwrap();
+    assert!(report.interrupted);
+    assert_eq!((tokens(report.usage), report.api_calls), ((1000, 50), 1));
+    assert_cost(report.cost_usd, OCR_COST);
+    assert_cost(rt.cost_usd(), OCR_COST);
+    // Nothing was said, so there is no session to list or resume yet.
+    assert!(h.store.get_session(&rt.session_id()).unwrap().is_none());
+
+    // The next message starts it, with what was spent before.
+    rt.run_turn("tidak jadi".into(), EventSink::none()).await.unwrap();
+    let (kept, calls, cost) = stored(&h, &rt.session_id());
+    assert_eq!((kept, calls), ((1100, 60), 2));
+    assert_cost(cost, OCR_COST + MAIN_COST);
 }
 
 use crate::ocr::local::Tesseract;

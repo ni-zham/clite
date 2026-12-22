@@ -14,21 +14,28 @@
 //! A PDF page that already carries text (made on a computer) is taken as it is, with no OCR.
 //! Pieces are read in parallel (`ocr.max_parallel`), and each result is cached by the bytes,
 //! the page and the engine, so the same file is not read twice.
+//!
+//! What the OCR model's calls use counts in the session like the main model's, at the OCR
+//! model's own price. A call that fails or runs out of time reports no tokens, so it adds none.
 
 pub mod cache;
 pub mod local;
 pub mod pdf;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use clite_core::{ChatRequest, Config, EventSink, Message, Provider, RequestParams, StatusKind, StreamChunk};
+use clite_core::{
+    ChatRequest, Config, EventSink, Message, NormalizedResponse, Provider, RequestParams, StatusKind,
+    StreamChunk, Usage,
+};
+use clite_providers::Route;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, TurnReport};
 use cache::Cache;
 use local::Tesseract;
 use pdf::Pdf;
@@ -129,32 +136,84 @@ pub struct Prepared {
     /// Pictures for the main model.
     pub parts: Vec<Value>,
     pub interrupted: bool,
+    /// What the OCR model used, for the turn's report (the session has counted it).
+    pub spent: Spent,
+}
+
+/// What the OCR model's calls for one message used.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Spent {
+    pub usage: Usage,
+    pub calls: u32,
+    /// The priced calls' cost; None when none was priced.
+    pub cost_usd: Option<f64>,
+}
+
+impl Spent {
+    /// Count the reading in the turn it was done for.
+    pub fn add_to(&self, report: &mut TurnReport) {
+        report.usage.add(&self.usage);
+        report.api_calls += self.calls;
+        if let Some(c) = self.cost_usd {
+            report.cost_usd = Some(report.cost_usd.unwrap_or(0.0) + c);
+        }
+    }
+}
+
+/// Counts the OCR model's calls as they return, so an interrupt loses none of them.
+struct Meter {
+    agent: Arc<Agent>,
+    events: EventSink,
+    spent: Mutex<Spent>,
+}
+
+impl Meter {
+    fn count(&self, route: &Route, response: &NormalizedResponse) {
+        let Some(usage) = &response.usage else { return };
+        let cost = self.agent.count_call(route, usage, &response.model, &self.events);
+        let mut spent = self.spent.lock().unwrap();
+        spent.usage.add(usage);
+        spent.calls += 1;
+        if let Some(c) = cost {
+            spent.cost_usd = Some(spent.cost_usd.unwrap_or(0.0) + c);
+        }
+    }
+    fn spent(&self) -> Spent {
+        *self.spent.lock().unwrap()
+    }
 }
 
 /// One engine that reads a picture.
 #[derive(Clone)]
 enum Engine {
-    Model { model: String, provider: Arc<dyn Provider> },
+    Model { route: Route, provider: Arc<dyn Provider> },
     Local(Tesseract),
 }
 
 impl Engine {
     fn tag(&self) -> String {
         match self {
-            Engine::Model { model, .. } => format!("model:{model}:v{PROMPT_VERSION}"),
+            Engine::Model { route, .. } => format!("model:{}:v{PROMPT_VERSION}", route.model),
             Engine::Local(t) => t.tag(),
         }
     }
     fn label(&self) -> String {
         match self {
-            Engine::Model { model, .. } => model.clone(),
+            Engine::Model { route, .. } => route.model.clone(),
             Engine::Local(t) => t.label(),
         }
     }
-    async fn read(&self, picture: &Path, s: &Settings, cancel: &CancellationToken) -> anyhow::Result<String> {
+    async fn read(
+        &self,
+        picture: &Path,
+        s: &Settings,
+        meter: &Meter,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<String> {
         match self {
             Engine::Local(t) => t.read(picture, s.timeout, cancel).await,
-            Engine::Model { model, provider } => {
+            Engine::Model { route, provider } => {
+                let model = &route.model;
                 let part = crate::vision::image_part(picture, s.max_image_bytes.max(20_000_000))?;
                 let mut message = Message::user(PROMPT);
                 message.parts = Some(vec![json!({"type": "text", "text": PROMPT}), part]);
@@ -169,11 +228,14 @@ impl Engine {
                     r = tokio::time::timeout(s.timeout, provider.complete(&request, &noop, cancel)) => r,
                     _ = cancel.cancelled() => anyhow::bail!("interrupted"),
                 };
-                let text = match answer {
+                let response = match answer {
                     Err(_) => anyhow::bail!("{model} took longer than {}s", s.timeout.as_secs()),
                     Ok(Err(e)) => anyhow::bail!("{model}: {e}"),
-                    Ok(Ok(response)) => response.content.unwrap_or_default(),
+                    Ok(Ok(response)) => response,
                 };
+                // Whatever it says: an answer with no text is paid for too.
+                meter.count(route, &response);
+                let text = response.content.unwrap_or_default();
                 let text = text.trim();
                 if text.is_empty() {
                     anyhow::bail!("{model} returned no text");
@@ -234,8 +296,8 @@ pub fn doctor_report(config: &Config) -> (bool, String) {
 fn ocr_model(agent: &Agent) -> Option<Engine> {
     let config = agent.config();
     let task = ["ocr", "vision"].into_iter().find(|t| route_is_set(config, t))?;
-    let (model, provider) = crate::reviewer::auxiliary_model(agent, task)?;
-    Some(Engine::Model { model, provider })
+    let (route, provider) = crate::reviewer::auxiliary_route(agent, task)?;
+    Some(Engine::Model { route, provider })
 }
 
 /// The engines to try, in order, for the configured mode.
@@ -379,16 +441,20 @@ pub async fn prepare(
     let chain = Arc::new(chain);
     let s = Arc::new(s);
     let cache = Arc::new(cache);
+    let meter =
+        Arc::new(Meter { agent: agent.clone(), events: events.clone(), spent: Mutex::new(Spent::default()) });
     let results: Vec<(usize, Option<u32>, Outcome)> = futures::stream::iter(units.into_iter().map(|unit| {
         let files = files.clone();
         let pdfs = pdfs.clone();
         let chain = chain.clone();
         let s = s.clone();
         let cache = cache.clone();
+        let meter = meter.clone();
         let scratch = scratch.clone();
         let cancel = cancel.clone();
         async move {
-            let outcome = read_unit(&unit, &files, &pdfs, &chain, &s, &cache, &scratch, &cancel).await;
+            let outcome =
+                read_unit(&unit, &files, &pdfs, &chain, &s, &cache, &meter, &scratch, &cancel).await;
             (unit.file, unit.page, outcome)
         }
     }))
@@ -397,8 +463,9 @@ pub async fn prepare(
     .await;
     let _ = tokio::fs::remove_dir_all(&scratch).await;
     cache.prune();
+    let spent = meter.spent();
     if cancel.is_cancelled() {
-        return Prepared { interrupted: true, ..Default::default() };
+        return Prepared { interrupted: true, spent, ..Default::default() };
     }
 
     let mut parts = Vec::new();
@@ -457,7 +524,7 @@ pub async fn prepare(
     let summary =
         format!("Attachments ready: {} ({:.1}s).", said.join(", "), started.elapsed().as_secs_f64());
     events.status(StatusKind::Reading, summary);
-    Prepared { text, parts, interrupted: false }
+    Prepared { text, parts, interrupted: false, spent }
 }
 
 /// No reading in advance: pictures go to the main model, a PDF is left for the file tools.
@@ -475,7 +542,7 @@ fn untouched(files: Vec<PendingFile>) -> Prepared {
         }
     }
     let text = if notes.is_empty() { String::new() } else { wrap(&notes.join("\n")) };
-    Prepared { text, parts, interrupted: false }
+    Prepared { text, parts, ..Default::default() }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -486,6 +553,7 @@ async fn read_unit(
     chain: &[Engine],
     s: &Settings,
     cache: &Cache,
+    meter: &Meter,
     scratch: &Path,
     cancel: &CancellationToken,
 ) -> Outcome {
@@ -527,7 +595,7 @@ async fn read_unit(
         let mut texts = Vec::new();
         let mut failed = None;
         for picture in &pictures {
-            match engine.read(picture, s, cancel).await {
+            match engine.read(picture, s, meter, cancel).await {
                 Ok(text) => texts.push(text),
                 Err(e) => {
                     failed = Some(format!("{e:#}"));

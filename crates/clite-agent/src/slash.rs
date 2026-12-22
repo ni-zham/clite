@@ -1278,6 +1278,13 @@ fn handle_usage(rt: &Runtime) -> SlashResult {
     }
     let cost = rt.cost_usd();
     lines.push(format!("Estimated cost:     {}", clite_providers::format_cost(cost)));
+    let unpriced = rt.unpriced_models();
+    if !unpriced.is_empty() {
+        lines.push(format!(
+            "Not in the cost:    {} (no price known; set pricing.overrides)",
+            unpriced.join(", ")
+        ));
+    }
     let mut data = serde_json::to_value(usage).unwrap_or(Value::Null);
     data["estimated_cost_usd"] = json!(cost);
     SlashResult { text: lines.join("\n"), data, ..Default::default() }

@@ -12,6 +12,7 @@ use clite_core::{
     ActionReviewer, ChatRequest, Message, Provider, RequestParams, ReviewRequest, ReviewVerdict, Role,
     StreamChunk, async_trait,
 };
+use clite_providers::Route;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::Agent;
@@ -85,21 +86,28 @@ fn reviewer_model(agent: &Agent) -> Option<(String, Arc<dyn Provider>)> {
 /// The model for a side task: `auxiliary.<task>.provider`/`model` when set (provider "main" or
 /// empty keeps the conversation's provider), else the conversation's own.
 pub(crate) fn auxiliary_model(agent: &Agent, task: &str) -> Option<(String, Arc<dyn Provider>)> {
+    auxiliary_route(agent, task).map(|(route, provider)| (route.model, provider))
+}
+
+/// [`auxiliary_model`] with the whole route, which is what a call is priced by.
+pub(crate) fn auxiliary_route(agent: &Agent, task: &str) -> Option<(Route, Arc<dyn Provider>)> {
     let config = agent.config();
     let provider_name = config.get_str(&format!("auxiliary.{task}.provider"));
     let model = config.get_str(&format!("auxiliary.{task}.model"));
-    let main = agent.route();
     let provider_name = provider_name.trim();
     if provider_name.is_empty() || provider_name == "main" {
-        let model = if model.trim().is_empty() { main.model.clone() } else { model.trim().to_string() };
-        return Some((model, agent.provider()));
+        let mut route = agent.route();
+        if !model.trim().is_empty() {
+            route.model = model.trim().to_string();
+        }
+        return Some((route, agent.provider()));
     }
     let model = (!model.trim().is_empty()).then(|| model.trim().to_string());
     let route =
         clite_providers::resolve_route(&agent.setup().paths, config, Some(provider_name), model.as_deref())
             .ok()?;
     let provider = agent.setup().source.build(&route).ok()?;
-    Some((route.model, provider))
+    Some((route, provider))
 }
 
 #[async_trait]

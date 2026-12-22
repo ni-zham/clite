@@ -10,7 +10,7 @@
 //! Every await point races the turn's `CancellationToken`, and whatever way a turn ends,
 //! every tool call in the history has a result.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -110,8 +110,14 @@ struct AgentState {
     usage: Usage,
     /// Estimated cost over the life of the session; None while nothing was priced.
     cost_usd: Option<f64>,
+    /// Models this session called that have no price, so `cost_usd` is without them. After a
+    /// resume: the session's own model, and what is called from then on.
+    unpriced: BTreeSet<String>,
     /// Model calls over the life of the session.
     api_calls: u64,
+    /// Calls counted before the session had its row (the attachments are read first), with
+    /// what each cost. `ensure_session` stores them.
+    unstored: Vec<(Usage, Option<f64>)>,
     last_prompt_tokens: u64,
     anchor_count: usize,
     compression_count: u32,
@@ -331,6 +337,12 @@ impl Agent {
         let Some(store) = &self.setup.store else { return };
         let Ok(Some(info)) = store.get_session(&self.session_id) else { return };
         let messages = store.load_messages(&self.session_id).unwrap_or_default();
+        // The row keeps one sum, not which calls are in it: whether the session's own model has
+        // a price is looked up again.
+        let route = self.route();
+        let (paths, config) = (&self.setup.paths, &self.setup.config);
+        let unpriced = info.model == route.model
+            && clite_providers::resolve_model_pricing(paths, config, &route.provider, &route.model).is_none();
         let mut s = self.state.lock().unwrap();
         s.messages = messages;
         s.title = info.title.clone();
@@ -340,6 +352,9 @@ impl Agent {
         if let Ok((calls, cost)) = store.session_cost(&self.session_id) {
             s.api_calls = calls;
             s.cost_usd = cost;
+            if calls > 0 && unpriced {
+                s.unpriced.insert(route.model);
+            }
         }
         drop(s);
         self.memory.initialize(&self.session_id);
@@ -393,6 +408,10 @@ impl Agent {
     /// Estimated cost of the session so far (None: nothing could be priced).
     pub fn cost_usd(&self) -> Option<f64> {
         self.state.lock().unwrap().cost_usd
+    }
+    /// Models this session called that have no price, so `cost_usd` is without them.
+    pub fn unpriced_models(&self) -> Vec<String> {
+        self.state.lock().unwrap().unpriced.iter().cloned().collect()
     }
     /// Model calls over the life of the session.
     pub fn api_call_total(&self) -> u64 {
@@ -484,11 +503,11 @@ impl Agent {
     /// Create the session row and build the system prompt, once.
     pub fn ensure_session(&self) {
         self.ensure_prompt();
-        let first = {
+        let (first, unstored) = {
             let mut s = self.state.lock().unwrap();
             let first = !s.session_ready;
             s.session_ready = true;
-            first
+            (first, std::mem::take(&mut s.unstored))
         };
         if first {
             if let Some(store) = &self.setup.store {
@@ -506,6 +525,9 @@ impl Agent {
                         tracing::warn!("could not hide subagent session {}: {e}", self.session_id);
                     }
                 }
+            }
+            for (usage, cost) in &unstored {
+                self.store_usage(usage, *cost);
             }
             self.memory.initialize(&self.session_id);
             crate::ext::fire_detached(
@@ -969,39 +991,68 @@ impl Agent {
         }
     }
 
+    /// Count one of the turn's own calls, which also says how full the context window is.
     fn record_usage(&self, st: &mut TurnState, usage: Option<&Usage>, model: &str) {
         let Some(usage) = usage else { return };
         st.usage.add(usage);
+        if usage.prompt_tokens() > 0 {
+            let mut s = self.state.lock().unwrap();
+            s.last_prompt_tokens = usage.prompt_tokens();
+            s.anchor_count = s.messages.len();
+        }
+        if let Some(c) = self.count_call(&st.route, usage, model, &self.events()) {
+            st.cost_usd = Some(st.cost_usd.unwrap_or(0.0) + c);
+        }
+    }
+
+    /// Count one model call in the session (its totals and its row) and tell `events`. Returns
+    /// what the call cost, when `route` has a price; `model` is the one that answered.
+    pub(crate) fn count_call(
+        &self,
+        route: &Route,
+        usage: &Usage,
+        model: &str,
+        events: &EventSink,
+    ) -> Option<f64> {
         // Priced at the route's model: a response may name a dated variant of it.
         let cost = clite_providers::estimate_cost(
             &self.setup.paths,
             &self.setup.config,
-            &st.route.provider,
-            &st.route.model,
+            &route.provider,
+            &route.model,
             usage,
         );
-        if let Some(c) = cost {
-            st.cost_usd = Some(st.cost_usd.unwrap_or(0.0) + c);
-        }
         {
             let mut s = self.state.lock().unwrap();
             s.usage.add(usage);
             s.api_calls += 1;
-            if let Some(c) = cost {
-                s.cost_usd = Some(s.cost_usd.unwrap_or(0.0) + c);
-            }
-            if usage.prompt_tokens() > 0 {
-                s.last_prompt_tokens = usage.prompt_tokens();
-                s.anchor_count = s.messages.len();
+            match cost {
+                Some(c) => s.cost_usd = Some(s.cost_usd.unwrap_or(0.0) + c),
+                None => {
+                    s.unpriced.insert(route.model.clone());
+                }
             }
         }
-        if let Some(store) = &self.setup.store
-            && let Err(e) = store.add_usage_cost(&self.session_id, usage, cost)
+        self.store_usage(usage, cost);
+        let model = if model.is_empty() { route.model.clone() } else { model.to_string() };
+        events.emit(AgentEvent::Usage { usage: *usage, model });
+        cost
+    }
+
+    /// Add one call to the session's row. A session nothing was said in has none yet: the call
+    /// waits for `ensure_session`, so reading that was interrupted leaves no empty session.
+    fn store_usage(&self, usage: &Usage, cost: Option<f64>) {
+        let Some(store) = &self.setup.store else { return };
         {
+            let mut s = self.state.lock().unwrap();
+            if !s.session_ready {
+                s.unstored.push((*usage, cost));
+                return;
+            }
+        }
+        if let Err(e) = store.add_usage_cost(&self.session_id, usage, cost) {
             tracing::warn!("could not store usage: {e}");
         }
-        let model = if model.is_empty() { st.route.model.clone() } else { model.to_string() };
-        self.events().emit(AgentEvent::Usage { usage: *usage, model });
     }
 
     async fn call_model(&self, st: &mut TurnState) -> Flow {

@@ -430,11 +430,10 @@ impl Runtime {
         };
         if prepared.interrupted {
             drop(guard);
-            return Ok(TurnReport {
-                interrupted: true,
-                exit_reason: "interrupted".into(),
-                ..Default::default()
-            });
+            let mut report =
+                TurnReport { interrupted: true, exit_reason: "interrupted".into(), ..Default::default() };
+            prepared.spent.add_to(&mut report);
+            return Ok(report);
         }
         let images = prepared.parts;
         let mut message = Message::user(crate::messages::append_text(&input, &prepared.text));
@@ -448,7 +447,8 @@ impl Runtime {
             message.parts = Some(parts);
         }
         let before = agent.message_count();
-        let report = agent.run_turn(message, events.clone()).await;
+        let mut report = agent.run_turn(message, events.clone()).await;
+        prepared.spent.add_to(&mut report);
         let report = match target {
             Some(_) => self.drive_goal(&agent, report, before, &events).await,
             None => report,
@@ -622,6 +622,10 @@ impl Runtime {
     /// Estimated cost of the session so far (None: nothing could be priced).
     pub fn cost_usd(&self) -> Option<f64> {
         self.agent().cost_usd()
+    }
+    /// Models this session called that have no price, so `cost_usd` is without them.
+    pub fn unpriced_models(&self) -> Vec<String> {
+        self.agent().unpriced_models()
     }
     /// Model calls over the life of the session.
     pub fn api_call_total(&self) -> u64 {

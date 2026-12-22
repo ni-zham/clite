@@ -359,7 +359,9 @@ async fn usage_reports_the_estimated_cost_and_keeps_it_across_resume() {
     let rt2 = h2.runtime(QUIET, Scripted::named("test", vec![Step::Reply(text("x"))], None));
     rt2.run_turn("hello".into(), EventSink::none()).await.unwrap();
     assert_eq!(rt2.cost_usd(), None);
-    assert!(rt2.slash("/usage").await.text.contains("Estimated cost:     unknown"));
+    let shown = rt2.slash("/usage").await.text;
+    assert!(shown.contains("Estimated cost:     unknown"), "{shown}");
+    assert!(shown.contains("Not in the cost:    test-model (no price known"), "{shown}");
 }
 
 #[tokio::test]

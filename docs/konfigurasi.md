@@ -78,6 +78,20 @@ scanner di halaman itu yang diambil. Beberapa gambar dan halaman dibaca bersamaa
 disimpan di `<home>/cache/ocr` sehingga file yang sama tidak dibaca dua kali. `clite-rust doctor`
 menunjukkan mesin mana yang siap.
 
+Panggilan model OCR ikut masuk pemakaian sesi (`/usage`): tokennya, dan perkiraan biayanya dengan
+harga model OCR itu sendiri. Hasil dari cache dan Tesseract tidak menambah apa pun, begitu juga
+panggilan yang gagal atau kehabisan waktu, karena jumlah tokennya tidak diketahui. Harga yang sudah
+dikenal hanya milik Anthropic dan provider yang katalog modelnya menyebut harga, misalnya OpenRouter.
+Untuk model lain, isi sendiri dalam USD per satu juta token:
+
+```yaml
+pricing:
+  overrides:
+    gpt-4o-mini: {input: 0.15, output: 0.60}   # contoh; pakai harga dari provider Anda
+```
+
+Model tanpa harga tetap dihitung tokennya, dan `/usage` menyebut model itu di luar biaya.
+
 | Kunci | Bawaan | Isi |
 | --- | --- | --- |
 | `ocr.mode` | `auto` | `auto`, `model`, `local` atau `off` |

@@ -18,7 +18,6 @@ Pekerjaan yang diketahui masih terbuka.
 
 - Belum dicoba dengan model OCR sungguhan (hanya model tiruan di tes) dan belum di Windows atau
   macOS; Tesseract dan Poppler sudah dicoba di Linux.
-- Biaya panggilan model OCR belum masuk hitungan pemakaian sesi.
 - PDF hasil scan tanpa Poppler hanya terbaca bila halamannya berisi JPEG (bukan CCITT atau JBIG2).
 
 ## Rilis
