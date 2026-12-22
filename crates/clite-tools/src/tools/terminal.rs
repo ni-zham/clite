@@ -198,8 +198,9 @@ async fn remote_call(
     if arg_bool(args, "background") {
         let env2 = environment.clone();
         let (command2, cwd2, key) = (command.to_string(), cwd.clone(), env::task_key(ctx));
+        let stop = ctx.cancel.clone();
         let started = tokio::task::spawn_blocking(move || {
-            let (argv, client_env) = env2.background_command(&command2, &cwd2)?;
+            let (argv, client_env) = env2.background_command(&command2, &cwd2, &stop)?;
             crate::tools::process::spawn_client(&argv, client_env.as_deref(), &command2, &cwd2, &key)
         })
         .await;

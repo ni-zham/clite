@@ -25,7 +25,7 @@ pub use approval::{
 pub use config::Config;
 pub use error::ProviderError;
 pub use events::{AgentEvent, EventSink, StatusKind, SubagentEvent};
-pub use lock::{FileLock, InstanceLock};
+pub use lock::{FileLock, InstanceLock, NamedLocks};
 pub use paths::Paths;
 pub use provider::{ChunkFn, Provider};
 pub use time::seconds;

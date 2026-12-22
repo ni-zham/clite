@@ -28,10 +28,9 @@
 //!   branch `evolve/<id>` for review (`git diff HEAD...evolve/<id>`). Nothing here merges,
 //!   pushes or reloads code.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -170,52 +169,11 @@ pub fn test_refusal(path: &str, before: &str, after: &str) -> Option<String> {
 
 // ── git ──────────────────────────────────────────────────────────────────────────────────
 
-/// Runs `command` with piped output for at most `limit`; `None` when it ran out of time (the
-/// whole process group is killed).
+/// Runs `command` with piped output for at most `limit`; `None` when it ran out of time (it is
+/// ended with everything it started).
 pub fn run_limited(mut command: Command, limit: Duration) -> std::io::Result<Option<Output>> {
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(
-        &mut command,
-        clite_core::process::CREATE_NEW_PROCESS_GROUP,
-    );
-    let mut child = command.spawn()?;
-    let pipe = |reader: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut data = Vec::new();
-            if let Some(mut reader) = reader {
-                let _ = reader.read_to_end(&mut data);
-            }
-            data
-        })
-    };
-    let stdout = pipe(child.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
-    let stderr = pipe(child.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
-        }
-        if started.elapsed() > limit {
-            #[cfg(unix)]
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", &format!("-{}", child.id())])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            // Without this, a grandchild that holds the pipes open keeps the readers waiting.
-            #[cfg(windows)]
-            clite_core::process::kill_tree(child.id());
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let (stdout, stderr) = (stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default());
-    Ok(status.map(|status| Output { status, stdout, stderr }))
+    let done = clite_core::process::run(&mut command, None, limit)?;
+    Ok(done.status.map(|status| Output { status, stdout: done.stdout, stderr: done.stderr }))
 }
 
 fn git_output(root: &Path, args: &[&str]) -> Result<Output, EvalError> {

@@ -301,3 +301,81 @@ async fn search_drops_protected_files_and_redacts() {
     let r = run(&search::SearchFilesTool, json!({"pattern": "needle"}), &ctx_in(d.path())).await;
     assert_eq!(r["matches"], json!(["b.txt:1: needle [REDACTED]"]));
 }
+
+/// Subagents work in parallel: of edits of one file at the same time, none may be lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_of_one_file_at_the_same_time_all_arrive() {
+    let d = tmp();
+    let before: String = (0..40).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(d.path().join("shared.txt"), &before).unwrap();
+    let edits = (0..40).map(|n| {
+        let ctx = ctx_in(d.path());
+        tokio::spawn(async move {
+            // The one-file and the many-file form, by turns.
+            let args = match n % 2 {
+                0 => json!({"path": "shared.txt", "old_string": format!("line {n}\n"), "new_string": format!("edited {n}\n")}),
+                _ => json!({"mode": "patch", "patch": format!("*** Update File: shared.txt\n-line {n}\n+edited {n}\n")}),
+            };
+            run(&file::PatchTool, args, &ctx).await
+        })
+    });
+    for edit in edits.collect::<Vec<_>>() {
+        let r = edit.await.unwrap();
+        assert!(r.get("error").is_none(), "{r}");
+    }
+    let after: String = (0..40).map(|n| format!("edited {n}\n")).collect();
+    assert_eq!(std::fs::read_to_string(d.path().join("shared.txt")).unwrap(), after);
+}
+
+#[tokio::test]
+async fn a_patch_does_not_damage_what_is_not_utf8() {
+    let d = tmp();
+    let ctx = ctx_in(d.path());
+    // Latin-1: "café" and a line to change.
+    let latin = b"caf\xe9\nold\n".to_vec();
+    std::fs::write(d.path().join("latin.txt"), &latin).unwrap();
+    let r =
+        run(&file::PatchTool, json!({"path": "latin.txt", "old_string": "old", "new_string": "new"}), &ctx)
+            .await;
+    assert!(s(&r["error"]).contains("not UTF-8"), "{r}");
+    // Deleting it is fine, and a patch that fails later leaves every byte in place.
+    let patch = "*** Delete File: latin.txt\n*** Update File: missing.txt\n-a\n+b\n";
+    let r = run(&file::PatchTool, json!({"mode": "patch", "patch": patch}), &ctx).await;
+    assert_eq!(r["rolled_back"], true, "{r}");
+    assert_eq!(std::fs::read(d.path().join("latin.txt")).unwrap(), latin);
+}
+
+#[tokio::test]
+async fn a_patch_of_several_files_changes_all_of_them_or_none() {
+    let d = tmp();
+    let ctx = ctx_in(d.path());
+    std::fs::write(d.path().join("a.txt"), "one\ntwo\n").unwrap();
+    // Two blocks of one file build on each other; the last file cannot be written, since its
+    // directory is a file.
+    let patch =
+        "*** Update File: a.txt\n-one\n+1\n*** Update File: a.txt\n-two\n+2\n*** Add File: a.txt/b\n+x\n";
+    let r = run(&file::PatchTool, json!({"mode": "patch", "patch": patch}), &ctx).await;
+    assert_eq!(r["rolled_back"], true, "{r}");
+    assert_eq!(std::fs::read_to_string(d.path().join("a.txt")).unwrap(), "one\ntwo\n");
+    let patch = "*** Update File: a.txt\n-one\n+1\n*** Update File: a.txt\n-two\n+2\n";
+    let r = run(&file::PatchTool, json!({"mode": "patch", "patch": patch}), &ctx).await;
+    assert_eq!(r["count"], 2, "{r}");
+    assert_eq!(std::fs::read_to_string(d.path().join("a.txt")).unwrap(), "1\n2\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_write_keeps_a_link_and_refuses_what_is_no_file() {
+    let d = tmp();
+    let ctx = ctx_in(d.path());
+    std::fs::write(d.path().join("real.txt"), "old").unwrap();
+    std::os::unix::fs::symlink(d.path().join("real.txt"), d.path().join("link.txt")).unwrap();
+    let r = run(&file::WriteFileTool, json!({"path": "link.txt", "content": "new"}), &ctx).await;
+    assert!(r.get("error").is_none(), "{r}");
+    assert!(d.path().join("link.txt").is_symlink());
+    assert_eq!(std::fs::read_to_string(d.path().join("real.txt")).unwrap(), "new");
+
+    std::fs::create_dir(d.path().join("dir")).unwrap();
+    let r = run(&file::WriteFileTool, json!({"path": "dir", "content": "x"}), &ctx).await;
+    assert!(s(&r["error"]).contains("it is a directory"), "{r}");
+}

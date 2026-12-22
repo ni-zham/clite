@@ -3,7 +3,7 @@
 //!
 //! Commands run on the remote host over the system `ssh` binary (no extra dependency),
 //! reusing ControlMaster so the whole session shares one authenticated connection. The file
-//! tools reach the remote files over the same connection with POSIX tools (`cat`, `base64`,
+//! tools reach the remote files over the same connection with small `sh` scripts (`base64`,
 //! `ls`-like loops, `mkdir`): they still decide what to read and write and how to validate
 //! it, and this backend only transports the bytes. `search_files` runs its whole walk as one
 //! `remote_search` program on the host's `python3`.
@@ -17,24 +17,30 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use clite_core::{CancellationToken, Config};
 use serde::Serialize;
 use serde_json::Value;
 
 use super::client::{self, ClientRun, expand_user, quote};
 use super::hosts::Host;
+use crate::checkpoints::{Before, RemoteRef};
+use crate::edits::{Files, too_large};
 use crate::env::{ExecResult, Stop};
+use crate::tools::file::FileRead;
 
 /// The `search_files` walk as a standalone Python program, sent to the remote `python3`.
 pub const REMOTE_SEARCH_SOURCE: &str = include_str!("remote_search.py");
 pub const RESULT_MARKER: &str = "clite-remote-search-result:";
-const LIST_MARKER: &str = "clite-ls-entry";
+/// The line before a file script's answer: what the login shell prints comes before it.
+const ANSWER_MARKER: &str = "clite-answer";
 /// A search reply holds at most 500 lines of 300 characters plus their paths.
 const SEARCH_REPLY_CHARS: usize = 4_000_000;
 /// The remote walk stops itself at the deadline; the ssh call gets this much longer.
 const SEARCH_TIMEOUT_MARGIN_SECS: u64 = 30;
-/// Room for a file operation's reply (an 8 MB read is about 11 MB of base64).
-const FILE_OUTPUT_CHARS: usize = 64_000_000;
+/// How long looking at a file or directory may take, and how long moving its content.
+const LOOK_LIMIT: Duration = Duration::from_secs(30);
+const TRANSFER_LIMIT: Duration = Duration::from_secs(120);
 
 /// Where an SSH environment connects.
 #[derive(Debug, Clone, Default)]
@@ -96,14 +102,6 @@ pub struct FileInfo {
     pub is_dir: bool,
     pub is_file: bool,
     pub size: u64,
-}
-
-/// A remote file's text: `size` in bytes, `binary` when a NUL byte showed in its first 4 KiB.
-#[derive(Debug, Clone, Default)]
-pub struct FileRead {
-    pub content: String,
-    pub size: u64,
-    pub binary: bool,
 }
 
 /// One `search_files` walk, handed whole to the remote host (fields in Python's order).
@@ -231,20 +229,22 @@ impl SshEnvironment {
         format!("cd {} 2>/dev/null; {command}", quote(&workdir))
     }
 
-    /// Run `remote_command` over the shared connection to completion (blocking); stdout then
-    /// stderr.
-    pub fn run_ssh(&self, remote_command: &str, timeout: Duration, stdin: Option<&[u8]>) -> ExecResult {
-        let argv = self.command_argv(remote_command);
-        client::run_blocking(ClientRun { label: "ssh", argv: &argv, env: None, stdin, timeout })
-    }
-
     /// Open the shared connection once (blocking).
-    pub fn start(&self) -> Result<(), String> {
+    pub fn start(&self, stop: &CancellationToken) -> Result<(), String> {
         let mut connected = self.connected.lock().unwrap();
         if *connected {
             return Ok(());
         }
-        let probe = self.run_ssh("true", Duration::from_secs(30), None);
+        let argv = self.command_argv("true");
+        let timeout = Duration::from_secs(30);
+        let probe = client::run_blocking(ClientRun {
+            label: "ssh",
+            argv: &argv,
+            env: None,
+            stdin: None,
+            timeout,
+            stop,
+        });
         if probe.exit_code != 0 {
             return Err(format!("could not connect to {}: {}", self.settings.host, probe.output.trim()));
         }
@@ -273,6 +273,7 @@ impl SshEnvironment {
             env: None,
             stdin: None,
             timeout: Duration::from_secs(10),
+            stop: &CancellationToken::new(),
         });
     }
 
@@ -286,8 +287,8 @@ impl SshEnvironment {
         posix_join(&self.cwd, &expanded)
     }
 
-    /// Run `command` on the host and wait for it: output merged, capped, and stopped on
-    /// timeout or interrupt by killing the client.
+    /// Run `command` in `workdir` (else the working directory) on the host and wait for it:
+    /// output merged, capped, and stopped on timeout or interrupt by killing the client.
     pub async fn execute(
         &self,
         command: &str,
@@ -297,29 +298,42 @@ impl SshEnvironment {
         max_output_chars: usize,
         cancel: &CancellationToken,
     ) -> ExecResult {
-        let me = self.clone();
-        match tokio::task::spawn_blocking(move || me.start()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(message)) => return client::failed(message, 126),
-            Err(e) => return client::failed(format!("could not run ssh: {e}"), 126),
-        }
-        let argv = self.command_argv(&self.remote_script(workdir, command));
-        let child = match client::spawn(&argv, None, stdin.is_some()) {
-            Ok(c) => c,
-            Err(e) => return client::failed(format!("could not run ssh: {e}"), 126),
-        };
-        crate::env::capture(child, stdin, timeout, max_output_chars, cancel, Stop::Client).await
+        self.run(&self.remote_script(workdir, command), timeout, stdin, max_output_chars, cancel).await
     }
 
-    async fn run(&self, command: &str, timeout: u64) -> ExecResult {
-        self.execute(command, None, timeout, None, FILE_OUTPUT_CHARS, &CancellationToken::new()).await
+    async fn run(
+        &self,
+        remote_command: &str,
+        timeout: u64,
+        stdin: Option<String>,
+        max_output_chars: usize,
+        cancel: &CancellationToken,
+    ) -> ExecResult {
+        let (me, stop) = (self.clone(), cancel.clone());
+        match tokio::task::spawn_blocking(move || me.start(&stop)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) if cancel.is_cancelled() => return client::interrupted(),
+            Ok(Err(message)) => return client::result(message, 126),
+            Err(e) => return client::result(format!("could not run ssh: {e}"), 126),
+        }
+        let argv = self.command_argv(remote_command);
+        let child = match client::spawn(&argv, None, stdin.is_some()) {
+            Ok(c) => c,
+            Err(e) => return client::result(format!("could not run ssh: {e}"), 126),
+        };
+        crate::env::capture(child, stdin, timeout, max_output_chars, cancel, Stop::Client).await
     }
 
     /// The command line of a background process: its own connection (a shared master would
     /// mix its stream with the session's foreground commands). Opens the shared connection
     /// first so a host that cannot be reached is reported.
-    pub fn background_argv(&self, command: &str, cwd: &str) -> Result<Vec<String>, String> {
-        self.start()?;
+    pub fn background_argv(
+        &self,
+        command: &str,
+        cwd: &str,
+        stop: &CancellationToken,
+    ) -> Result<Vec<String>, String> {
+        self.start(stop)?;
         let mut argv: Vec<String> = vec![
             self.settings.binary.clone(),
             "-o".into(),
@@ -335,163 +349,114 @@ impl SshEnvironment {
 
     // ── file operations ──────────────────────────────────────────────────────────────────
 
-    /// Whether `path` exists and what it is.
-    pub async fn stat(&self, path: &str) -> FileInfo {
+    /// Run `script` in the host's `sh`, whatever the login shell is, and return what it prints
+    /// (blocking); `Err` holds why it failed. It runs in the login directory, which is what the
+    /// paths of [`SshEnvironment::resolve_path`] are relative to.
+    fn script(&self, script: &str, stdin: Option<&[u8]>, timeout: Duration) -> Result<String, String> {
+        let stop = CancellationToken::new();
+        self.start(&stop)?;
+        let argv =
+            self.command_argv(&format!("exec sh -c {}", quote(&format!("echo {ANSWER_MARKER}; {script}"))));
+        let run = ClientRun { label: "ssh", argv: &argv, env: None, stdin, timeout, stop: &stop };
+        let (code, stdout, stderr) = client::run_apart(run).map_err(|failed| failed.output)?;
+        let stdout = String::from_utf8_lossy(&stdout);
+        let answer = stdout.split_once(&format!("{ANSWER_MARKER}\n")).map(|(_, answer)| answer);
+        match answer {
+            Some(answer) if code == 0 => Ok(answer.to_string()),
+            _ => {
+                let said = [String::from_utf8_lossy(&stderr).trim(), answer.unwrap_or(&stdout).trim()]
+                    .into_iter()
+                    .find(|said| !said.is_empty())
+                    .map(String::from);
+                Err(said.unwrap_or_else(|| format!("{} ended with exit code {code}", self.settings.host)))
+            }
+        }
+    }
+
+    async fn ask(&self, script: String, timeout: Duration) -> Result<String, String> {
+        let me = self.clone();
+        let answer = tokio::task::spawn_blocking(move || me.script(&script, None, timeout)).await;
+        answer.map_err(|e| e.to_string())?
+    }
+
+    /// Whether `path` exists and what it is. A host that does not answer is an error, not a
+    /// file that is missing.
+    pub async fn stat(&self, path: &str) -> Result<FileInfo, String> {
         let q = quote(path);
         let script = format!(
-            "if [ -d {q} ]; then echo dir; elif [ -f {q} ]; then echo file; echo \"$(wc -c < {q} 2>/dev/null)\"; \
+            "if [ -d {q} ]; then echo dir; elif [ -f {q} ]; then echo file $(wc -c < {q}); \
              elif [ -e {q} ]; then echo other; else echo missing; fi"
         );
-        let result = self.run(&script, 30).await;
-        let lines: Vec<&str> = result.output.lines().collect();
-        match lines.first().copied().unwrap_or("missing") {
-            "dir" => FileInfo { exists: true, is_dir: true, ..FileInfo::default() },
-            "file" | "other" => {
-                let size = lines.get(1).and_then(|l| l.trim().parse().ok()).unwrap_or(0);
-                FileInfo { exists: true, is_dir: false, is_file: lines[0] == "file", size }
-            }
-            _ => FileInfo::default(),
-        }
+        let answer = self.ask(script, LOOK_LIMIT).await?;
+        let mut words = answer.split_whitespace();
+        let kind = words.next().unwrap_or_default();
+        Ok(FileInfo {
+            exists: kind != "missing",
+            is_dir: kind == "dir",
+            is_file: kind == "file",
+            size: words.next().and_then(|size| size.parse().ok()).unwrap_or(0),
+        })
     }
 
-    /// Read `path` as text (the first `max_bytes` bytes when given).
-    pub async fn read_file(&self, path: &str, max_bytes: Option<u64>) -> Result<FileRead, String> {
-        let info = self.stat(path).await;
+    /// Read `path` as text, its first `max_bytes` bytes.
+    pub(crate) async fn read_file(&self, path: &str, max_bytes: u64) -> Result<FileRead, String> {
         let q = quote(path);
-        let probe = self.run(&format!("head -c 4096 {q} | cat"), 30).await;
-        if probe.output.contains('\0') {
-            return Ok(FileRead { content: String::new(), size: info.size, binary: true });
-        }
-        let raw = self.read_bytes(path, max_bytes).await?;
-        Ok(FileRead { content: String::from_utf8_lossy(&raw).into_owned(), size: info.size, binary: false })
+        let script = format!(
+            "[ -r {q} ] || {{ echo 'permission denied' >&2; exit 1; }}; \
+             echo $(wc -c < {q}); head -c {max_bytes} < {q} | base64"
+        );
+        let answer = self.ask(script, TRANSFER_LIMIT).await?;
+        let (size, content) = answer.split_once('\n').unwrap_or_default();
+        Ok(FileRead::of(&decode(content)?, size.trim().parse().unwrap_or(0)))
     }
 
-    /// The bytes of `path` as they are (the first `max_bytes` when given), binary or not.
-    pub async fn read_bytes(&self, path: &str, max_bytes: Option<u64>) -> Result<Vec<u8>, String> {
-        let q = quote(path);
-        let command = match max_bytes {
-            Some(max) => format!("head -c {} {q} | base64", max * 4 / 3 + 8),
-            None => format!("base64 {q}"),
-        };
-        let result = self.run(&command, 60).await;
-        if result.exit_code != 0 {
-            let message = result.output.trim();
-            return Err(if message.is_empty() {
-                format!("could not read {path}")
-            } else {
-                message.to_string()
-            });
-        }
-        let compact: String = result.output.split_whitespace().collect();
-        let mut raw = base64::engine::general_purpose::STANDARD
-            .decode(compact.as_bytes())
-            .map_err(|e| format!("could not read {path}: {e}"))?;
-        if let Some(max) = max_bytes {
-            raw.truncate(max as usize);
-        }
-        Ok(raw)
-    }
-
-    /// The command that writes stdin (base64) to `path` through a temp file in the same
-    /// directory: a partial transfer never replaces a good file.
-    pub fn write_script(path: &str) -> String {
-        let parent = posix_parent(path);
-        let qp = quote(&parent);
+    /// The script that writes stdin (base64 of `size` bytes) to `path` through a temp file
+    /// beside it: a transfer that is cut off never replaces a good file, nor leaves the temp
+    /// file. An existing file keeps its mode and owner, and a link stays a link; a new file gets
+    /// the mode the host gives new files.
+    fn write_script(path: &str, size: usize) -> String {
+        let name = format!(".clite-write-{}", uuid::Uuid::new_v4().simple());
         format!(
-            "mkdir -p {qp} && tmp=$(mktemp {qp}/clite-write-XXXXXX) && base64 -d > \"$tmp\" && mv -f \"$tmp\" {}",
-            quote(path)
+            "mkdir -p {parent} || exit 1; file=$(readlink -f {path} 2>/dev/null); \
+             [ -e \"$file\" ] || file={path}; tmp=$(dirname \"$file\")/{name}; \
+             trap 'rm -f \"$tmp\"' EXIT; trap 'exit 1' HUP INT TERM; \
+             if [ -f \"$file\" ]; then cp -p \"$file\" \"$tmp\" 2>/dev/null; \
+             elif [ -e \"$file\" ]; then echo 'it is not a regular file' >&2; exit 1; fi; \
+             locked=; if [ -f \"$tmp\" ] && [ ! -w \"$tmp\" ]; then locked=1; chmod u+w \"$tmp\"; fi; \
+             base64 -d > \"$tmp\" || exit 1; \
+             [ $(wc -c < \"$tmp\") -eq {size} ] || {{ echo 'the file did not arrive whole' >&2; exit 1; }}; \
+             [ -z \"$locked\" ] || chmod u-w \"$tmp\"; mv -f \"$tmp\" \"$file\"",
+            parent = quote(&posix_parent(path)),
+            path = quote(path),
         )
-    }
-
-    /// Create or replace `path` with `content`; parent directories are created.
-    pub async fn write_file(&self, path: &str, content: &str) -> Result<(), String> {
-        let me = self.clone();
-        let path = path.to_string();
-        let bytes = content.as_bytes().to_vec();
-        tokio::task::spawn_blocking(move || me.write_bytes_blocking(&path, &bytes))
-            .await
-            .map_err(|e| e.to_string())?
-    }
-
-    /// Create or replace `path` with `bytes` and wait (blocking): the write half of
-    /// `write_file`, also used by `/rollback`, which runs outside any tool call.
-    pub fn write_bytes_blocking(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-        self.start()?;
-        let result =
-            self.run_ssh(&Self::write_script(path), Duration::from_secs(120), Some(encoded.as_bytes()));
-        if result.exit_code != 0 {
-            let message = result.output.trim();
-            return Err(if message.is_empty() {
-                format!("could not write {path}")
-            } else {
-                message.to_string()
-            });
-        }
-        Ok(())
-    }
-
-    /// Remove the file `path` and wait (blocking), for `/rollback`.
-    pub fn remove_file_blocking(&self, path: &str) -> Result<(), String> {
-        self.start()?;
-        let result = self.run_ssh(&format!("rm -f -- {}", quote(path)), Duration::from_secs(30), None);
-        if result.exit_code != 0 {
-            return Err(format!("could not delete {path}: {}", result.output.trim()));
-        }
-        Ok(())
-    }
-
-    /// Remove the file `path`.
-    pub async fn remove_file(&self, path: &str) -> Result<(), String> {
-        let result = self.run(&format!("rm -f -- {}", quote(path)), 30).await;
-        if result.exit_code != 0 {
-            return Err(format!("could not delete {path}: {}", result.output.trim()));
-        }
-        Ok(())
     }
 
     /// Direct children of the directory `path`.
     pub async fn list_dir(&self, path: &str) -> Result<Vec<DirEntry>, String> {
         let script = format!(
             "cd {} && for f in * .[!.]*; do [ -e \"$f\" ] || continue; \
-             if [ -d \"$f\" ]; then printf '{LIST_MARKER}\\td\\t%s\\t0\\n' \"$f\"; \
-             else printf '{LIST_MARKER}\\tf\\t%s\\t%s\\n' \"$f\" \"$(wc -c < \"$f\" 2>/dev/null || echo 0)\"; fi; done",
+             if [ -d \"$f\" ]; then printf 'd\\t0\\t%s\\n' \"$f\"; \
+             else printf 'f\\t%s\\t%s\\n' $(wc -c < \"$f\" 2>/dev/null || echo 0) \"$f\"; fi; done",
             quote(path)
         );
-        let result = self.run(&script, 60).await;
-        if result.exit_code != 0 {
-            let message = result.output.trim();
-            return Err(if message.is_empty() {
-                format!("could not list {path}")
-            } else {
-                message.to_string()
-            });
-        }
-        let mut entries = Vec::new();
-        for line in result.output.lines() {
-            if !line.starts_with(LIST_MARKER) {
-                continue;
-            }
-            let parts: Vec<&str> = line.splitn(4, '\t').collect();
-            if parts.len() < 4 {
-                continue;
-            }
-            let is_dir = parts[1] == "d";
-            entries.push(DirEntry {
-                name: parts[2].to_string(),
-                is_dir,
-                is_file: !is_dir,
-                size: parts[3].trim().parse().unwrap_or(0),
-            });
-        }
-        Ok(entries)
+        let answer = self.ask(script, LOOK_LIMIT).await?;
+        let entry = |line: &str| {
+            let mut parts = line.splitn(3, '\t');
+            let (kind, size, name) = (parts.next()?, parts.next()?, parts.next()?);
+            Some(DirEntry {
+                name: name.to_string(),
+                is_dir: kind == "d",
+                is_file: kind == "f",
+                size: size.trim().parse().ok()?,
+            })
+        };
+        Ok(answer.lines().filter_map(entry).collect())
     }
 
     /// The remote command of a search: the walk runs on the host's `python3`, the program
     /// itself comes on stdin.
     pub fn search_command(request: &SearchRequest) -> String {
-        let payload = base64::engine::general_purpose::STANDARD
-            .encode(serde_json::to_string(request).unwrap_or_default().as_bytes());
+        let payload = BASE64.encode(serde_json::to_string(request).unwrap_or_default());
         format!("command -v python3 >/dev/null 2>&1 || exit 127; exec python3 - {payload}")
     }
 
@@ -500,9 +465,8 @@ impl SshEnvironment {
     pub async fn search(&self, request: &SearchRequest, cancel: &CancellationToken) -> Option<SearchReply> {
         let timeout = request.deadline_secs + SEARCH_TIMEOUT_MARGIN_SECS;
         let result = self
-            .execute(
+            .run(
                 &Self::search_command(request),
-                None,
                 timeout,
                 Some(REMOTE_SEARCH_SOURCE.to_string()),
                 SEARCH_REPLY_CHARS,
@@ -555,6 +519,56 @@ impl SshEnvironment {
             .unwrap_or_default();
         Some(SearchReply { files, matches, note: text("note"), error: text("error") })
     }
+}
+
+/// The host's files, over the shared connection.
+impl Files for SshEnvironment {
+    fn machine(&self) -> &str {
+        &self.settings.host
+    }
+
+    fn look(&self, path: &Path, limit: u64) -> Result<Before, String> {
+        let q = quote(&path.to_string_lossy());
+        let script = format!(
+            "if [ -d {q} ]; then echo 'it is a directory' >&2; exit 1; \
+             elif [ -f {q} ] && [ -r {q} ]; then size=$(wc -c < {q}); echo file $size; \
+             if [ $size -le {limit} ]; then base64 < {q}; fi; \
+             elif [ -f {q} ]; then echo unreadable; \
+             elif [ -e {q} ]; then echo 'it is not a regular file' >&2; exit 1; else echo missing; fi"
+        );
+        let answer = self.script(&script, None, TRANSFER_LIMIT)?;
+        let (about, content) = answer.split_once('\n').unwrap_or_default();
+        let bytes = match about.split_once(' ') {
+            None if about == "missing" => Ok(None),
+            None if about == "unreadable" => Err("permission denied".to_string()),
+            Some(("file", size)) => match size.trim().parse::<u64>() {
+                Ok(size) if size > limit => Err(too_large(size, limit)),
+                Ok(size) => match decode(content) {
+                    Ok(bytes) if bytes.len() as u64 == size => Ok(Some(bytes)),
+                    Ok(_) => Err("it changed while it was read".into()),
+                    Err(e) => Err(e),
+                },
+                Err(e) => return Err(e.to_string()),
+            },
+            _ => return Err(format!("unexpected answer from {}: {about}", self.settings.host)),
+        };
+        Ok(Before { path: path.to_path_buf(), bytes, remote: Some(RemoteRef::ssh(self)) })
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let script = Self::write_script(&path.to_string_lossy(), bytes.len());
+        self.script(&script, Some(BASE64.encode(bytes).as_bytes()), TRANSFER_LIMIT).map(drop)
+    }
+
+    fn remove(&self, path: &Path) -> Result<(), String> {
+        let script = format!("rm -f -- {}", quote(&path.to_string_lossy()));
+        self.script(&script, None, LOOK_LIMIT).map(drop)
+    }
+}
+
+fn decode(lines: &str) -> Result<Vec<u8>, String> {
+    let compact: String = lines.split_whitespace().collect();
+    BASE64.decode(compact).map_err(|e| format!("it did not arrive whole: {e}"))
 }
 
 /// `str(PurePosixPath(base) / name)`.

@@ -7,9 +7,11 @@
 //! A lock belongs to the opened file, not to the process: two threads that open the same path
 //! exclude each other too, and different paths never wait for one another.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 fn open(path: &Path) -> io::Result<File> {
@@ -109,6 +111,33 @@ impl Drop for InstanceLock {
     }
 }
 
+/// Locks inside this process, by name: whoever asks for the same name gets the same lock, and
+/// different names never wait for one another. A lock is gone once nobody holds or awaits it.
+pub struct NamedLocks<L>(Mutex<BTreeMap<String, Weak<L>>>);
+
+impl<L: Default> NamedLocks<L> {
+    pub const fn new() -> Self {
+        NamedLocks(Mutex::new(BTreeMap::new()))
+    }
+
+    pub fn of(&self, name: &str) -> Arc<L> {
+        let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(lock) = locks.get(name).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(L::default());
+        locks.insert(name.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
+impl<L: Default> Default for NamedLocks<L> {
+    fn default() -> Self {
+        NamedLocks::new()
+    }
+}
+
 #[cfg(unix)]
 mod sys {
     use std::fs::File;
@@ -188,6 +217,20 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_has_one_lock_for_as_long_as_it_is_used() {
+        let locks = NamedLocks::<Mutex<()>>::new();
+        let one = locks.of("a");
+        assert!(Arc::ptr_eq(&one, &locks.of("a")));
+        assert!(!Arc::ptr_eq(&one, &locks.of("b")));
+        let held = one.lock().unwrap();
+        assert!(locks.of("a").try_lock().is_err() && locks.of("b").try_lock().is_ok());
+        drop(held);
+        drop(one);
+        locks.of("c");
+        assert_eq!(locks.0.lock().unwrap().len(), 1, "locks nobody uses are kept");
+    }
 
     #[test]
     fn one_instance_at_a_time_and_nothing_left_when_it_goes() {

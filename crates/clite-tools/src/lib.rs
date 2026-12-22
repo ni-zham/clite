@@ -9,6 +9,7 @@
 pub mod agents;
 pub mod artex;
 pub mod checkpoints;
+mod edits;
 pub mod env;
 pub mod environments;
 pub mod gate;

@@ -216,7 +216,7 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
         "archive" => handle_flag(rt, false),
         "compress" => handle_compress(rt, args).await,
         "stop" => handle_stop(rt),
-        "rollback" => handle_rollback(rt, args),
+        "rollback" => handle_rollback(rt, args).await,
         "checkpoints" => handle_checkpoints(rt),
         "goal" => handle_goal(rt, args),
         "quit" => with_action("Goodbye.", SlashAction::Quit),
@@ -641,7 +641,7 @@ fn handle_stop(rt: &Runtime) -> SlashResult {
 pub const NO_CHECKPOINTS: &str = "No file checkpoints for this session. Only write_file and patch are \
 recorded; a file changed by a terminal command is not.";
 
-fn handle_rollback(rt: &Runtime, args: &str) -> SlashResult {
+async fn handle_rollback(rt: &Runtime, args: &str) -> SlashResult {
     let args = args.trim();
     let turns = if args.is_empty() {
         1
@@ -657,7 +657,12 @@ fn handle_rollback(rt: &Runtime, args: &str) -> SlashResult {
             }
         }
     };
-    let result = clite_tools::checkpoints::rollback(&rt.paths(), &rt.session_id(), turns, &rt.config());
+    let (paths, session, config) = (rt.paths(), rt.session_id(), rt.config());
+    let work = move || clite_tools::checkpoints::rollback(&paths, &session, turns, &config);
+    let result = match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(e) => return err(format!("the rollback did not end properly: {e}")),
+    };
     if result.is_empty() {
         return ok(NO_CHECKPOINTS);
     }

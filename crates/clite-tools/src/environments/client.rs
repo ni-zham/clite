@@ -2,9 +2,10 @@
 //! the remote shell, a blocking run for container and connection management, and a started
 //! client for [`crate::env::capture`].
 
-use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use clite_core::{CancellationToken, process};
 
 use crate::env::ExecResult;
 
@@ -45,88 +46,53 @@ pub struct ClientRun<'a> {
     pub env: Option<&'a [(String, String)]>,
     pub stdin: Option<&'a [u8]>,
     pub timeout: Duration,
+    /// Ends the client when it fires.
+    pub stop: &'a CancellationToken,
 }
 
 /// Run a client to completion and return its stdout followed by its stderr (port of
 /// `subprocess.run(..., capture_output=True)` in the Docker and SSH backends).
 pub fn run_blocking(run: ClientRun<'_>) -> ExecResult {
-    let Some((program, args)) = run.argv.split_first() else {
-        return failed("empty command", 126);
-    };
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(if run.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(env) = run.env {
-        cmd.env_clear().envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return failed(format!("{} is not installed or not on PATH", run.label), 127);
-        }
-        Err(e) => return failed(format!("could not run {}: {e}", run.label), 126),
-    };
-    let writer = match (run.stdin, child.stdin.take()) {
-        (Some(data), Some(mut pipe)) => {
-            let data = data.to_vec();
-            Some(std::thread::spawn(move || {
-                let _ = pipe.write_all(&data);
-            }))
-        }
-        _ => None,
-    };
-    let readers: Vec<_> = [
-        child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>),
-        child.stderr.take().map(|e| Box::new(e) as Box<dyn Read + Send>),
-    ]
-    .into_iter()
-    .map(|pipe| {
-        std::thread::spawn(move || {
-            let mut out = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut out);
-            }
-            out
-        })
-    })
-    .collect();
-    let deadline = Instant::now() + run.timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    if let Some(w) = writer {
-        let _ = w.join();
-    }
-    let mut output = Vec::new();
-    for reader in readers {
-        output.extend(reader.join().unwrap_or_default());
-    }
-    let Some(status) = status else {
-        let mut result =
-            failed(format!("{} command timed out after {}s", run.label, run.timeout.as_secs()), 124);
-        result.timed_out = true;
-        return result;
-    };
-    ExecResult {
-        output: String::from_utf8_lossy(&output).into_owned(),
-        exit_code: crate::env::exit_code_of(status),
-        timed_out: false,
-        interrupted: false,
-        truncated: false,
+    match run_apart(run) {
+        Ok((code, stdout, stderr)) => result(String::from_utf8_lossy(&[stdout, stderr].concat()), code),
+        Err(result) => result,
     }
 }
 
-pub fn failed(output: impl Into<String>, exit_code: i32) -> ExecResult {
+/// [`run_blocking`] with the exit code, stdout and stderr each by itself; `Err` when the client
+/// could not run, ran out of time or was stopped.
+pub fn run_apart(run: ClientRun<'_>) -> Result<(i32, Vec<u8>, Vec<u8>), ExecResult> {
+    let Some((program, args)) = run.argv.split_first() else {
+        return Err(result("empty command", 126));
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if let Some(env) = run.env {
+        cmd.env_clear().envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
+    let done = match process::run_until(&mut cmd, run.stdin.map(<[u8]>::to_vec), run.timeout, run.stop) {
+        Ok(done) => done,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(result(format!("{} is not installed or not on PATH", run.label), 127));
+        }
+        Err(e) => return Err(result(format!("could not run {}: {e}", run.label), 126)),
+    };
+    match done.status {
+        Some(status) => Ok((crate::env::exit_code_of(status), done.stdout, done.stderr)),
+        None if run.stop.is_cancelled() => Err(interrupted()),
+        None => {
+            let message = format!("{} command timed out after {}s", run.label, run.timeout.as_secs());
+            Err(ExecResult { timed_out: true, ..result(message, 124) })
+        }
+    }
+}
+
+/// The result of a command that was stopped before it could start.
+pub fn interrupted() -> ExecResult {
+    ExecResult { interrupted: true, ..result("[command interrupted]", 130) }
+}
+
+pub fn result(output: impl Into<String>, exit_code: i32) -> ExecResult {
     ExecResult { output: output.into(), exit_code, timed_out: false, interrupted: false, truncated: false }
 }
 
@@ -141,8 +107,8 @@ pub fn spawn(
     cmd.args(args)
         .stdin(if with_stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(false);
+        .stderr(Stdio::piped());
+    process::own_group(cmd.as_std_mut());
     if let Some(env) = env {
         cmd.env_clear().envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     }

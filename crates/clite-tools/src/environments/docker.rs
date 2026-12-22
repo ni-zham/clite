@@ -22,10 +22,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use clite_core::{Config, ToolContext};
+use clite_core::{CancellationToken, Config, ToolContext};
 
 use super::client::{self, ClientRun};
-use crate::env::ExecResult;
+use crate::env::{ExecResult, Stop};
 use crate::gate::file_safety::{Scope, expand_user, lexical, resolve};
 
 const CREDENTIAL_DIRS: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config/gcloud", ".azure"];
@@ -35,6 +35,8 @@ const SYSTEM_DIRS: &[&str] = &[
 ];
 const CLIENT_ENV: &[&str] =
     &["DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"];
+/// How long the start of a container may take: the first one of an image also downloads it.
+const START_LIMIT: Duration = Duration::from_secs(600);
 
 /// `terminal.docker.*`, read when the environment is created.
 #[derive(Debug, Clone, Default)]
@@ -148,6 +150,17 @@ pub fn client_env() -> Vec<(String, String)> {
     env
 }
 
+/// Whether an environment's container runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Container {
+    #[default]
+    NotStarted,
+    Running,
+    /// The session is over: a call that is still under way must not start another one, which
+    /// nobody would remove.
+    Released,
+}
+
 /// Run commands inside a container; the workspace is bind-mounted at the same path.
 #[derive(Debug, Clone)]
 pub struct DockerEnvironment {
@@ -158,7 +171,7 @@ pub struct DockerEnvironment {
     timeout: u64,
     name: String,
     protected: Protected,
-    container: Arc<Mutex<Option<String>>>,
+    container: Arc<Mutex<Container>>,
 }
 
 impl DockerEnvironment {
@@ -178,7 +191,7 @@ impl DockerEnvironment {
             timeout,
             name: format!("clite-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
             protected,
-            container: Arc::new(Mutex::new(None)),
+            container: Arc::default(),
         }
     }
 
@@ -197,7 +210,7 @@ impl DockerEnvironment {
 
     /// Whether the container has been started.
     pub fn running(&self) -> bool {
-        self.container.lock().unwrap().is_some()
+        *self.container.lock().unwrap() == Container::Running
     }
 
     /// Paths inside the container that are also host paths: the workspace, and each extra
@@ -332,25 +345,97 @@ impl DockerEnvironment {
     }
 
     /// Start the container once (blocking); later calls return its name.
-    pub fn ensure_container(&self) -> Result<String, String> {
+    pub fn ensure_container(&self, stop: &CancellationToken) -> Result<String, String> {
         let mut container = self.container.lock().unwrap();
-        if let Some(name) = container.as_ref() {
-            return Ok(name.clone());
+        match *container {
+            Container::Running => return Ok(self.name.clone()),
+            Container::Released => return Err("the session's container was already released".into()),
+            Container::NotStarted => {}
         }
         let argv = self.run_argv()?;
-        let result = self.run_docker(&argv, Duration::from_secs(60));
+        let result = self.run_docker(&argv, START_LIMIT, stop);
         if result.exit_code != 0 {
+            // Docker can have made it all the same, and its name would be taken from then on.
+            if result.exit_code != 127 {
+                self.remove_container();
+            }
             return Err(format!("could not start Docker container: {}", result.output.trim()));
         }
         // Addressed by the name chosen here, not by parsing run's output: a first pull
         // interleaves progress lines with the id.
-        *container = Some(self.name.clone());
+        *container = Container::Running;
         Ok(self.name.clone())
     }
 
-    fn run_docker(&self, argv: &[String], timeout: Duration) -> ExecResult {
+    /// Run `command` in `workdir` in the container and wait for it. A container that is gone
+    /// (removed by hand, or Docker was restarted) is started again, and the command, which
+    /// cannot have run, with it.
+    pub async fn execute(
+        &self,
+        command: &str,
+        workdir: &str,
+        timeout: u64,
+        stdin: Option<String>,
+        max_output_chars: usize,
+        cancel: &CancellationToken,
+    ) -> ExecResult {
+        let mut again = false;
+        loop {
+            let (me, stop) = (self.clone(), cancel.clone());
+            let container = match tokio::task::spawn_blocking(move || me.ensure_container(&stop)).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(_)) if cancel.is_cancelled() => return client::interrupted(),
+                Ok(Err(message)) => return client::result(message, 126),
+                Err(e) => return client::result(format!("could not run docker exec: {e}"), 126),
+            };
+            let argv = self.exec_argv(&container, workdir, command);
+            let env = client_env();
+            let child = match client::spawn(&argv, Some(&env), stdin.is_some()) {
+                Ok(c) => c,
+                Err(e) => return client::result(format!("could not run docker exec: {e}"), 126),
+            };
+            // Killing the client stops the wait; the container keeps its state and is
+            // removed when the session closes.
+            let result =
+                crate::env::capture(child, stdin.clone(), timeout, max_output_chars, cancel, Stop::Client)
+                    .await;
+            if again || result.exit_code == 0 || !says_it_is_gone(&result.output) {
+                return result;
+            }
+            let me = self.clone();
+            if !tokio::task::spawn_blocking(move || me.forget_a_lost_container()).await.unwrap_or(false) {
+                return result;
+            }
+            again = true;
+        }
+    }
+
+    /// Whether the container does not run any more; it is cleared away then, so that the next
+    /// command gets a new one (blocking).
+    fn forget_a_lost_container(&self) -> bool {
+        let mut container = self.container.lock().unwrap();
+        if *container != Container::Running {
+            return *container == Container::NotStarted;
+        }
+        let argv = [self.settings.binary.as_str(), "inspect", "-f", "{{.State.Running}}", &self.name];
+        let state =
+            self.run_docker(&argv.map(String::from), Duration::from_secs(30), &CancellationToken::new());
+        if state.exit_code == 0 && state.output.trim() == "true" {
+            return false;
+        }
+        self.remove_container();
+        *container = Container::NotStarted;
+        true
+    }
+
+    fn run_docker(&self, argv: &[String], timeout: Duration, stop: &CancellationToken) -> ExecResult {
         let env = client_env();
-        client::run_blocking(ClientRun { label: "docker", argv, env: Some(&env), stdin: None, timeout })
+        client::run_blocking(ClientRun { label: "docker", argv, env: Some(&env), stdin: None, timeout, stop })
+    }
+
+    fn remove_container(&self) {
+        let argv = [self.settings.binary.as_str(), "rm", "-f", &self.name].map(String::from);
+        self.run_docker(&argv, Duration::from_secs(30), &CancellationToken::new());
     }
 
     /// `docker exec` running `command` in `workdir`.
@@ -360,13 +445,18 @@ impl DockerEnvironment {
             .to_vec()
     }
 
-    /// Stop and remove the container unless `keep_container` is set (blocking).
+    /// Stop and remove the container unless `keep_container` is set (blocking). No other is
+    /// started after this.
     pub fn cleanup(&self) {
-        let Some(container) = self.container.lock().unwrap().take() else { return };
-        if self.settings.keep_container {
-            return;
+        let mut container = self.container.lock().unwrap();
+        let ran = std::mem::replace(&mut *container, Container::Released) == Container::Running;
+        if ran && !self.settings.keep_container {
+            self.remove_container();
         }
-        let argv = [self.settings.binary.clone(), "rm".into(), "-f".into(), container];
-        self.run_docker(&argv, Duration::from_secs(30));
     }
+}
+
+/// What `docker exec` prints when the container is not there to run anything.
+fn says_it_is_gone(output: &str) -> bool {
+    output.contains("No such container") || output.contains("is not running")
 }

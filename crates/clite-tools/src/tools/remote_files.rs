@@ -1,11 +1,9 @@
-//! The file tools over an SSH environment (the remote half of `builtin/file_tools.py`, where
-//! every read and write goes through the session's environment).
+//! `read_file` and `search_files` over an SSH environment (the remote half of
+//! `builtin/file_tools.py`); what changes files there is `crate::edits`, as on this machine.
 //!
-//! The tools decide what to read and write, validate it and pass it through the same gate as
-//! on this machine; the environment only transports the bytes. `search_files` runs as one
-//! remote program when the host has `python3`, and walks file by file otherwise. Changes are
-//! checkpointed like local ones: the previous bytes are read over the connection first, and
-//! `/rollback` puts them back on the host.
+//! The tools decide what to read and pass it through the same gate as on this machine; the
+//! environment only transports the bytes. `search_files` runs as one remote program when the
+//! host has `python3`, and walks file by file otherwise.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -18,14 +16,13 @@ use serde_json::{Value, json};
 
 use crate::environments::ssh::{SearchRequest, SshEnvironment, posix_join, posix_parent};
 use crate::environments::{FileAccess, Remote};
-use crate::patching::{PatchHunk, apply_replacement, find_tolerant_match};
-use crate::tools::file::{DIFF_MAX_CHARS, MAX_LINE_CHARS, MAX_READ_BYTES, render_read, replace_text};
+use crate::guard;
+use crate::tools::file::{MAX_LINE_CHARS, MAX_READ_BYTES, render_read};
 use crate::tools::search::{
     LINE_CHECK_INTERVAL, MAX_SEARCH_FILE_BYTES, SEARCH_DEADLINE_SECS, SEARCH_MAX_FILES, SKIP_DIRS,
     WALK_MAX_DEPTH, name_matcher,
 };
 use crate::util::{self, arg_bool, arg_int, arg_nonempty, error, error_with};
-use crate::{checkpoints, guard};
 
 /// `Ok(Some(env))` when the task's files live over SSH, `Ok(None)` when they are on this host.
 pub(crate) fn ssh_files(ctx: &ToolContext) -> Result<Option<Arc<Remote>>, String> {
@@ -35,7 +32,7 @@ pub(crate) fn ssh_files(ctx: &ToolContext) -> Result<Option<Arc<Remote>>, String
     }
 }
 
-fn ssh(env: &Remote) -> &SshEnvironment {
+pub(crate) fn ssh(env: &Remote) -> &SshEnvironment {
     env.as_ssh().expect("an SSH environment")
 }
 
@@ -58,7 +55,10 @@ async fn similar_names(env: &SshEnvironment, path: &str) -> Vec<String> {
 pub(crate) async fn read_file(env: &Remote, raw: &str, args: &Value, ctx: &ToolContext) -> String {
     let env = ssh(env);
     let path = env.resolve_path(raw);
-    let info = env.stat(&path).await;
+    let info = match env.stat(&path).await {
+        Ok(info) => info,
+        Err(e) => return error(format!("could not read {path}: {e}")),
+    };
     if !info.exists {
         return error_with(
             format!("File not found: {path}"),
@@ -79,7 +79,7 @@ pub(crate) async fn read_file(env: &Remote, raw: &str, args: &Value, ctx: &ToolC
     };
     let offset = offset.unwrap_or(1).max(1) as usize;
     let limit = limit.unwrap_or(crate::tools::file::DEFAULT_READ_LIMIT).max(1) as usize;
-    let read = match env.read_file(&path, Some(MAX_READ_BYTES)).await {
+    let read = match env.read_file(&path, MAX_READ_BYTES).await {
         Ok(r) => r,
         Err(e) => return error(format!("could not read {path}: {e}")),
     };
@@ -92,190 +92,6 @@ pub(crate) async fn read_file(env: &Remote, raw: &str, args: &Value, ctx: &ToolC
     render_read(&path, &read.content, offset, limit, ctx)
 }
 
-// ── write_file ───────────────────────────────────────────────────────────────────────────
-
-pub(crate) async fn write_file(env: &Remote, raw: &str, content: &str, ctx: &ToolContext) -> String {
-    let env = ssh(env);
-    let path = env.resolve_path(raw);
-    let decision = guard::check_file_write(Path::new(&path), ctx).await;
-    if !decision.approved {
-        return error(guard::refusal("write", Path::new(&path), &decision.reason));
-    }
-    let before = checkpoints::capture_remote(env, &path).await;
-    let existed = before.existed;
-    if let Err(e) = env.write_file(&path, content).await {
-        return error(format!("could not write {path}: {e}"));
-    }
-    let checkpointed = checkpoints::record(ctx, before, false);
-    json!({"path": path, "bytes_written": content.len(), "created": !existed, "checkpointed": checkpointed})
-        .to_string()
-}
-
-// ── patch ────────────────────────────────────────────────────────────────────────────────
-
-pub(crate) async fn replace(
-    env: &Remote,
-    raw: &str,
-    old: &str,
-    new: &str,
-    replace_all: bool,
-    ctx: &ToolContext,
-) -> String {
-    let env = ssh(env);
-    let path = env.resolve_path(raw);
-    let decision = guard::check_file_write(Path::new(&path), ctx).await;
-    if !decision.approved {
-        return error(guard::refusal("edit", Path::new(&path), &decision.reason));
-    }
-    if !env.stat(&path).await.is_file {
-        return error(format!("File not found: {path}"));
-    }
-    let content = match env.read_file(&path, None).await {
-        Ok(r) => r.content,
-        Err(e) => return error(format!("could not read {path}: {e}")),
-    };
-    let (updated, replaced, level) = match replace_text(&content, old, new, replace_all, &path) {
-        Ok(v) => v,
-        Err(message) => return message,
-    };
-    let before = checkpoints::capture_remote(env, &path).await;
-    if let Err(e) = env.write_file(&path, &updated).await {
-        return error(format!("could not write {path}: {e}"));
-    }
-    checkpoints::record(ctx, before, false);
-    let diff = util::unified_diff(&content, &updated, &file_name(&path));
-    json!({
-        "path": path,
-        "replacements": replaced,
-        "match_level": level,
-        "diff": guard::redact(util::take_chars(&diff, DIFF_MAX_CHARS)),
-    })
-    .to_string()
-}
-
-struct Applied {
-    path: String,
-    created: bool,
-    before: Option<String>,
-    diff: String,
-}
-
-async fn apply_hunk(env: &SshEnvironment, hunk: &PatchHunk, path: &str) -> Result<Option<Applied>, String> {
-    let existed = env.stat(path).await.is_file;
-    let before = if existed {
-        Some(env.read_file(path, None).await.map_err(|e| format!("could not read {path}: {e}"))?.content)
-    } else {
-        None
-    };
-    let name = file_name(path);
-    match hunk.op.as_str() {
-        "add" => {
-            let mut content = hunk.added.join("\n");
-            if !content.is_empty() && !content.ends_with('\n') {
-                content.push('\n');
-            }
-            env.write_file(path, &content).await.map_err(|e| format!("could not write {path}: {e}"))?;
-            Ok(Some(Applied {
-                path: path.to_string(),
-                created: !existed,
-                diff: util::unified_diff("", &content, &name),
-                before,
-            }))
-        }
-        "delete" => {
-            if !existed {
-                return Ok(None);
-            }
-            env.remove_file(path).await?;
-            let diff = util::unified_diff(before.as_deref().unwrap_or(""), "", &name);
-            Ok(Some(Applied { path: path.to_string(), created: false, before, diff }))
-        }
-        _ => {
-            let Some(content) = before.clone() else { return Err(format!("file not found: {path}")) };
-            if hunk.removed.is_empty() {
-                return Err(format!(
-                    "update hunk for {path} has no removed lines; use *** Add File to create content"
-                ));
-            }
-            let old = format!("{}\n", hunk.removed.join("\n"));
-            let new =
-                if hunk.added.is_empty() { String::new() } else { format!("{}\n", hunk.added.join("\n")) };
-            let m = find_tolerant_match(&content, &old);
-            let Some(span) = m.span.filter(|_| m.found) else {
-                let reason =
-                    if m.matches == 0 { "not found".to_string() } else { format!("{} matches", m.matches) };
-                return Err(format!("old_string {reason} in {path}"));
-            };
-            let updated = apply_replacement(&content, span, &new);
-            env.write_file(path, &updated).await.map_err(|e| format!("could not write {path}: {e}"))?;
-            Ok(Some(Applied {
-                path: path.to_string(),
-                created: false,
-                diff: util::unified_diff(&content, &updated, &name),
-                before,
-            }))
-        }
-    }
-}
-
-/// Apply a parsed V4A patch on the remote host: every path is gated before any write, and a
-/// failure after writes began restores what was written.
-pub(crate) async fn apply_patch(env: &Remote, hunks: &[PatchHunk], ctx: &ToolContext) -> String {
-    let env = ssh(env);
-    let mut planned = Vec::new();
-    for hunk in hunks {
-        let path = env.resolve_path(&hunk.path);
-        let decision = guard::check_file_write(Path::new(&path), ctx).await;
-        if !decision.approved {
-            return error_with(
-                guard::refusal("write", Path::new(&path), &decision.reason),
-                json!({"denied_path": path}),
-            );
-        }
-        planned.push((hunk, path));
-    }
-    // The state before the patch, for /rollback (recorded only once the whole patch applied).
-    let mut captured = Vec::new();
-    for (_, path) in &planned {
-        captured.push(checkpoints::capture_remote(env, path).await);
-    }
-    let mut applied: Vec<Applied> = Vec::new();
-    for (hunk, path) in planned {
-        match apply_hunk(env, hunk, &path).await {
-            Ok(Some(entry)) => applied.push(entry),
-            Ok(None) => {}
-            Err(message) => {
-                for entry in applied.iter().rev() {
-                    let _ = match &entry.before {
-                        None => env.remove_file(&entry.path).await,
-                        Some(before) => env.write_file(&entry.path, before).await,
-                    };
-                }
-                return error_with(message, json!({"rolled_back": true}));
-            }
-        }
-    }
-    for before in captured {
-        let path = before.path.to_string_lossy().into_owned();
-        if applied.iter().any(|e| e.path == path) {
-            let deleted = !env.stat(&path).await.exists;
-            checkpoints::record(ctx, before, deleted);
-        }
-    }
-    let files: Vec<Value> = applied
-        .iter()
-        .map(|e| {
-            json!({
-                "path": e.path,
-                "created": e.created,
-                "diff": guard::redact(util::take_chars(&e.diff, DIFF_MAX_CHARS)),
-            })
-        })
-        .collect();
-    let count = files.len();
-    json!({"files": files, "count": count}).to_string()
-}
-
 // ── search_files ─────────────────────────────────────────────────────────────────────────
 
 fn sorted_skip_dirs() -> Vec<String> {
@@ -286,8 +102,8 @@ fn sorted_skip_dirs() -> Vec<String> {
 
 /// The walk of the remote tree, file by file (when the host cannot run the search itself):
 /// a directory's files by name, then its subdirectories.
-async fn walk(env: &SshEnvironment, root: &str, deadline: Instant) -> Vec<String> {
-    if env.stat(root).await.is_file {
+async fn walk(env: &SshEnvironment, root: &str, is_file: bool, deadline: Instant) -> Vec<String> {
+    if is_file {
         return vec![root.to_string()];
     }
     let mut files = Vec::new();
@@ -316,13 +132,9 @@ async fn walk(env: &SshEnvironment, root: &str, deadline: Instant) -> Vec<String
 }
 
 async fn searchable_text(env: &SshEnvironment, path: &str, ctx: &ToolContext) -> Option<String> {
-    if env.stat(path).await.size > MAX_SEARCH_FILE_BYTES
-        || guard::check_file_read(Path::new(path), ctx).is_err()
-    {
-        return None;
-    }
-    let read = env.read_file(path, Some(MAX_SEARCH_FILE_BYTES + 1)).await.ok()?;
-    (!read.binary).then_some(read.content)
+    guard::check_file_read(Path::new(path), ctx).ok()?;
+    let read = env.read_file(path, MAX_SEARCH_FILE_BYTES).await.ok()?;
+    (!read.binary && read.size <= MAX_SEARCH_FILE_BYTES).then_some(read.content)
 }
 
 pub(crate) async fn search(
@@ -334,10 +146,11 @@ pub(crate) async fn search(
 ) -> String {
     let env = ssh(env);
     let root = env.resolve_path(&arg_nonempty(args, "path").unwrap_or_else(|| ".".into()));
-    let info = env.stat(&root).await;
-    if !info.exists {
-        return error(format!("Path not found: {root}"));
-    }
+    let info = match env.stat(&root).await {
+        Ok(info) if !info.exists => return error(format!("Path not found: {root}")),
+        Ok(info) => info,
+        Err(e) => return error(format!("could not search {root}: {e}")),
+    };
     let limit = match arg_int(args, "limit") {
         Ok(v) => v.unwrap_or(50).clamp(1, 500) as usize,
         Err(()) => return error("limit must be an integer"),
@@ -372,7 +185,7 @@ pub(crate) async fn search(
             None => {
                 let matches = name_matcher(pattern);
                 let mut out = Vec::new();
-                for path in walk(env, &root, deadline).await {
+                for path in walk(env, &root, info.is_file, deadline).await {
                     let shown = display(&path);
                     if matches(&file_name(&path)) || matches(&shown) {
                         out.push(shown);
@@ -415,7 +228,7 @@ pub(crate) async fn search(
         }
         None => {
             let glob = file_glob.as_deref().map(name_matcher);
-            'files: for path in walk(env, &root, deadline).await {
+            'files: for path in walk(env, &root, info.is_file, deadline).await {
                 if ctx.cancel.is_cancelled() || Instant::now() > deadline {
                     break;
                 }

@@ -7,13 +7,15 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
+use clite_core::process::{EndGroup, kill_group, own_group};
 use clite_core::{Tool, ToolContext};
 use once_cell::sync::Lazy;
 use serde_json::{Map, Value, json};
+use tokio::sync::oneshot;
 
 use crate::env;
 use crate::guard;
@@ -22,12 +24,25 @@ use crate::util::{arg_int, arg_str, error};
 
 const BUFFER_CHARS: usize = 200_000;
 const MAX_PROCESSES: usize = 32;
+/// Processes that have ended and are still remembered, with what they printed.
+const MAX_ENDED: usize = 32;
+/// How long a process that was asked to end, or was ended, gets for it.
+const KILL_GRACE: Duration = Duration::from_secs(2);
+/// How long after a process ended its last output is waited for: only something it left running
+/// still holds it open by then.
+const LAST_OUTPUT: Duration = Duration::from_secs(2);
+/// How long 'write' waits for the process to take its input.
+const WRITE_LIMIT: Duration = Duration::from_secs(5);
 
+#[derive(Default)]
 struct Buffer {
     text: String,
     chars: usize,
     dropped: usize,
 }
+
+/// Text on its way into a process, and who waits to hear that it arrived.
+type Typed = (Vec<u8>, oneshot::Sender<std::io::Result<()>>);
 
 /// One background process.
 pub struct ManagedProcess {
@@ -38,21 +53,28 @@ pub struct ManagedProcess {
     pid: u32,
     started_at: SystemTime,
     child: Mutex<Child>,
-    stdin: Mutex<Option<ChildStdin>>,
-    exit: Mutex<Option<i32>>,
+    /// Handed over in order by a thread of its own: a process that does not read its input would
+    /// hold up whoever writes to it.
+    input: mpsc::Sender<Typed>,
+    /// How it ended, and when that was seen.
+    exit: Mutex<Option<(i32, Instant)>>,
     buffer: Mutex<Buffer>,
     drained: AtomicBool,
 }
 
 impl ManagedProcess {
-    pub fn exit_code(&self) -> Option<i32> {
+    fn exit(&self) -> Option<(i32, Instant)> {
         let mut exit = self.exit.lock().unwrap();
         if exit.is_none()
             && let Ok(Some(status)) = self.child.lock().unwrap().try_wait()
         {
-            *exit = Some(env::exit_code_of(status));
+            *exit = Some((env::exit_code_of(status), Instant::now()));
         }
         *exit
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        self.exit().map(|(code, _)| code)
     }
 
     pub fn status(&self) -> &'static str {
@@ -99,29 +121,45 @@ impl ManagedProcess {
         m
     }
 
+    /// Ended, and everything it printed is in.
     fn finished(&self) -> bool {
-        self.exit_code().is_some() && self.drained.load(Ordering::SeqCst)
+        self.exit()
+            .is_some_and(|(_, seen)| self.drained.load(Ordering::SeqCst) || seen.elapsed() >= LAST_OUTPUT)
     }
 
-    /// Stop the process group: SIGTERM, then SIGKILL after two seconds.
-    pub fn kill(&self) {
-        env::kill_group(self.pid, false);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while self.exit_code().is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+    /// Whether there is anything left to stop: the process, or something it started that still
+    /// holds its output. A process long gone is left alone, since its number can be another
+    /// program's by now.
+    fn stoppable(&self) -> bool {
+        self.exit_code().is_none() || !self.drained.load(Ordering::SeqCst)
+    }
+
+    /// Stop the process and everything it started: SIGTERM, then SIGKILL after two seconds.
+    pub fn kill(self: &Arc<Self>) {
+        end(std::slice::from_ref(self));
+    }
+}
+
+/// Stop `processes`, all at the same time.
+fn end(processes: &[Arc<ManagedProcess>]) {
+    let left: Vec<_> = processes.iter().filter(|p| p.stoppable()).collect();
+    for force in [false, true] {
+        // The second time also after a leader that did as asked: it can end before a child that
+        // did not.
+        for p in &left {
+            kill_group(p.pid, force);
         }
-        if self.exit_code().is_none() {
-            env::kill_group(self.pid, true);
-            let _ = self.child.lock().unwrap().kill();
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while self.exit_code().is_none() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+        let deadline = Instant::now() + KILL_GRACE;
+        while left.iter().any(|p| p.exit_code().is_none()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }
 
 static REGISTRY: Lazy<Mutex<HashMap<String, Arc<ManagedProcess>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+/// Held from counting the running processes to entering a new one: two starts at once would
+/// both see room for the last.
+static STARTING: Mutex<()> = Mutex::new(());
 
 /// Incremental UTF-8 decoding with `\r\n`/`\r` turned into `\n`.
 fn decode_chunk(pending: &mut Vec<u8>, data: &[u8], last_cr: &mut bool) -> String {
@@ -164,13 +202,8 @@ fn decode_chunk(pending: &mut Vec<u8>, data: &[u8], last_cr: &mut bool) -> Strin
 
 /// Start `command` in the background for task `task_id`; returns its process id.
 pub fn spawn(command: &str, cwd: &Path, task_id: &str, ctx: &ToolContext) -> Result<String, String> {
-    {
-        let reg = REGISTRY.lock().unwrap();
-        let running = reg.values().filter(|p| p.exit_code().is_none()).count();
-        if running >= MAX_PROCESSES {
-            return Err(format!("too many background processes ({MAX_PROCESSES}); kill one first"));
-        }
-    }
+    let _starting = STARTING.lock().unwrap_or_else(|p| p.into_inner());
+    room_for_one()?;
     if !cwd.is_dir() {
         return Err(format!("working directory does not exist: {}", cwd.display()));
     }
@@ -189,23 +222,24 @@ pub fn spawn(command: &str, cwd: &Path, task_id: &str, ctx: &ToolContext) -> Res
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     own_group(&mut cmd);
-    let child = cmd.spawn().map_err(|e| e.to_string())?;
-    register(child, command, &cwd.to_string_lossy(), task_id)
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let output = child.stdout.take().ok_or("no output pipe")?;
+    register(child, Box::new(output), command, &cwd.to_string_lossy(), task_id)
 }
 
-/// Start the command in a process group of its own, so it can be stopped as a whole and does
-/// not get the terminal's interrupt.
-fn own_group(cmd: &mut Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+/// Refuse another process when too many run, and forget the ones that ended longest ago.
+fn room_for_one() -> Result<(), String> {
+    let mut registry = REGISTRY.lock().unwrap();
+    let mut ended: Vec<(Instant, String)> =
+        registry.values().filter_map(|p| p.exit().map(|(_, seen)| (seen, p.id.clone()))).collect();
+    if registry.len() - ended.len() >= MAX_PROCESSES {
+        return Err(format!("too many background processes ({MAX_PROCESSES}); kill one first"));
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(clite_core::process::CREATE_NEW_PROCESS_GROUP);
+    ended.sort();
+    for (_, id) in ended.iter().rev().skip(MAX_ENDED) {
+        registry.remove(id);
     }
+    Ok(())
 }
 
 /// [`spawn`] under cmd.exe: the command goes on the command line as is (cmd.exe does not
@@ -235,7 +269,7 @@ fn spawn_cmd(
     drop(cmd);
     let mut child = child?;
     child.stdout = None;
-    register_with_output(child, Box::new(reader), command, &cwd.to_string_lossy(), task_id)
+    register(child, Box::new(reader), command, &cwd.to_string_lossy(), task_id)
 }
 
 /// Start a client (`docker exec`, `ssh`) that runs `command` elsewhere in the background
@@ -248,13 +282,8 @@ pub fn spawn_client(
     cwd: &str,
     task_id: &str,
 ) -> Result<String, String> {
-    {
-        let reg = REGISTRY.lock().unwrap();
-        let running = reg.values().filter(|p| p.exit_code().is_none()).count();
-        if running >= MAX_PROCESSES {
-            return Err(format!("too many background processes ({MAX_PROCESSES}); kill one first"));
-        }
-    }
+    let _starting = STARTING.lock().unwrap_or_else(|p| p.into_inner());
+    room_for_one()?;
     let (program, args) = argv.split_first().ok_or("empty command")?;
     // stdout and stderr share one pipe, as a shell's `2>&1` would.
     let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
@@ -270,68 +299,80 @@ pub fn spawn_client(
     drop(cmd);
     let mut child = child?;
     child.stdout = None;
-    register_with_output(child, Box::new(reader), command, cwd, task_id)
+    register(child, Box::new(reader), command, cwd, task_id)
 }
 
-fn register(mut child: Child, command: &str, cwd: &str, task_id: &str) -> Result<String, String> {
-    let stdout = child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>);
-    match stdout {
-        Some(out) => register_with_output(child, out, command, cwd, task_id),
-        None => Err("no output pipe".into()),
-    }
-}
-
-fn register_with_output(
+/// Enter a started process and read its output from now on. The caller holds [`STARTING`].
+fn register(
     mut child: Child,
-    stdout: Box<dyn Read + Send>,
+    mut output: Box<dyn Read + Send>,
     command: &str,
     cwd: &str,
     task_id: &str,
 ) -> Result<String, String> {
-    let stdout = Some(stdout);
+    let pid = child.id();
+    // Until it is in the registry, nobody else could stop it.
+    let mut group = EndGroup::new(pid);
+    let id = format!("proc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let (input, typed) = mpsc::channel();
     let stdin = child.stdin.take();
     let managed = Arc::new(ManagedProcess {
-        id: format!("proc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+        id: id.clone(),
         command: command.to_string(),
         cwd: cwd.to_string(),
         task_id: task_id.to_string(),
-        pid: child.id(),
+        pid,
         started_at: SystemTime::now(),
         child: Mutex::new(child),
-        stdin: Mutex::new(stdin),
+        input,
         exit: Mutex::new(None),
-        buffer: Mutex::new(Buffer { text: String::new(), chars: 0, dropped: 0 }),
+        buffer: Mutex::default(),
         drained: AtomicBool::new(false),
     });
+    let thread = |job: Box<dyn FnOnce() + Send>| {
+        std::thread::Builder::new().name(format!("clite-{id}")).spawn(job).map_err(|e| e.to_string())
+    };
+    if let Some(stdin) = stdin {
+        thread(Box::new(move || type_into(stdin, typed)))?;
+    }
     let pump = managed.clone();
-    std::thread::Builder::new()
-        .name(format!("clite-{}", managed.id))
-        .spawn(move || {
-            if let Some(mut out) = stdout {
-                let mut buf = vec![0u8; 8192];
-                let mut pending = Vec::new();
-                let mut last_cr = false;
-                loop {
-                    match out.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let text = decode_chunk(&mut pending, &buf[..n], &mut last_cr);
-                            if !text.is_empty() {
-                                pump.append(&text);
-                            }
-                        }
+    thread(Box::new(move || {
+        let mut buf = vec![0u8; 8192];
+        let mut pending = Vec::new();
+        let mut last_cr = false;
+        loop {
+            match output.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let text = decode_chunk(&mut pending, &buf[..n], &mut last_cr);
+                    if !text.is_empty() {
+                        pump.append(&text);
                     }
                 }
-                if !pending.is_empty() {
-                    pump.append(&String::from_utf8_lossy(&pending));
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
             }
-            pump.drained.store(true, Ordering::SeqCst);
-        })
-        .map_err(|e| e.to_string())?;
-    let id = managed.id.clone();
+        }
+        if !pending.is_empty() {
+            pump.append(&String::from_utf8_lossy(&pending));
+        }
+        pump.drained.store(true, Ordering::SeqCst);
+    }))?;
     REGISTRY.lock().unwrap().insert(id.clone(), managed);
+    group.let_go();
     Ok(id)
+}
+
+/// Write what is typed into a process, until it is forgotten or takes no more.
+fn type_into(mut stdin: ChildStdin, typed: mpsc::Receiver<Typed>) {
+    for (text, done) in typed {
+        let written = stdin.write_all(&text).and_then(|()| stdin.flush());
+        let failed = written.is_err();
+        let _ = done.send(written);
+        if failed {
+            return;
+        }
+    }
 }
 
 pub fn get(process_id: &str) -> Option<Arc<ManagedProcess>> {
@@ -351,19 +392,19 @@ pub fn list(task_id: Option<&str>) -> Vec<Arc<ManagedProcess>> {
     v
 }
 
-/// Kill every running process of `task_id` (all when `None`); returns how many.
-pub fn kill_all(task_id: Option<&str>) -> usize {
-    let victims: Vec<_> = list(task_id).into_iter().filter(|p| p.exit_code().is_none()).collect();
-    for p in &victims {
-        p.kill();
-    }
-    victims.len()
+/// Stop and forget every background process of `task_id`.
+pub fn end_all(task_id: &str) {
+    forget(|p| p.task_id == task_id);
 }
 
-/// Kill and forget every background process (at shutdown).
+/// Stop and forget every background process (at shutdown).
 pub fn clear() {
-    kill_all(None);
-    REGISTRY.lock().unwrap().clear();
+    forget(|_| true);
+}
+
+fn forget(which: impl Fn(&ManagedProcess) -> bool) {
+    let gone: Vec<_> = REGISTRY.lock().unwrap().extract_if(|_, p| which(p)).map(|(_, p)| p).collect();
+    end(&gone);
 }
 
 pub struct ProcessTool;
@@ -445,19 +486,26 @@ impl Tool for ProcessTool {
                 Value::Object(managed.summary()).to_string()
             }
             Some("write") => {
-                if managed.exit_code().is_some() {
+                let data = arg_str(&args, "data").unwrap_or_default().into_bytes();
+                let (done, written) = oneshot::channel();
+                if managed.exit_code().is_some() || managed.input.send((data, done)).is_err() {
                     return error("The process has exited; nothing to write to.");
                 }
-                let data = arg_str(&args, "data").unwrap_or_default();
-                let mut stdin = managed.stdin.lock().unwrap();
-                let Some(pipe) = stdin.as_mut() else {
-                    return error("The process has exited; nothing to write to.");
-                };
-                if let Err(e) = pipe.write_all(data.as_bytes()).and_then(|_| pipe.flush()) {
-                    return error(format!("write failed: {e}"));
+                tokio::select! {
+                    written = written => match written {
+                        Ok(Ok(())) => with(managed.summary(), json!({"written": true})),
+                        Ok(Err(e)) => error(format!("write failed: {e}")),
+                        Err(_) => error("The process has exited; nothing to write to."),
+                    },
+                    _ = tokio::time::sleep(WRITE_LIMIT) => with(
+                        managed.summary(),
+                        json!({
+                            "written": false,
+                            "note": "The process is not reading its input. The text is kept and goes in when it does.",
+                        }),
+                    ),
+                    _ = ctx.cancel.cancelled() => error("interrupted"),
                 }
-                drop(stdin);
-                with(managed.summary(), json!({"written": true}))
             }
             other => error(format!(
                 "Unknown action {}. Use list, poll, log, wait, kill or write.",

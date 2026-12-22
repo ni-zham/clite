@@ -105,6 +105,39 @@ async fn long_output_keeps_head_and_tail() {
     assert!(s(&r["output"]).contains("truncated"), "{r}");
 }
 
+/// A program a command leaves running keeps its output: it is not ended by its next word.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn what_a_command_leaves_running_goes_on() {
+    let d = tmp();
+    let ctx = ctx_in(d.path());
+    let done = d.path().join("done");
+    let command = format!("(sleep 2.5; echo word; echo word; touch {}) & echo started", done.display());
+    let r = run(&terminal::TerminalTool, json!({"command": command}), &ctx).await;
+    assert_eq!(s(&r["output"]).trim_end(), "started", "{r}");
+    for _ in 0..100 {
+        if done.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the program left running was ended");
+}
+
+/// Nobody waits any more (the tool's future is dropped): the command does not run on alone.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_command_nobody_waits_for_is_ended() {
+    let d = tmp();
+    let ctx = ctx_in(d.path());
+    let ran = d.path().join("ran");
+    let command = format!("sleep 1; touch {}", ran.display());
+    let call = terminal::TerminalTool.call(json!({"command": command}), &ctx);
+    assert!(tokio::time::timeout(Duration::from_millis(300), call).await.is_err());
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(!ran.exists(), "the command ran on");
+}
+
 // ── background processes ─────────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -172,6 +205,50 @@ async fn background_process_stdin() {
     assert!(r.get("error").is_some(), "{r}");
 }
 
+async fn start(command: &str, ctx: &ToolContext) -> String {
+    let r = run(&terminal::TerminalTool, json!({"command": command, "background": true}), ctx).await;
+    s(&r["process_id"]).to_string()
+}
+
+/// A process that does not read its input holds up neither the tool nor anybody else.
+#[tokio::test]
+async fn writing_to_a_process_that_does_not_read_gives_up_waiting() {
+    let d = tmp();
+    let ctx = ctx_in(d.path());
+    let id = start("sleep 60", &ctx).await;
+    let started = Instant::now();
+    let args = json!({"action": "write", "process_id": id, "data": "x".repeat(1_000_000)});
+    let r = run(&process::ProcessTool, args, &ctx).await;
+    assert_eq!(r["written"], false, "{r}");
+    assert!(started.elapsed() < Duration::from_secs(8), "took {:?}", started.elapsed());
+    run(&process::ProcessTool, json!({"action": "kill", "process_id": id}), &ctx).await;
+    assert_eq!(process::get(&id).unwrap().status(), "exited");
+}
+
+/// A leader that ends when asked can leave a child behind that does not.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn kill_reaches_a_child_that_ignores_the_request() {
+    let d = tmp();
+    let ctx = ctx_in(d.path());
+    let survived = d.path().join("survived");
+    let command = format!(
+        "(trap '' TERM; echo ready; sleep 4; touch {}) & trap 'exit 0' TERM; wait",
+        survived.display()
+    );
+    let id = start(&command, &ctx).await;
+    for _ in 0..100 {
+        let r = run(&process::ProcessTool, json!({"action": "poll", "process_id": id}), &ctx).await;
+        if s(&r["output"]).contains("ready") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    run(&process::ProcessTool, json!({"action": "kill", "process_id": id}), &ctx).await;
+    tokio::time::sleep(Duration::from_millis(4200)).await;
+    assert!(!survived.exists(), "the child went on");
+}
+
 #[tokio::test]
 async fn reset_environment_kills_the_tasks_processes() {
     let d = tmp();
@@ -180,7 +257,7 @@ async fn reset_environment_kills_the_tasks_processes() {
     let id = s(&r["process_id"]).to_string();
     let task = ctx.task_id.clone();
     tokio::task::spawn_blocking(move || crate::reset_environment(&task)).await.unwrap();
-    assert_eq!(process::get(&id).map(|p| p.status()).unwrap_or("exited"), "exited");
+    assert!(process::get(&id).is_none(), "an ended task's processes are forgotten");
 }
 
 // ── execute_code ─────────────────────────────────────────────────────────────────────────

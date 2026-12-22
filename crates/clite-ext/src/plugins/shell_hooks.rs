@@ -26,11 +26,10 @@
 //! `(event, command)` pair with `hooks approve`; editing the config alone never makes a
 //! command run.
 
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use clite_core::hooks::{HookArgs, HookFn, VALID_HOOKS, bus_for};
 use clite_core::{Config, Paths};
@@ -320,64 +319,27 @@ pub fn run_hook(hook: &ShellHook, args: &HookArgs) -> HookRun {
     }
     let started = Instant::now();
     let mut command = Command::new(clite_tools::env::program(&argv[0]));
-    command.args(&argv[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.args(&argv[1..]);
     if let Some(cwd) = payload.get("cwd").and_then(Value::as_str).filter(|c| Path::new(c).is_dir()) {
         command.current_dir(cwd);
     }
-    let mut child = match command.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return HookRun {
-                error: format!("could not start: {e}"),
-                seconds: started.elapsed().as_secs_f64(),
-                ..Default::default()
-            };
-        }
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let body = payload.to_string();
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(body.as_bytes());
-        });
-    }
-    let read_all = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut text = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut text);
-            }
-            String::from_utf8_lossy(&text).into_owned()
-        })
-    };
-    let stdout = read_all(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let stderr = read_all(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let deadline = started + clite_core::seconds(hook.timeout);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => break None,
-        }
-    };
+    let input = Some(payload.to_string().into_bytes());
+    let done = clite_core::process::run(&mut command, input, clite_core::seconds(hook.timeout));
     let seconds = started.elapsed().as_secs_f64();
-    let Some(status) = status else {
-        return HookRun {
+    match done {
+        Ok(done) if done.status.is_some() => HookRun {
+            exit_code: done.status.and_then(|s| s.code()),
+            stdout: String::from_utf8_lossy(&done.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&done.stderr).into_owned(),
+            error: String::new(),
+            seconds,
+        },
+        Ok(_) => HookRun {
             error: format!("timed out after {}s", fmt_g(hook.timeout)),
             seconds,
             ..Default::default()
-        };
-    };
-    HookRun {
-        exit_code: status.code(),
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
-        error: String::new(),
-        seconds,
+        },
+        Err(e) => HookRun { error: format!("could not run: {e}"), seconds, ..Default::default() },
     }
 }
 

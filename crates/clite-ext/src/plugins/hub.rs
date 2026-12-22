@@ -160,7 +160,7 @@ impl<'a> PluginHub<'a> {
         let bundle = if sources::looks_like_path(source) {
             sources::fetch_local(source, MANIFEST)?
         } else if sources::looks_like_git(source) {
-            sources::fetch_git(source, git_ref, MANIFEST, &self.scratch())?
+            sources::fetch_git(source, git_ref, MANIFEST, &self.scratch()).await?
         } else if source.contains('/') {
             self.github.fetch(source, MANIFEST).await?
         } else {
@@ -188,7 +188,7 @@ impl<'a> PluginHub<'a> {
         let bundle = match text("source").as_str() {
             "" | SOURCE_GITHUB => self.github.fetch(&identifier, MANIFEST).await?,
             SOURCE_LOCAL => sources::fetch_local(&identifier, MANIFEST)?,
-            SOURCE_GIT => sources::fetch_git(&identifier, &text("ref"), MANIFEST, &self.scratch())?,
+            SOURCE_GIT => sources::fetch_git(&identifier, &text("ref"), MANIFEST, &self.scratch()).await?,
             other => bail!("{name}: the catalog names an unknown source {other:?}"),
         };
         let expected = text("hash");
@@ -290,7 +290,9 @@ impl<'a> PluginHub<'a> {
         }
         let bundle = match text("source").as_str() {
             SOURCE_LOCAL => sources::fetch_local(&text("identifier"), MANIFEST)?,
-            SOURCE_GIT => sources::fetch_git(&text("identifier"), &text("ref"), MANIFEST, &self.scratch())?,
+            SOURCE_GIT => {
+                sources::fetch_git(&text("identifier"), &text("ref"), MANIFEST, &self.scratch()).await?
+            }
             SOURCE_GITHUB => self.github.fetch(&text("identifier"), MANIFEST).await?,
             other => bail!("{name}: unknown source {other:?} in the provenance record"),
         };

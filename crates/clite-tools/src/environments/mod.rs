@@ -25,7 +25,7 @@ pub use docker::DockerEnvironment;
 pub use hosts::{Host, describe, inventory};
 pub use ssh::SshEnvironment;
 
-use crate::env::{ExecResult, Stop};
+use crate::env::ExecResult;
 
 /// The backends `terminal.backend` may name.
 pub const BACKENDS: &[&str] = &["docker", "local", "ssh"];
@@ -84,42 +84,31 @@ impl Remote {
         match self {
             Remote::Ssh(s) => s.execute(command, workdir, timeout, stdin, max_output_chars, cancel).await,
             Remote::Docker(d) => {
-                let me = d.clone();
-                let container = match tokio::task::spawn_blocking(move || me.ensure_container()).await {
-                    Ok(Ok(c)) => c,
-                    Ok(Err(message)) => return client::failed(message, 126),
-                    Err(e) => return client::failed(format!("could not run docker exec: {e}"), 126),
+                let dir = match workdir.map(|w| d.resolve_path(w)).transpose() {
+                    Ok(dir) => dir.unwrap_or_else(|| d.cwd()),
+                    Err(message) => return client::result(message, 126),
                 };
-                let dir = match workdir {
-                    Some(w) => match d.resolve_path(w) {
-                        Ok(p) => p,
-                        Err(message) => return client::failed(message, 126),
-                    },
-                    None => d.cwd(),
-                };
-                let argv = d.exec_argv(&container, &dir, command);
-                let env = docker::client_env();
-                let child = match client::spawn(&argv, Some(&env), stdin.is_some()) {
-                    Ok(c) => c,
-                    Err(e) => return client::failed(format!("could not run docker exec: {e}"), 126),
-                };
-                // Killing the client stops the wait; the container keeps its state and is
-                // removed when the session closes.
-                crate::env::capture(child, stdin, timeout, max_output_chars, cancel, Stop::Client).await
+                d.execute(command, &dir, timeout, stdin, max_output_chars, cancel).await
             }
         }
     }
 
     /// The client command line of a background process in `cwd`, and its environment
-    /// (`None`: this process's). Blocking: it may start the container or the connection.
-    pub fn background_command(&self, command: &str, cwd: &str) -> Result<ClientCommand, String> {
+    /// (`None`: this process's). Blocking: it may start the container or the connection, and
+    /// gives up on that when `stop` fires.
+    pub fn background_command(
+        &self,
+        command: &str,
+        cwd: &str,
+        stop: &CancellationToken,
+    ) -> Result<ClientCommand, String> {
         match self {
             Remote::Docker(d) => {
-                let container = d.ensure_container()?;
+                let container = d.ensure_container(stop)?;
                 let dir = d.resolve_path(cwd)?;
                 Ok((d.exec_argv(&container, &dir, command), Some(docker::client_env())))
             }
-            Remote::Ssh(s) => Ok((s.background_argv(command, cwd)?, None)),
+            Remote::Ssh(s) => Ok((s.background_argv(command, cwd, stop)?, None)),
         }
     }
 

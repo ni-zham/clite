@@ -213,7 +213,7 @@ impl<'a> SkillHub<'a> {
         match source {
             SOURCE_LOCAL => sources::fetch_local(identifier, SKILL_FILE),
             SOURCE_GITHUB => self.github.fetch(identifier, SKILL_FILE).await,
-            SOURCE_GIT => sources::fetch_git(identifier, git_ref, SKILL_FILE, &self.hub_dir()),
+            SOURCE_GIT => sources::fetch_git(identifier, git_ref, SKILL_FILE, &self.hub_dir()).await,
             SOURCE_BUNDLED => bundled::fetch(identifier),
             other => bail!("unknown skill source {other:?}; known: bundled, git, github, local"),
         }
@@ -553,7 +553,7 @@ impl<'a> SkillHub<'a> {
         } else if let Some(url) = location.strip_prefix("git+") {
             let temp = TempDir(scratch_dir(&self.hub_dir(), "tap").map_err(|e| unreadable(&e))?);
             let checkout = temp.0.join("repo");
-            sources::git_clone(url, "", &checkout).map_err(|e| unreadable(&e))?;
+            sources::git_clone(url, "", &checkout).await.map_err(|e| unreadable(&e))?;
             let text = std::fs::read_to_string(checkout.join(INDEX_FILENAME)).map_err(|e| unreadable(&e))?;
             (text, Some(IndexBase::Git(url.to_string())))
         } else {

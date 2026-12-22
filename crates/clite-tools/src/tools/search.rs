@@ -348,7 +348,7 @@ fn searchable_text(path: &Path, ctx: &ToolContext) -> Option<String> {
     if meta.len() > MAX_SEARCH_FILE_BYTES || guard::check_file_read(path, ctx).is_err() {
         return None;
     }
-    let read = read_text(path, Some(MAX_SEARCH_FILE_BYTES + 1)).ok()?;
+    let read = read_text(path, MAX_SEARCH_FILE_BYTES + 1).ok()?;
     (!read.binary).then_some(read.content)
 }
 

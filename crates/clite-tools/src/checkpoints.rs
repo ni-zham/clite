@@ -23,10 +23,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use clite_core::{Config, Paths, SessionState, ToolContext};
+use clite_core::{CancellationToken, Config, NamedLocks, Paths, SessionState, ToolContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::edits::{Files, Here, too_large};
 use crate::environments::SshEnvironment;
 
 /// The `SessionState` key the agent sets at the start of every user turn:
@@ -38,8 +39,13 @@ const TURN_PREFIX: &str = "turn-";
 /// A saved file larger than this is not copied; its rollback reports it as skipped.
 pub const MAX_FILE_BYTES: u64 = 5_000_000;
 
-/// Manifests are read, changed and written back; parallel tool calls must not interleave.
-static STORE_LOCK: Mutex<()> = Mutex::new(());
+/// Manifests are read, changed and written back; parallel tool calls of a session must not
+/// interleave. By session directory: putting files back on a slow host holds up no other session.
+static STORES: NamedLocks<Mutex<()>> = NamedLocks::new();
+
+fn store_name(session_dir: &Path) -> String {
+    session_dir.to_string_lossy().into_owned()
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Change {
@@ -104,6 +110,8 @@ pub struct RollbackResult {
     pub removed: Vec<String>,
     pub skipped: Vec<(String, String)>,
     pub restored_groups: Vec<u64>,
+    /// Something skipped may work later (its host did not answer) and is still stored.
+    pub kept: bool,
 }
 
 impl RollbackResult {
@@ -125,6 +133,9 @@ impl RollbackResult {
         )];
         for (path, reason) in &self.skipped {
             lines.push(format!("  skipped {path} ({reason})"));
+        }
+        if self.kept {
+            lines.push("What could not be put back is kept: /rollback tries it again.".into());
         }
         lines.join("\n")
     }
@@ -226,46 +237,16 @@ pub fn current_turn(ctx: &ToolContext) -> Option<(String, u64)> {
 /// The previous state of a file, captured before a tool changes it.
 pub struct Before {
     pub path: PathBuf,
-    pub existed: bool,
-    /// The bytes, unless the file was too large (then the reason).
+    /// The whole content (`None`: there was no file), or why it was not read.
     pub bytes: Result<Option<Vec<u8>>, String>,
     /// The remote host the file lives on (`None`: this machine).
     pub remote: Option<RemoteRef>,
 }
 
-/// Capture `path` before a write. Cheap when the file does not exist.
-pub fn capture(path: &Path) -> Before {
-    let existed = path.is_file();
-    let bytes = if !existed {
-        Ok(None)
-    } else {
-        match std::fs::metadata(path) {
-            Ok(m) if m.len() > MAX_FILE_BYTES => Err(format!(
-                "file is {} bytes, larger than the {MAX_FILE_BYTES}-byte checkpoint limit",
-                m.len()
-            )),
-            _ => {
-                std::fs::read(path).map(Some).map_err(|e| format!("could not read the previous content: {e}"))
-            }
-        }
-    };
-    Before { path: path.to_path_buf(), existed, bytes, remote: None }
-}
-
-/// Capture the remote file `path` over the SSH connection before a write.
-pub async fn capture_remote(env: &SshEnvironment, path: &str) -> Before {
-    let info = env.stat(path).await;
-    let bytes = if !info.is_file {
-        Ok(None)
-    } else if info.size > MAX_FILE_BYTES {
-        Err(format!("file is {} bytes, larger than the {MAX_FILE_BYTES}-byte checkpoint limit", info.size))
-    } else {
-        env.read_bytes(path, None)
-            .await
-            .map(Some)
-            .map_err(|e| format!("could not read the previous content: {e}"))
-    };
-    Before { path: PathBuf::from(path), existed: info.is_file, bytes, remote: Some(RemoteRef::ssh(env)) }
+impl Before {
+    pub fn existed(&self) -> bool {
+        !matches!(self.bytes, Ok(None))
+    }
 }
 
 /// Record a change the tool just made (after the write succeeded). Returns whether the
@@ -291,14 +272,15 @@ pub fn record_change(
     before: Before,
     deleted: bool,
 ) -> Option<Change> {
-    let _lock = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let store = STORES.of(&store_name(&session_dir(paths, session)));
+    let _held = store.lock().unwrap_or_else(|e| e.into_inner());
     let dir = turn_dir(paths, session, turn);
     let mut group = read_manifest(&dir).unwrap_or(TurnGroup { turn, created_at: now(), changes: Vec::new() });
     let path = before.path.to_string_lossy().to_string();
     if let Some(existing) = group.changes.iter().find(|c| c.path == path && c.remote == before.remote) {
         return Some(existing.clone());
     }
-    let kind = if !before.existed {
+    let kind = if !before.existed() {
         "created"
     } else if deleted {
         "deleted"
@@ -313,23 +295,21 @@ pub fn record_change(
         skipped_reason: None,
         remote: before.remote.clone(),
     };
-    if before.existed {
-        match before.bytes {
-            Ok(Some(bytes)) => {
-                change.size = bytes.len() as u64;
-                let name =
-                    before.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let saved = format!("{:04}-{}", group.changes.len(), safe_name(&name));
-                match clite_core::io::atomic_write(&dir.join(FILES_DIRNAME).join(&saved), &bytes) {
-                    Ok(()) => change.saved = Some(saved),
-                    Err(e) => {
-                        change.skipped_reason = Some(format!("could not save the previous content: {e}"))
-                    }
-                }
-            }
-            Ok(None) => change.skipped_reason = Some("no previous content".into()),
-            Err(reason) => change.skipped_reason = Some(reason),
+    match before.bytes {
+        Ok(None) => {}
+        Ok(Some(bytes)) if bytes.len() as u64 > MAX_FILE_BYTES => {
+            change.skipped_reason = Some(too_large(bytes.len() as u64, MAX_FILE_BYTES));
         }
+        Ok(Some(bytes)) => {
+            change.size = bytes.len() as u64;
+            let name = before.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let saved = format!("{:04}-{}", group.changes.len(), safe_name(&name));
+            match clite_core::io::atomic_write(&dir.join(FILES_DIRNAME).join(&saved), &bytes) {
+                Ok(()) => change.saved = Some(saved),
+                Err(e) => change.skipped_reason = Some(format!("could not save the previous content: {e}")),
+            }
+        }
+        Err(reason) => change.skipped_reason = Some(reason),
     }
     group.changes.push(change.clone());
     if let Err(e) = write_manifest(&dir, &group) {
@@ -347,17 +327,26 @@ fn now() -> f64 {
 
 /// Restore the last `turns` turn groups of `session` and drop them, newest first, so a file
 /// edited in two turns ends at its oldest saved state. `config` names the hosts remote files
-/// are put back on.
+/// are put back on. What could not be put back stays stored, for another try. Blocks for as
+/// long as those hosts take.
 pub fn rollback(paths: &Paths, session: &str, turns: usize, config: &Config) -> RollbackResult {
-    let _lock = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let store = STORES.of(&store_name(&session_dir(paths, session)));
+    let _held = store.lock().unwrap_or_else(|e| e.into_inner());
     let mut result = RollbackResult::default();
     let groups = list(paths, session);
     let take = turns.max(1).min(groups.len());
     let mut hosts = Hosts { config, home: &paths.home, open: Vec::new() };
     for group in groups[groups.len() - take..].iter().rev() {
         let dir = turn_dir(paths, session, group.turn);
-        rollback_group(&dir, group, &mut hosts, &mut result);
-        let _ = std::fs::remove_dir_all(&dir);
+        let left = rollback_group(&dir, group, &mut hosts, &mut result);
+        if left.is_empty() {
+            let _ = std::fs::remove_dir_all(&dir);
+        } else {
+            result.kept = true;
+            if let Err(e) = write_manifest(&dir, &TurnGroup { changes: left, ..group.clone() }) {
+                tracing::warn!("could not write the checkpoint manifest for {session}: {e}");
+            }
+        }
         result.restored_groups.push(group.turn);
     }
     hosts.close();
@@ -385,7 +374,7 @@ impl Hosts<'_> {
                     self.home,
                 ) {
                     None => Err(format!("the SSH host {} is no longer configured", remote.host)),
-                    Some(env) => env.start().map(|()| env),
+                    Some(env) => env.start(&CancellationToken::new()).map(|()| env),
                 }
             };
             self.open.push((remote.clone(), env));
@@ -403,63 +392,49 @@ impl Hosts<'_> {
     }
 }
 
-fn remove_local(target: &Path) -> Result<(), String> {
-    let removed = if target.is_dir() {
-        std::fs::remove_dir_all(target)
-    } else if target.exists() {
-        std::fs::remove_file(target)
-    } else {
-        Ok(())
-    };
-    removed.map_err(|e| e.to_string())
-}
-
-fn rollback_group(dir: &Path, group: &TurnGroup, hosts: &mut Hosts<'_>, result: &mut RollbackResult) {
+/// Put the files of one turn back as they were, the last change first. Returns the changes that
+/// failed for a reason that can pass.
+fn rollback_group(
+    dir: &Path,
+    group: &TurnGroup,
+    hosts: &mut Hosts<'_>,
+    result: &mut RollbackResult,
+) -> Vec<Change> {
+    let mut left = Vec::new();
     for change in group.changes.iter().rev() {
         let shown = change.shown();
-        let env = match &change.remote {
-            None => None,
-            Some(remote) => match hosts.get(remote) {
-                Ok(env) => Some(env),
-                Err(reason) => {
-                    result.skipped.push((shown, reason));
-                    continue;
-                }
-            },
-        };
-        if change.kind == "created" {
-            let removed = match env {
-                None => remove_local(Path::new(&change.path)),
-                Some(env) => env.remove_file_blocking(&change.path),
-            };
-            match removed {
-                Ok(()) => result.removed.push(shown),
-                Err(e) => result.skipped.push((shown, format!("could not remove: {e}"))),
-            }
-            continue;
-        }
-        let Some(saved) = &change.saved else {
-            let reason = change
-                .skipped_reason
-                .clone()
-                .unwrap_or_else(|| "no saved copy of the previous content".into());
+        let created = change.kind == "created";
+        if let (false, None) = (created, &change.saved) {
+            let reason = change.skipped_reason.clone();
+            let reason = reason.unwrap_or_else(|| "no saved copy of the previous content".into());
             result.skipped.push((shown, reason));
             continue;
-        };
-        let bytes = match std::fs::read(dir.join(FILES_DIRNAME).join(saved)) {
-            Ok(b) => b,
-            Err(e) => {
-                result.skipped.push((shown, format!("could not read the saved copy: {e}")));
-                continue;
-            }
-        };
-        let restored = match env {
-            None => clite_core::io::atomic_write(Path::new(&change.path), &bytes).map_err(|e| e.to_string()),
-            Some(env) => env.write_bytes_blocking(&change.path, &bytes),
-        };
-        match restored {
+        }
+        match put_back(dir, change, hosts) {
+            Ok(()) if created => result.removed.push(shown),
             Ok(()) => result.restored.push(shown),
-            Err(e) => result.skipped.push((shown, format!("could not restore: {e}"))),
+            Err(reason) => {
+                result.skipped.push((shown, reason));
+                left.push(change.clone());
+            }
+        }
+    }
+    left.reverse();
+    left
+}
+
+fn put_back(dir: &Path, change: &Change, hosts: &mut Hosts<'_>) -> Result<(), String> {
+    let files: &dyn Files = match &change.remote {
+        None => &Here,
+        Some(remote) => hosts.get(remote)?,
+    };
+    let path = Path::new(&change.path);
+    match &change.saved {
+        None => files.remove(path).map_err(|e| format!("could not remove: {e}")),
+        Some(saved) => {
+            let bytes = std::fs::read(dir.join(FILES_DIRNAME).join(saved))
+                .map_err(|e| format!("could not read the saved copy: {e}"))?;
+            files.write(path, &bytes).map_err(|e| format!("could not restore: {e}"))
         }
     }
 }
@@ -472,6 +447,9 @@ pub fn prune(paths: &Paths, retention_days: f64, max_bytes: u64) {
     let Ok(sessions) = std::fs::read_dir(store_root(paths)) else { return };
     let cutoff = (retention_days > 0.0).then(|| now() - retention_days * 86400.0);
     for session in sessions.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+        let store = STORES.of(&store_name(&session));
+        // One that is in use is trimmed another time.
+        let Ok(_held) = store.try_lock() else { continue };
         for dir in turn_dirs(&session) {
             let old = match (cutoff, read_manifest(&dir)) {
                 (Some(cutoff), Some(g)) => g.created_at > 0.0 && g.created_at < cutoff,
@@ -490,7 +468,8 @@ pub fn prune(paths: &Paths, retention_days: f64, max_bytes: u64) {
             }
         }
         if turn_dirs(&session).is_empty() {
-            let _ = std::fs::remove_dir_all(&session);
+            // Only an empty one goes: another process may be saving something in it right now.
+            let _ = std::fs::remove_dir(&session);
         }
     }
 }
@@ -510,6 +489,10 @@ fn dir_size(dir: &Path) -> u64 {
 mod tests {
     use super::*;
 
+    fn look(path: &Path) -> Before {
+        Here.look(path, MAX_FILE_BYTES).unwrap()
+    }
+
     fn paths() -> (tempfile::TempDir, Paths) {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::at(dir.path().join("home"));
@@ -525,13 +508,13 @@ mod tests {
         let state = SessionState::default();
         assert_eq!(begin_turn(&state, &paths, "s1"), 1);
         // Two edits of one file in a turn keep the state from before the turn.
-        let b = capture(&edited);
+        let b = look(&edited);
         std::fs::write(&edited, "two").unwrap();
         record_change(&paths, "s1", 1, b, false).unwrap();
-        let b = capture(&edited);
+        let b = look(&edited);
         std::fs::write(&edited, "three").unwrap();
         record_change(&paths, "s1", 1, b, false).unwrap();
-        let b = capture(&made);
+        let b = look(&made);
         std::fs::write(&made, "x").unwrap();
         assert_eq!(record_change(&paths, "s1", 1, b, false).unwrap().kind, "created");
         let groups = list(&paths, "s1");
@@ -539,7 +522,7 @@ mod tests {
         assert_eq!(groups[0].changes.len(), 2);
 
         assert_eq!(begin_turn(&state, &paths, "s1"), 2);
-        let b = capture(&edited);
+        let b = look(&edited);
         std::fs::write(&edited, "four").unwrap();
         record_change(&paths, "s1", 2, b, false).unwrap();
 
@@ -559,13 +542,49 @@ mod tests {
         let (dir, paths) = paths();
         let gone = dir.path().join("gone.txt");
         std::fs::write(&gone, "keep me").unwrap();
-        let b = capture(&gone);
+        let b = look(&gone);
         std::fs::remove_file(&gone).unwrap();
         assert_eq!(record_change(&paths, "s", 7, b, true).unwrap().kind, "deleted");
         // A fresh session state (a resumed session) continues above the stored turns.
         assert_eq!(begin_turn(&SessionState::default(), &paths, "s"), 8);
         rollback(&paths, "s", 1, &Config::default());
         assert_eq!(std::fs::read_to_string(&gone).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn a_directory_is_never_removed_and_what_failed_can_be_tried_again() {
+        let (dir, paths) = paths();
+        let made = dir.path().join("made");
+        record_change(&paths, "s", 1, look(&made), false).unwrap();
+        // The agent made a file; since then somebody put a directory in its place.
+        std::fs::create_dir(&made).unwrap();
+        std::fs::write(made.join("precious.txt"), "x").unwrap();
+        let r = rollback(&paths, "s", 1, &Config::default());
+        assert!(r.removed.is_empty() && r.kept, "{r:?}");
+        assert!(r.summary().contains("tries it again"), "{}", r.summary());
+        assert!(made.join("precious.txt").exists());
+
+        std::fs::remove_dir_all(&made).unwrap();
+        std::fs::write(&made, "x").unwrap();
+        let r = rollback(&paths, "s", 1, &Config::default());
+        assert!(!r.kept && r.removed.len() == 1, "{r:?}");
+        assert!(!made.exists() && list(&paths, "s").is_empty());
+    }
+
+    #[test]
+    fn a_file_that_is_too_large_is_reported_and_not_kept() {
+        let (dir, paths) = paths();
+        let big = dir.path().join("big");
+        let before = Before {
+            path: big.clone(),
+            bytes: Ok(Some(vec![b'x'; MAX_FILE_BYTES as usize + 1])),
+            remote: None,
+        };
+        let change = record_change(&paths, "s", 1, before, false).unwrap();
+        assert!(change.saved.is_none() && change.skipped_reason.unwrap().contains("more than the"));
+        let r = rollback(&paths, "s", 1, &Config::default());
+        assert_eq!((r.skipped.len(), r.kept), (1, false));
+        assert!(list(&paths, "s").is_empty());
     }
 
     #[test]
@@ -582,7 +601,7 @@ mod tests {
         let f = dir.path().join("f.txt");
         for turn in 1..=3 {
             std::fs::write(&f, "x".repeat(1000)).unwrap();
-            record_change(&paths, "s", turn, capture(&f), false).unwrap();
+            record_change(&paths, "s", turn, look(&f), false).unwrap();
         }
         prune(&paths, 0.0, 2700);
         let left: Vec<u64> = list(&paths, "s").iter().map(|g| g.turn).collect();

@@ -149,15 +149,15 @@ async fn chat_sessions_validation_and_timeouts() {
     let r = protocol::call_tool(
         &service,
         "clite_chat",
-        &json!({"prompt": r#"!terminal {"command": "sleep 30", "background": true}"#}),
+        &json!({"prompt": r#"!terminal {"command": "sleep 1; touch survived", "background": true}"#}),
     )
     .await;
     let chat = structured(&r);
     assert!(chat["response"].as_str().unwrap().contains("process_id"), "{chat}");
     let session = chat["session_id"].as_str().unwrap();
-    let started = clite_tools::tools::process::list(Some(session));
-    assert_eq!(started.len(), 1, "the chat started one process");
-    assert!(started.iter().all(|p| p.exit_code().is_some()), "the background process outlived the chat");
+    assert!(clite_tools::tools::process::list(Some(session)).is_empty(), "it is still listed");
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(!work.path().join("survived").exists(), "the background process outlived the chat");
 }
 
 #[tokio::test]

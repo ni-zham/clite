@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clite_agent::TurnReport;
+use clite_core::process::{EndGroup, kill_group, own_group};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -44,14 +45,12 @@ pub(crate) async fn isolated_turn(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    // CREATE_NEW_PROCESS_GROUP: like its own process group on Unix, the console's Ctrl+C
-    // does not reach the worker; the server stops it.
-    #[cfg(windows)]
-    cmd.creation_flags(clite_core::process::CREATE_NEW_PROCESS_GROUP);
+    // The terminal's Ctrl+C does not reach the worker; the server stops it.
+    own_group(cmd.as_std_mut());
     let mut child =
         cmd.spawn().map_err(|e| ChatError::Failed(format!("could not start the MCP agent worker: {e}")))?;
+    // Should nobody wait for the chat any more.
+    let mut group = EndGroup::new(child.id().unwrap_or(0));
     if let Some(mut stdin) = child.stdin.take() {
         // A worker that dies at once closes the pipe; its exit says the rest.
         let _ = stdin.write_all(line.as_bytes()).await;
@@ -92,6 +91,7 @@ pub(crate) async fn isolated_turn(
     if stopped {
         stop(&mut child, grace).await;
     }
+    group.let_go();
     if let Some((task, rx)) = reader {
         let abort = task.abort_handle();
         if tokio::time::timeout(grace, task).await.is_err() {
@@ -153,7 +153,7 @@ pub(crate) async fn stop(child: &mut Child, grace: Duration) {
             }
         }
         kill_all(&tree);
-        kill_group(pid);
+        kill_group(pid, true);
         let _ = child.start_kill();
         if tokio::time::timeout(grace, child.wait()).await.is_err() {
             tracing::warn!("the MCP agent worker {pid} did not exit after it was killed");
@@ -181,22 +181,6 @@ fn terminate(pid: u32, child: &mut Child) {
 fn terminate(_pid: u32, child: &mut Child) {
     let _ = child.start_kill();
 }
-
-#[cfg(unix)]
-fn kill_group(pid: u32) {
-    // SAFETY: the worker leads its own process group; a stale group id fails with ESRCH.
-    unsafe {
-        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-    }
-}
-
-#[cfg(windows)]
-fn kill_group(pid: u32) {
-    clite_core::process::kill_tree(pid);
-}
-
-#[cfg(not(any(unix, windows)))]
-fn kill_group(_pid: u32) {}
 
 /// Deepest first.
 fn kill_all(pids: &[u32]) {

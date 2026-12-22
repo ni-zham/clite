@@ -179,7 +179,7 @@ fn payload_and_failure_policy() {
     assert_eq!(run.error, "timed out after 1s");
     assert!(evaluate(&slow, &run).unwrap()["message"].as_str().unwrap().contains("failed closed: timed out"));
     let missing = ShellHook { command: "/nonexistent/hook".into(), ..slow.clone() };
-    assert!(run_hook(&missing, &Default::default()).error.starts_with("could not start"));
+    assert!(run_hook(&missing, &Default::default()).error.starts_with("could not run"));
 }
 
 #[test]

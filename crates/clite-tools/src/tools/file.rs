@@ -3,18 +3,21 @@
 //!
 //! Relative paths resolve against the task's working directory, so they follow `cd` in the
 //! terminal. Reads go through `gate::check_file_read`, writes through `gate::check_file_write`.
+//! What a change does to the files, here or on a remote host, is in `crate::edits`.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use clite_core::{Tool, ToolContext};
 use serde_json::{Value, json};
 
-use crate::checkpoints;
+use crate::edits;
 use crate::env::resolve_path;
+use crate::environments::Remote;
 use crate::guard;
-use crate::patching::{PatchHunk, apply_replacement, find_tolerant_match, parse_v4a_patch};
+use crate::patching::parse_v4a_patch;
 use crate::tools::remote_files;
 use crate::util::{self, arg_bool, arg_int, arg_nonempty, error, error_with};
 
@@ -24,7 +27,6 @@ pub const MAX_LINE_CHARS: usize = 2000;
 pub const MAX_READ_BYTES: u64 = 8_000_000;
 const REDACTION_NOTE: &str =
     "Credentials in this text were replaced with [REDACTED]. Do not copy that marker into a patch or a file.";
-pub(crate) const DIFF_MAX_CHARS: usize = 8000;
 
 /// What a file read returns: the bytes decoded as UTF-8 (lossy), the file's size in bytes,
 /// and whether a NUL byte appeared in the first 4 KiB.
@@ -34,8 +36,16 @@ pub(crate) struct FileRead {
     pub binary: bool,
 }
 
+impl FileRead {
+    /// `raw` is the file's beginning, or all of it.
+    pub fn of(raw: &[u8], size: u64) -> FileRead {
+        let binary = raw[..raw.len().min(4096)].contains(&0);
+        FileRead { content: String::from_utf8_lossy(raw).into_owned(), size, binary }
+    }
+}
+
 /// Read up to `max_bytes` without blocking on a file that never delivers data.
-pub(crate) fn read_text(path: &Path, max_bytes: Option<u64>) -> std::io::Result<FileRead> {
+pub(crate) fn read_text(path: &Path, max_bytes: u64) -> std::io::Result<FileRead> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -46,17 +56,8 @@ pub(crate) fn read_text(path: &Path, max_bytes: Option<u64>) -> std::io::Result<
     let file = options.open(path)?;
     let size = file.metadata()?.len();
     let mut raw = Vec::new();
-    match max_bytes {
-        Some(max) => {
-            file.take(max).read_to_end(&mut raw)?;
-        }
-        None => {
-            let mut f = file;
-            f.read_to_end(&mut raw)?;
-        }
-    }
-    let binary = raw[..raw.len().min(4096)].contains(&0);
-    Ok(FileRead { content: String::from_utf8_lossy(&raw).into_owned(), size, binary })
+    file.take(max_bytes).read_to_end(&mut raw)?;
+    Ok(FileRead::of(&raw, size))
 }
 
 pub(crate) fn display(path: &Path) -> String {
@@ -142,7 +143,7 @@ impl Tool for ReadFileTool {
         let offset = offset.unwrap_or(1).max(1) as usize;
         let limit = limit.unwrap_or(DEFAULT_READ_LIMIT).max(1) as usize;
         let p = path.clone();
-        let read = match tokio::task::spawn_blocking(move || read_text(&p, Some(MAX_READ_BYTES))).await {
+        let read = match tokio::task::spawn_blocking(move || read_text(&p, MAX_READ_BYTES)).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => return error(format!("could not read {shown}: {e}")),
             Err(e) => return error(format!("could not read {shown}: {e}")),
@@ -199,6 +200,53 @@ pub(crate) fn render_read(shown: &str, text: &str, offset: usize, limit: usize, 
 
 // ── write_file ───────────────────────────────────────────────────────────────────────────
 
+/// Where the task's files are.
+enum Place {
+    Here,
+    Host(Arc<Remote>),
+}
+
+impl Place {
+    fn of(ctx: &ToolContext) -> Result<Place, String> {
+        Ok(remote_files::ssh_files(ctx)?.map_or(Place::Here, Place::Host))
+    }
+
+    /// What `raw` names there.
+    fn path(&self, raw: &str, ctx: &ToolContext) -> Result<PathBuf, String> {
+        match self {
+            Place::Here => {
+                let path = resolve_path(ctx, raw);
+                crate::environments::confine(ctx, &path)?;
+                Ok(path)
+            }
+            Place::Host(env) => Ok(PathBuf::from(remote_files::ssh(env).resolve_path(raw))),
+        }
+    }
+
+    /// Change files there (see [`edits::edit`]).
+    async fn edit(
+        &self,
+        ctx: &ToolContext,
+        change: impl FnOnce(&dyn edits::Files, &ToolContext) -> String + Send + 'static,
+    ) -> String {
+        match self {
+            Place::Here => edits::edit(edits::Here, ctx, change).await,
+            Place::Host(env) => edits::edit(remote_files::ssh(env).clone(), ctx, change).await,
+        }
+    }
+}
+
+/// Where a tool's `path` is, once the gate lets it be changed; else the tool's error.
+async fn writable(raw: &str, action: &str, ctx: &ToolContext) -> Result<(Place, PathBuf), String> {
+    let place = Place::of(ctx).map_err(error)?;
+    let path = place.path(raw, ctx).map_err(error)?;
+    let decision = guard::check_file_write(&path, ctx).await;
+    if !decision.approved {
+        return Err(error(guard::refusal(action, &path, &decision.reason)));
+    }
+    Ok((place, path))
+}
+
 pub struct WriteFileTool;
 
 #[async_trait]
@@ -228,28 +276,13 @@ impl Tool for WriteFileTool {
         let Some(Value::String(content)) = args.get("content") else {
             return error("content is required and must be a string");
         };
-        match remote_files::ssh_files(ctx) {
-            Err(message) => return error(message),
-            Ok(Some(environment)) => return remote_files::write_file(&environment, &raw, content, ctx).await,
-            Ok(None) => {}
+        let content = content.clone();
+        match writable(&raw, "write", ctx).await {
+            Ok((place, path)) => {
+                place.edit(ctx, move |files, ctx| edits::write_file(files, &path, &content, ctx)).await
+            }
+            Err(refused) => refused,
         }
-        let path = resolve_path(ctx, &raw);
-        if let Err(message) = crate::environments::confine(ctx, &path) {
-            return error(message);
-        }
-        let shown = display(&path);
-        let decision = guard::check_file_write(&path, ctx).await;
-        if !decision.approved {
-            return error(guard::refusal("write", &path, &decision.reason));
-        }
-        let before = checkpoints::capture(&path);
-        let existed = before.existed;
-        if let Err(e) = clite_core::io::atomic_write(&path, content.as_bytes()) {
-            return error(format!("could not write {shown}: {e}"));
-        }
-        let checkpointed = checkpoints::record(ctx, before, false);
-        json!({"path": shown, "bytes_written": content.len(), "created": !existed, "checkpointed": checkpointed})
-            .to_string()
     }
 }
 
@@ -316,184 +349,19 @@ impl Tool for PatchTool {
         if &old == new {
             return error("old_string and new_string are identical; nothing to change");
         }
-        match remote_files::ssh_files(ctx) {
-            Err(message) => return error(message),
-            Ok(Some(environment)) => {
-                let replace_all = arg_bool(&args, "replace_all");
-                return remote_files::replace(&environment, &raw, &old, new, replace_all, ctx).await;
+        let (new, replace_all) = (new.clone(), arg_bool(&args, "replace_all"));
+        match writable(&raw, "edit", ctx).await {
+            Ok((place, path)) => {
+                place
+                    .edit(ctx, move |files, ctx| edits::replace(files, &path, &old, &new, replace_all, ctx))
+                    .await
             }
-            Ok(None) => {}
-        }
-        let path = resolve_path(ctx, &raw);
-        if let Err(message) = crate::environments::confine(ctx, &path) {
-            return error(message);
-        }
-        let shown = display(&path);
-        let decision = guard::check_file_write(&path, ctx).await;
-        if !decision.approved {
-            return error(guard::refusal("edit", &path, &decision.reason));
-        }
-        if !path.is_file() {
-            return error(format!("File not found: {shown}"));
-        }
-        let content = match read_text(&path, None) {
-            Ok(r) => r.content,
-            Err(e) => return error(format!("could not read {shown}: {e}")),
-        };
-        let (updated, replaced, level) =
-            match replace_text(&content, &old, new, arg_bool(&args, "replace_all"), &shown) {
-                Ok(v) => v,
-                Err(message) => return message,
-            };
-        let before = checkpoints::capture(&path);
-        if let Err(e) = clite_core::io::atomic_write(&path, updated.as_bytes()) {
-            return error(format!("could not write {shown}: {e}"));
-        }
-        checkpoints::record(ctx, before, false);
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let diff = util::unified_diff(&content, &updated, &name);
-        json!({
-            "path": shown,
-            "replacements": replaced,
-            "match_level": level,
-            "diff": guard::redact(util::take_chars(&diff, DIFF_MAX_CHARS)),
-        })
-        .to_string()
-    }
-}
-
-/// Replace `old` with `new` in `content` as replace mode does: exactly once, every occurrence
-/// with `replace_all`, else through the tolerant match chain. `Err` holds the tool's error.
-pub(crate) fn replace_text(
-    content: &str,
-    old: &str,
-    new: &str,
-    replace_all: bool,
-    shown: &str,
-) -> Result<(String, usize, &'static str), String> {
-    let count = content.matches(old).count();
-    let replaced = if count == 1 {
-        (content.replacen(old, new, 1), 1, "exact")
-    } else if count > 1 {
-        if !replace_all {
-            return Err(error_with(
-                format!(
-                    "old_string matches {count} places. Add surrounding lines to make it unique, or set replace_all=true."
-                ),
-                json!({"path": shown, "matches": count}),
-            ));
-        }
-        (content.replace(old, new), count, "exact")
-    } else {
-        let m = find_tolerant_match(content, old);
-        let Some(span) = m.span.filter(|_| m.found) else {
-            let reason = if m.matches == 0 {
-                "was not found".to_string()
-            } else {
-                format!("matches {} places", m.matches)
-            };
-            return Err(error_with(
-                format!(
-                    "old_string {reason}. Read the file again and copy the text exactly, including indentation."
-                ),
-                json!({"path": shown, "matches": m.matches}),
-            ));
-        };
-        (apply_replacement(content, span, new), 1, m.level)
-    };
-    Ok(replaced)
-}
-
-struct Applied {
-    path: PathBuf,
-    created: bool,
-    before: Option<String>,
-    diff: String,
-}
-
-fn rollback(applied: &[Applied]) {
-    for entry in applied.iter().rev() {
-        match &entry.before {
-            None => {
-                let _ = std::fs::remove_file(&entry.path);
-            }
-            Some(before) => {
-                let _ = clite_core::io::atomic_write(&entry.path, before.as_bytes());
-            }
+            Err(refused) => refused,
         }
     }
 }
 
-fn file_name(path: &Path) -> String {
-    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
-fn apply_hunk(hunk: &PatchHunk, path: &Path) -> Result<Option<Applied>, String> {
-    let existed = path.is_file();
-    let before = if existed {
-        Some(read_text(path, None).map_err(|e| format!("could not read {}: {e}", path.display()))?.content)
-    } else {
-        None
-    };
-    let write = |content: &str| {
-        clite_core::io::atomic_write(path, content.as_bytes())
-            .map_err(|e| format!("could not write {}: {e}", path.display()))
-    };
-    match hunk.op.as_str() {
-        "add" => {
-            let mut content = hunk.added.join("\n");
-            if !content.is_empty() && !content.ends_with('\n') {
-                content.push('\n');
-            }
-            write(&content)?;
-            Ok(Some(Applied {
-                path: path.to_path_buf(),
-                created: !existed,
-                diff: util::unified_diff("", &content, &file_name(path)),
-                before,
-            }))
-        }
-        "delete" => {
-            if !existed {
-                return Ok(None);
-            }
-            std::fs::remove_file(path).map_err(|e| format!("could not delete {}: {e}", path.display()))?;
-            let diff = util::unified_diff(before.as_deref().unwrap_or(""), "", &file_name(path));
-            Ok(Some(Applied { path: path.to_path_buf(), created: false, before, diff }))
-        }
-        _ => {
-            let Some(content) = before.clone() else {
-                return Err(format!("file not found: {}", path.display()));
-            };
-            if hunk.removed.is_empty() {
-                return Err(format!(
-                    "update hunk for {} has no removed lines; use *** Add File to create content",
-                    path.display()
-                ));
-            }
-            let old = format!("{}\n", hunk.removed.join("\n"));
-            let new =
-                if hunk.added.is_empty() { String::new() } else { format!("{}\n", hunk.added.join("\n")) };
-            let m = find_tolerant_match(&content, &old);
-            let Some(span) = m.span.filter(|_| m.found) else {
-                let reason =
-                    if m.matches == 0 { "not found".to_string() } else { format!("{} matches", m.matches) };
-                return Err(format!("old_string {reason} in {}", path.display()));
-            };
-            let updated = apply_replacement(&content, span, &new);
-            write(&updated)?;
-            Ok(Some(Applied {
-                path: path.to_path_buf(),
-                created: false,
-                diff: util::unified_diff(&content, &updated, &file_name(path)),
-                before,
-            }))
-        }
-    }
-}
-
-/// Apply a V4A multi-file patch atomically: every path is gated before any write, and a
-/// failure after writes began restores what was written.
+/// Apply a V4A multi-file patch: every path is gated before any write.
 async fn patch_mode(args: &Value, ctx: &ToolContext) -> String {
     let text = match args.get("patch") {
         Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
@@ -503,17 +371,16 @@ async fn patch_mode(args: &Value, ctx: &ToolContext) -> String {
         Ok(h) => h,
         Err(e) => return error(e),
     };
-    match remote_files::ssh_files(ctx) {
+    let place = match Place::of(ctx) {
+        Ok(place) => place,
         Err(message) => return error(message),
-        Ok(Some(environment)) => return remote_files::apply_patch(&environment, &hunks, ctx).await,
-        Ok(None) => {}
-    }
+    };
     let mut planned = Vec::new();
-    for hunk in &hunks {
-        let path = resolve_path(ctx, &hunk.path);
-        if let Err(message) = crate::environments::confine(ctx, &path) {
-            return error(message);
-        }
+    for hunk in hunks {
+        let path = match place.path(&hunk.path, ctx) {
+            Ok(path) => path,
+            Err(message) => return error(message),
+        };
         let decision = guard::check_file_write(&path, ctx).await;
         if !decision.approved {
             return error_with(
@@ -523,35 +390,5 @@ async fn patch_mode(args: &Value, ctx: &ToolContext) -> String {
         }
         planned.push((hunk, path));
     }
-    // The state before the patch, for /rollback (recorded only once the whole patch applied).
-    let captured: Vec<checkpoints::Before> = planned.iter().map(|(_, p)| checkpoints::capture(p)).collect();
-    let mut applied: Vec<Applied> = Vec::new();
-    for (hunk, path) in planned {
-        match apply_hunk(hunk, &path) {
-            Ok(Some(entry)) => applied.push(entry),
-            Ok(None) => {}
-            Err(message) => {
-                rollback(&applied);
-                return error_with(message, json!({"rolled_back": true}));
-            }
-        }
-    }
-    for before in captured {
-        if applied.iter().any(|e| e.path == before.path) {
-            let deleted = !before.path.exists();
-            checkpoints::record(ctx, before, deleted);
-        }
-    }
-    let files: Vec<Value> = applied
-        .iter()
-        .map(|e| {
-            json!({
-                "path": display(&e.path),
-                "created": e.created,
-                "diff": guard::redact(util::take_chars(&e.diff, DIFF_MAX_CHARS)),
-            })
-        })
-        .collect();
-    let count = files.len();
-    json!({"files": files, "count": count}).to_string()
+    place.edit(ctx, move |files, ctx| edits::patch(files, &planned, ctx)).await
 }

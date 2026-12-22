@@ -31,7 +31,6 @@
 //! tests can drive it without a model.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -309,39 +308,16 @@ fn run_python(code: &str, workspace: &Path) -> (bool, String) {
     let Some(python) = python_interpreter() else {
         return (false, "no python3 to run the checker".into());
     };
-    let child = std::process::Command::new(python)
-        .arg("-c")
-        .arg(code)
-        .current_dir(workspace)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn();
-    let mut child = match child {
-        Ok(c) => c,
-        Err(e) => return (false, format!("cannot start the checker: {e}")),
+    let mut command = std::process::Command::new(python);
+    command.arg("-c").arg(code).current_dir(workspace);
+    let done = match clite_core::process::run(&mut command, None, CHECK_TIMEOUT) {
+        Ok(done) => done,
+        Err(e) => return (false, format!("cannot run the checker: {e}")),
     };
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let readers = [
-        std::thread::spawn(move || read_all(stdout.as_mut())),
-        std::thread::spawn(move || read_all(stderr.as_mut())),
-    ];
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() > CHECK_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => break None,
-        }
-    };
-    let [out, err] = readers.map(|r| r.join().unwrap_or_default());
-    let Some(status) = status else { return (false, "checker timed out".into()) };
+    if done.status.is_none() {
+        return (false, "checker timed out".into());
+    }
+    let (out, err) = (String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
     let text = if err.trim().is_empty() { out } else { err };
     let detail = text
         .trim()
@@ -349,17 +325,7 @@ fn run_python(code: &str, workspace: &Path) -> (bool, String) {
         .last()
         .map(|l| l.chars().take(300).collect::<String>())
         .unwrap_or_else(|| "ok".into());
-    (status.success(), detail)
-}
-
-fn read_all(pipe: Option<&mut impl Read>) -> String {
-    let mut text = String::new();
-    if let Some(pipe) = pipe {
-        let mut bytes = Vec::new();
-        let _ = pipe.read_to_end(&mut bytes);
-        text = String::from_utf8_lossy(&bytes).into_owned();
-    }
-    text
+    (done.success(), detail)
 }
 
 /// `(passed, detail)` for one check against the workspace and the final answer.

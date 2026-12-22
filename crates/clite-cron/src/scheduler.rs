@@ -307,32 +307,30 @@ pub async fn run_script(job: &Job, cron_dir: &Path) -> (String, Option<String>) 
     let mut command = if real.extension().is_some_and(|e| e == "py") {
         // Windows installs Python as `python`; `python3` there is often only a Store alias.
         let python = if cfg!(windows) { "python" } else { "python3" };
-        let mut c = tokio::process::Command::new(python);
+        let mut c = std::process::Command::new(python);
         c.arg(&real);
         c
     } else {
-        tokio::process::Command::new(&real)
+        std::process::Command::new(&real)
     };
-    command.env_clear().current_dir(&root).kill_on_drop(true).stdin(std::process::Stdio::null());
+    command.env_clear().current_dir(&root);
     for key in SCRIPT_ENV.iter().chain(SCRIPT_ENV_SYSTEM) {
         if let Ok(value) = std::env::var(key) {
             command.env(key, value);
         }
     }
-    let output = match tokio::time::timeout(SCRIPT_TIMEOUT, command.output()).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => return (String::new(), Some(format!("script failed: {e}"))),
-        Err(_) => {
-            return (
-                String::new(),
-                Some(format!("script failed: timed out after {}s", SCRIPT_TIMEOUT.as_secs())),
-            );
-        }
+    let output = match clite_core::process::run_async(command, None, SCRIPT_TIMEOUT).await {
+        Ok(output) => output,
+        Err(e) => return (String::new(), Some(format!("script failed: {e}"))),
+    };
+    let Some(status) = output.status else {
+        let reason = format!("script failed: timed out after {}s", SCRIPT_TIMEOUT.as_secs());
+        return (String::new(), Some(reason));
     };
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !output.status.success() {
+    if !status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let code = output.status.code().map_or("a signal".to_string(), |c| c.to_string());
+        let code = status.code().map_or("a signal".to_string(), |c| c.to_string());
         return (stdout, Some(format!("script exited with status {code}: {stderr}")));
     }
     (stdout, None)

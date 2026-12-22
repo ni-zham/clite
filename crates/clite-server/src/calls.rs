@@ -4,8 +4,7 @@
 //! and what it did is stored. Requests that belong together follow each other, a client that
 //! goes away stops its turn, and the server stops them all when it ends.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tokio::sync::OwnedMutexGuard;
 use tokio::task::JoinHandle;
@@ -13,8 +12,8 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
 use clite_agent::{TURN_END, TurnReport};
-use clite_core::EventSink;
 use clite_core::approval::DenyAll;
+use clite_core::{EventSink, NamedLocks};
 use clite_rpc::hub::SessionSpec;
 use clite_state::SessionDb;
 
@@ -24,7 +23,7 @@ use crate::app::AppState;
 pub struct Calls {
     stop: CancellationToken,
     running: TaskTracker,
-    queues: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    queues: NamedLocks<tokio::sync::Mutex<()>>,
 }
 
 /// One turn to run.
@@ -52,13 +51,7 @@ impl Running {
 impl Calls {
     /// Wait until everybody who came before for `name` is done.
     pub async fn queue(&self, name: &str) -> OwnedMutexGuard<()> {
-        let queue = {
-            let mut queues = self.queues.lock().unwrap();
-            // Those nobody is in any more go.
-            queues.retain(|_, queue| Arc::strong_count(queue) > 1);
-            queues.entry(name.to_string()).or_default().clone()
-        };
-        queue.lock_owned().await
+        self.queues.of(name).lock_owned().await
     }
 
     /// Stop every turn and wait until they have ended.

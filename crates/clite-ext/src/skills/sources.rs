@@ -254,21 +254,21 @@ fn git_ok(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How long a clone may take.
+const CLONE_LIMIT: Duration = Duration::from_secs(300);
+
 /// The commit a checkout sits at, or "" when it is not a git checkout.
-pub fn git_commit(directory: &Path) -> String {
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(directory)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+pub async fn git_commit(directory: &Path) -> String {
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(directory).args(["rev-parse", "HEAD"]);
+    match clite_core::process::run_async(command, None, Duration::from_secs(20)).await {
+        Ok(done) if done.success() => String::from_utf8_lossy(&done.stdout).trim().to_string(),
+        _ => String::new(),
+    }
 }
 
 /// `git clone --depth 1 [--branch ref] <url> <dest>`; returns the commit. `.git` is removed.
-pub fn git_clone(url: &str, git_ref: &str, dest: &Path) -> anyhow::Result<String> {
+pub async fn git_clone(url: &str, git_ref: &str, dest: &Path) -> anyhow::Result<String> {
     git_ok(url)?;
     if git_ref.starts_with('-') {
         bail!("not a git ref: {git_ref:?}");
@@ -276,18 +276,21 @@ pub fn git_clone(url: &str, git_ref: &str, dest: &Path) -> anyhow::Result<String
     let mut command = std::process::Command::new("git");
     command
         .args(["-c", "protocol.ext.allow=never", "clone", "--quiet", "--depth", "1"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null());
+        .env("GIT_TERMINAL_PROMPT", "0");
     if !git_ref.is_empty() {
         command.args(["--branch", git_ref]);
     }
     command.arg("--").arg(url).arg(dest);
-    let output = command.output().context("could not run git (is it installed?)")?;
-    if !output.status.success() {
-        let stderr: String = String::from_utf8_lossy(&output.stderr).trim().chars().take(300).collect();
+    let done = clite_core::process::run_async(command, None, CLONE_LIMIT).await;
+    let done = done.context("could not run git (is it installed?)")?;
+    if done.status.is_none() {
+        bail!("git clone took longer than {}s", CLONE_LIMIT.as_secs());
+    }
+    if !done.success() {
+        let stderr: String = String::from_utf8_lossy(&done.stderr).trim().chars().take(300).collect();
         bail!("git clone failed: {stderr}");
     }
-    let commit = git_commit(dest);
+    let commit = git_commit(dest).await;
     let _ = std::fs::remove_dir_all(dest.join(".git"));
     Ok(commit)
 }
@@ -301,14 +304,19 @@ pub fn split_git_identifier(identifier: &str) -> (String, String) {
 }
 
 /// Clone `<url>[#<dir>]` into a scratch directory under `scratch` and read `<dir>`.
-pub fn fetch_git(identifier: &str, git_ref: &str, marker: &str, scratch: &Path) -> anyhow::Result<Bundle> {
+pub async fn fetch_git(
+    identifier: &str,
+    git_ref: &str,
+    marker: &str,
+    scratch: &Path,
+) -> anyhow::Result<Bundle> {
     let (url, sub) = split_git_identifier(identifier);
     if !sub.is_empty() && !safe_relative(&sub) {
         bail!("unsafe directory in {identifier:?}");
     }
     let temp = TempDir(scratch_dir(scratch, "clone")?);
     let checkout = temp.0.join("repo");
-    let commit = git_clone(&url, git_ref, &checkout)?;
+    let commit = git_clone(&url, git_ref, &checkout).await?;
     let directory = if sub.is_empty() { checkout.clone() } else { checkout.join(&sub) };
     if !directory.join(marker).is_file() {
         bail!("{identifier} has no {marker}");

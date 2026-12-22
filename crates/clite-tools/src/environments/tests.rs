@@ -324,6 +324,68 @@ async fn docker_reports_a_missing_image_and_a_failed_start() {
     assert_eq!(r["output"], "could not start Docker container: Unable to find image");
 }
 
+/// A `docker` with a memory: its container has a name, and can be gone.
+fn docker_with_state(dir: &Path) -> Fake {
+    Fake::new(
+        "docker",
+        &format!(
+            r#"up={dir}/up
+case "$1" in
+  run) [ -e "$up" ] && {{ echo 'Conflict. The container name is already in use' >&2; exit 125; }}
+       touch "$up"; [ -e {dir}/fail ] && {{ echo 'no such image' >&2; exit 125; }}; echo id; exit 0;;
+  inspect) [ -e "$up" ] && {{ echo true; exit 0; }}; echo 'No such object' >&2; exit 1;;
+  exec) [ -e "$up" ] || {{ echo "Error response from daemon: No such container: $5" >&2; exit 1; }}
+        cd "$4" || exit 1; exec /bin/sh -c "$8";;
+  rm) rm -f "$up"; exit 0;;
+esac
+exit 0"#,
+            dir = dir.display()
+        ),
+    )
+}
+
+#[tokio::test]
+async fn docker_starts_again_after_a_failed_start_and_when_the_container_is_gone() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = docker_with_state(d.path());
+    let c = ctx(d.path(), &docker_yaml(&fake, ""));
+    let runs = || fake.calls().iter().filter(|c| c[0] == "run").count();
+    let echo = json!({"command": "echo here"});
+    // Docker makes the container and then fails: its name must not stay taken.
+    std::fs::write(d.path().join("fail"), "").unwrap();
+    let r = call(&terminal::TerminalTool, echo.clone(), &c).await;
+    assert!(r["output"].as_str().unwrap().contains("no such image"), "{r}");
+    std::fs::remove_file(d.path().join("fail")).unwrap();
+    let r = call(&terminal::TerminalTool, echo.clone(), &c).await;
+    assert_eq!((r["output"].as_str().unwrap().trim(), runs()), ("here", 2), "{r}");
+    // Removed from outside.
+    std::fs::remove_file(d.path().join("up")).unwrap();
+    let r = call(&terminal::TerminalTool, echo, &c).await;
+    assert_eq!((r["output"].as_str().unwrap().trim(), runs()), ("here", 3), "{r}");
+    // A program that only says so is not run a second time.
+    let says = json!({"command": "echo again >> count; echo 'No such container: x'; exit 1"});
+    let r = call(&terminal::TerminalTool, says, &c).await;
+    assert_eq!((r["exit_code"].as_i64(), runs()), (Some(1), 3), "{r}");
+    assert_eq!(std::fs::read_to_string(d.path().join("count")).unwrap(), "again\n");
+    cleanup_environment(&c.task_id);
+}
+
+/// A call that is still under way when the session ends must not start another container, which
+/// nobody would remove.
+#[tokio::test]
+async fn docker_starts_nothing_after_the_session_ended() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = docker_with_state(d.path());
+    let c = ctx(d.path(), &docker_yaml(&fake, ""));
+    let environment = environment_for(&c).unwrap().unwrap();
+    let r = call(&terminal::TerminalTool, json!({"command": "echo here"}), &c).await;
+    assert_eq!(r["exit_code"], 0, "{r}");
+    cleanup_environment(&c.task_id);
+    let r = environment.execute("echo late", None, 5, None, 1000, &c.cancel).await;
+    assert!(r.exit_code == 126 && r.output.contains("released"), "{}", r.output);
+    assert_eq!(fake.calls().iter().filter(|c| c[0] == "run").count(), 1);
+}
+
 #[tokio::test]
 async fn docker_client_gets_no_host_environment() {
     let d = tempfile::tempdir().unwrap();
@@ -590,18 +652,6 @@ async fn file_tools_work_over_ssh() {
     assert_eq!(r["checkpointed"], false);
     assert_eq!(r["path"], remote.join("src/app.py").to_string_lossy().as_ref());
     assert_eq!(std::fs::read_to_string(remote.join("src/app.py")).unwrap(), "def main():\n    return 1\n");
-    let write = fake.calls().into_iter().find(|c| c.last().unwrap().contains("base64 -d")).unwrap();
-    let target = remote.join("src/app.py").to_string_lossy().into_owned();
-    let parent = remote.join("src").to_string_lossy().into_owned();
-    assert_eq!(
-        write.last().unwrap(),
-        &format!(
-            "mkdir -p {p} && tmp=$(mktemp {p}/clite-write-XXXXXX) && base64 -d > \"$tmp\" && mv -f \"$tmp\" {t}",
-            p = quote(&parent),
-            t = quote(&target)
-        )
-    );
-
     let r = call(&file::ReadFileTool, json!({"path": "src/app.py"}), &c).await;
     assert_eq!(r["content"], "1|def main():\n2|    return 1", "{r}");
     let r = call(&file::ReadFileTool, json!({"path": "src/apq.py"}), &c).await;
@@ -678,27 +728,17 @@ async fn file_changes_over_ssh_are_checkpointed_and_rolled_back_on_the_host() {
     assert_eq!((remote_ref.backend.as_str(), remote_ref.host.as_str()), ("ssh", "me@build-box"));
     cleanup_environment(&c.task_id);
 
-    // A host that is no longer configured is reported, not guessed.
+    // A host that is no longer configured is reported, not guessed, and nothing is given up.
     let r = checkpoints::rollback(&c.paths, "s1", 1, &Config::default());
-    assert!(r.restored.is_empty() && r.removed.is_empty(), "{r:?}");
+    assert!(r.restored.is_empty() && r.removed.is_empty() && r.kept, "{r:?}");
     assert_eq!(r.skipped.len(), 4);
     assert!(r.skipped[0].0.starts_with("me@build-box:/"), "{r:?}");
     assert!(r.skipped[0].1.contains("no longer configured"), "{r:?}");
+    assert_eq!(checkpoints::list(&c.paths, "s1"), groups);
 
-    // Record the turn again, then roll it back over a fresh connection.
-    let c = ctx(d.path(), &ssh_yaml(&fake, &format!("    cwd: {}\n", remote.display())));
-    std::fs::write(remote.join("keep.txt"), "old\n").unwrap();
-    std::fs::write(remote.join("raw.bin"), [0xffu8, 0, 1, 0xfe]).unwrap();
-    std::fs::write(remote.join("gone.txt"), "bring me back\n").unwrap();
-    std::fs::remove_file(remote.join("made.txt")).unwrap();
-    checkpoints::begin_turn(&c.session_state, &c.paths, "s1");
-    call(&file::WriteFileTool, json!({"path": "keep.txt", "content": "new\n"}), &c).await;
-    call(&file::WriteFileTool, json!({"path": "raw.bin", "content": "text now"}), &c).await;
-    call(&file::WriteFileTool, json!({"path": "made.txt", "content": "x"}), &c).await;
-    call(&file::PatchTool, json!({"mode": "patch", "patch": "*** Delete File: gone.txt\n"}), &c).await;
-    cleanup_environment(&c.task_id);
+    // With the host back, over a fresh connection.
     let r = checkpoints::rollback(&c.paths, "s1", 1, &c.config);
-    assert!(r.skipped.is_empty(), "{r:?}");
+    assert!(r.skipped.is_empty() && !r.kept, "{r:?}");
     assert_eq!(r.restored.len(), 3);
     assert_eq!(r.removed, vec![format!("me@build-box:{}", remote.join("made.txt").display())]);
     assert_eq!(std::fs::read_to_string(remote.join("keep.txt")).unwrap(), "old\n");
@@ -711,6 +751,102 @@ async fn file_changes_over_ssh_are_checkpointed_and_rolled_back_on_the_host() {
         fake.calls().last().unwrap()[fake.calls().last().unwrap().len() - 4..],
         strings(&["-O", "exit", "--", "me@build-box"])
     );
+}
+
+/// A script stays executable, a link stays a link, and what the login shell prints or ssh warns
+/// about ends up in no file and no answer.
+#[tokio::test]
+async fn a_remote_file_keeps_its_mode_whatever_the_login_shell_says() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let d = tempfile::tempdir().unwrap();
+    let remote = d.path().join("it's a remote");
+    std::fs::create_dir(&remote).unwrap();
+    let script = remote.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\necho one\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o750)).unwrap();
+    std::os::unix::fs::symlink(&script, remote.join("link.sh")).unwrap();
+    std::fs::write(remote.join("locked.txt"), "a\n").unwrap();
+    std::fs::set_permissions(remote.join("locked.txt"), std::fs::Permissions::from_mode(0o444)).unwrap();
+    let fake = Fake::new(
+        "ssh",
+        r#"echo 'Warning: Permanently added the host' >&2
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+shift
+shift
+[ "$#" -eq 0 ] && exit 0
+echo 'Welcome to build-box!'
+exec /bin/sh -c "$1""#,
+    );
+    let c = ctx(d.path(), &ssh_yaml(&fake, &format!("    cwd: \"{}\"\n", remote.display())));
+    for (path, old, new) in [("link.sh", "one", "two"), ("run.sh", "two", "three"), ("locked.txt", "a", "b")]
+    {
+        let args = json!({"path": path, "old_string": old, "new_string": new});
+        let r = call(&file::PatchTool, args, &c).await;
+        assert_eq!(r["replacements"], 1, "{r}");
+    }
+    assert_eq!(std::fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho three\n");
+    assert_eq!((mode(&script), mode(&remote.join("locked.txt"))), (0o750, 0o444));
+    assert!(remote.join("link.sh").is_symlink());
+    let r = call(&file::WriteFileTool, json!({"path": "new.txt", "content": ""}), &c).await;
+    assert_eq!(r["created"], true, "{r}");
+    std::fs::write(remote.join("plain.txt"), "").unwrap();
+    assert_eq!(mode(&remote.join("new.txt")), mode(&remote.join("plain.txt")));
+    let r = call(&file::ReadFileTool, json!({"path": "locked.txt"}), &c).await;
+    assert_eq!(r["content"], "1|b", "{r}");
+    let r = call(&file::WriteFileTool, json!({"path": "../it's a remote", "content": "x"}), &c).await;
+    assert!(r["error"].as_str().unwrap().contains("it is a directory"), "{r}");
+    let mut left: Vec<_> =
+        std::fs::read_dir(&remote).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left, ["link.sh", "locked.txt", "new.txt", "plain.txt", "run.sh"]);
+    cleanup_environment(&c.task_id);
+}
+
+/// A host that stops answering is not one where the file is missing, and a transfer that is cut
+/// off changes nothing.
+#[tokio::test]
+async fn a_host_that_stops_answering_changes_no_file_and_no_checkpoint() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = d.path().join("remote");
+    std::fs::create_dir(&remote).unwrap();
+    std::fs::write(remote.join("a.txt"), "one\n").unwrap();
+    let state = d.path().join("state");
+    let fake = Fake::new(
+        "ssh",
+        &format!(
+            r#"while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+shift
+shift
+[ "$#" -eq 0 ] && exit 0
+case "$(cat {state} 2>/dev/null)" in
+  down) echo 'Connection to build-box closed.' >&2; exit 255;;
+  cut) case "$1" in *'base64 -d'*) head -c 8 | /bin/sh -c "$1"; exit $?;; esac;;
+esac
+exec /bin/sh -c "$1""#,
+            state = state.display()
+        ),
+    );
+    let c = ctx(d.path(), &ssh_yaml(&fake, &format!("    cwd: {}\n", remote.display())));
+    crate::checkpoints::begin_turn(&c.session_state, &c.paths, "s1");
+    let r = call(&file::ReadFileTool, json!({"path": "a.txt"}), &c).await;
+    assert_eq!(r["content"], "1|one", "{r}");
+    let write = json!({"path": "a.txt", "content": "a longer text than before\n"});
+    let patch = json!({"mode": "patch", "patch": "*** Add File: a.txt\n+another longer text\n"});
+    for (now, reason) in [("down", "Connection to build-box closed."), ("cut", "did not arrive whole")] {
+        std::fs::write(&state, now).unwrap();
+        for (tool, args) in [(&file::WriteFileTool as &dyn Tool, &write), (&file::PatchTool, &patch)] {
+            let r = call(tool, args.clone(), &c).await;
+            assert!(r["error"].as_str().unwrap().contains(reason), "{now}: {r}");
+        }
+        assert_eq!(std::fs::read_to_string(remote.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(std::fs::read_dir(&remote).unwrap().count(), 1, "a temp file was left");
+    }
+    std::fs::write(&state, "down").unwrap();
+    let r = call(&file::ReadFileTool, json!({"path": "a.txt"}), &c).await;
+    assert!(r["error"].as_str().unwrap().contains("could not read"), "{r}");
+    assert!(crate::checkpoints::list(&c.paths, "s1").is_empty());
+    cleanup_environment(&c.task_id);
 }
 
 #[tokio::test]

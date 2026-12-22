@@ -5,17 +5,21 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use clite_core::process::{EndGroup, kill_group, own_group};
 use clite_core::{CancellationToken, Config, ToolContext};
 use once_cell::sync::Lazy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 180;
 pub const DEFAULT_MAX_OUTPUT_CHARS: usize = 50_000;
+/// How long a command that was asked to end, or was ended, gets for it.
 const KILL_GRACE: Duration = Duration::from_secs(2);
-const READER_JOIN: Duration = Duration::from_secs(2);
+/// How long after a command ended its last output is waited for; only something it left running
+/// in the background still holds it open by then.
+const LAST_OUTPUT: Duration = Duration::from_secs(2);
 
 /// How a command ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +100,7 @@ pub(crate) fn set_session_cwd(key: &str, cwd: PathBuf) {
 pub fn reset_environment(task_id: &str) {
     let key = if task_id.is_empty() { "default" } else { task_id };
     CWDS.lock().unwrap().remove(key);
-    crate::tools::process::kill_all(Some(key));
+    crate::tools::process::end_all(key);
     crate::environments::cleanup_environment(key);
 }
 
@@ -250,26 +254,6 @@ pub(crate) fn child_env(ctx: &ToolContext) -> Vec<(String, String)> {
     env
 }
 
-/// Signal a whole process group (every command starts its own: its pid is the group id).
-#[cfg(unix)]
-pub(crate) fn kill_group(pid: u32, force: bool) {
-    if pid == 0 {
-        return;
-    }
-    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
-    // SAFETY: killpg only sends a signal; a stale group id fails with ESRCH, which is ignored.
-    unsafe {
-        libc::killpg(pid as libc::pid_t, signal);
-    }
-}
-
-/// End the command's whole process tree: Windows has no process-group signals, and no gentle
-/// stop for a console program, so both steps force it.
-#[cfg(windows)]
-pub(crate) fn kill_group(pid: u32, _force: bool) {
-    clite_core::process::kill_tree(pid);
-}
-
 /// Merged output, kept up to a byte budget.
 struct Sink {
     data: Vec<u8>,
@@ -277,12 +261,15 @@ struct Sink {
     dropped: bool,
 }
 
-async fn drain<R: tokio::io::AsyncRead + Unpin>(mut reader: R, sink: Arc<Mutex<Sink>>) {
+/// Read to the end. Once the result is taken, what still comes (from something the command left
+/// running) is read and dropped: closing the pipe would end that program at its next word.
+async fn drain<R: tokio::io::AsyncRead + Unpin>(mut reader: R, sink: Weak<Mutex<Sink>>) {
     let mut buf = vec![0u8; 8192];
     loop {
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                let Some(sink) = sink.upgrade() else { continue };
                 let mut s = sink.lock().unwrap();
                 let room = s.cap.saturating_sub(s.data.len());
                 let take = room.min(n);
@@ -292,6 +279,15 @@ async fn drain<R: tokio::io::AsyncRead + Unpin>(mut reader: R, sink: Arc<Mutex<S
                 }
             }
         }
+    }
+}
+
+/// A file that goes away with the command it was made for, however that ends.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -308,7 +304,7 @@ pub struct ExecOptions {
 
 /// Run `command` through the shell to completion (port of `LocalEnvironment.execute` and
 /// `capture`): stdout and stderr merged, output capped at `max_output_chars`, the process group
-/// stopped on timeout (exit 124) or interrupt (exit 130).
+/// stopped on timeout (exit 124) or interrupt (exit 130), or when the future is dropped.
 pub async fn execute(command: &str, opts: ExecOptions, cancel: &CancellationToken) -> ExecResult {
     if !opts.cwd.is_dir() {
         return ExecResult::failed(format!("working directory does not exist: {}", opts.cwd.display()), 1);
@@ -316,25 +312,27 @@ pub async fn execute(command: &str, opts: ExecOptions, cancel: &CancellationToke
     let cwd_file = opts
         .track_key
         .as_ref()
-        .map(|_| std::env::temp_dir().join(format!("clite-cwd-{}", uuid::Uuid::new_v4().simple())));
+        .map(|_| std::env::temp_dir().join(format!("clite-cwd-{}", uuid::Uuid::new_v4().simple())))
+        .map(Scratch);
+    let cwd_path = cwd_file.as_ref().map(|f| f.0.as_path());
     let shell = find_shell();
     let mut cmd = tokio::process::Command::new(&shell);
     // cmd.exe (Windows without Git Bash) runs the command from a batch file instead.
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut batch_file: Option<PathBuf> = None;
+    #[cfg(windows)]
+    let mut _batch_file = None;
     if is_cmd_shell(&shell) {
         #[cfg(windows)]
-        match write_batch(command, cwd_file.as_deref()) {
+        match write_batch(command, cwd_path) {
             Ok(file) => {
                 cmd.args(["/d", "/s", "/c"])
                     .raw_arg(format!("chcp 65001 >nul & call \"{}\"", file.display()));
-                batch_file = Some(file);
+                _batch_file = Some(Scratch(file));
             }
             Err(e) => return ExecResult::failed(format!("could not start command: {e}"), 126),
         }
     } else {
         let mut script = format!("exec 2>&1\n{command}");
-        if let Some(file) = &cwd_file {
+        if let Some(file) = cwd_path {
             let quoted = shell_words::quote(&shell_path(file)).into_owned();
             let pwd = if cfg!(windows) { "pwd -W" } else { "pwd -P" };
             script = format!("{script}\n__clite_ec=$?\n{pwd} > {quoted} 2>/dev/null\nexit $__clite_ec");
@@ -346,39 +344,22 @@ pub async fn execute(command: &str, opts: ExecOptions, cancel: &CancellationToke
         .envs(opts.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(if opts.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(false);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    #[cfg(windows)]
-    cmd.creation_flags(clite_core::process::CREATE_NEW_PROCESS_GROUP);
+        .stderr(Stdio::piped());
+    own_group(cmd.as_std_mut());
     let child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => {
-            for f in cwd_file.iter().chain(&batch_file) {
-                let _ = std::fs::remove_file(f);
-            }
-            return ExecResult::failed(format!("could not start command: {e}"), 126);
-        }
+        Err(e) => return ExecResult::failed(format!("could not start command: {e}"), 126),
     };
-    let pid = child.id().unwrap_or(0);
     let result =
-        capture(child, opts.stdin.clone(), opts.timeout, opts.max_output_chars, cancel, Stop::Group(pid))
-            .await;
-    let (timed_out, interrupted) = (result.timed_out, result.interrupted);
-    if let Some(file) = &cwd_file {
-        if !(timed_out || interrupted)
-            && let (Ok(text), Some(key)) = (std::fs::read_to_string(file), &opts.track_key)
-        {
-            let new_cwd = PathBuf::from(text.trim());
-            if !text.trim().is_empty() && new_cwd.is_dir() {
-                set_session_cwd(key, new_cwd);
-            }
+        capture(child, opts.stdin.clone(), opts.timeout, opts.max_output_chars, cancel, Stop::Command).await;
+    if !(result.timed_out || result.interrupted)
+        && let (Some(file), Some(key)) = (cwd_path, &opts.track_key)
+        && let Ok(text) = std::fs::read_to_string(file)
+    {
+        let new_cwd = PathBuf::from(text.trim());
+        if !text.trim().is_empty() && new_cwd.is_dir() {
+            set_session_cwd(key, new_cwd);
         }
-        let _ = std::fs::remove_file(file);
-    }
-    if let Some(file) = &batch_file {
-        let _ = std::fs::remove_file(file);
     }
     result
 }
@@ -405,18 +386,21 @@ fn write_batch(command: &str, cwd_file: Option<&Path>) -> std::io::Result<PathBu
     Ok(file)
 }
 
-/// How [`capture`] ends a command that timed out or was interrupted.
+/// How [`capture`] ends a command that timed out or was interrupted. It leads its own process
+/// group, and the whole group goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stop {
-    /// A local shell: signal its whole process group (SIGTERM, then SIGKILL).
-    Group(u32),
-    /// A client (`docker exec`, `ssh`) whose command lives elsewhere: kill the client only;
-    /// the remote side keeps its own state.
+    /// A local command is asked first (SIGTERM), then ended.
+    Command,
+    /// A client (`docker exec`, `ssh`) whose command lives elsewhere is ended at once; the
+    /// remote side keeps its own state.
     Client,
 }
 
 /// Wait for a started command (port of `capture.capture`): feed `stdin`, collect stdout and
 /// stderr merged up to `limit` characters, and stop it on timeout (exit 124) or interrupt
 /// (exit 130). Every backend waits the same way, so the result reads the same on all of them.
+/// When the future is dropped, the command is ended.
 pub(crate) async fn capture(
     mut child: tokio::process::Child,
     stdin: Option<String>,
@@ -431,12 +415,14 @@ pub(crate) async fn capture(
         cap: limit.saturating_mul(4).saturating_add(4),
         dropped: false,
     }));
+    let pid = child.id().unwrap_or(0);
+    let mut group = EndGroup::new(pid);
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
-        readers.push(tokio::spawn(drain(out, sink.clone())));
+        readers.push(tokio::spawn(drain(out, Arc::downgrade(&sink))));
     }
     if let Some(err) = child.stderr.take() {
-        readers.push(tokio::spawn(drain(err, sink.clone())));
+        readers.push(tokio::spawn(drain(err, Arc::downgrade(&sink))));
     }
     if let (Some(data), Some(mut stdin)) = (stdin, child.stdin.take()) {
         tokio::spawn(async move {
@@ -455,41 +441,32 @@ pub(crate) async fn capture(
         _ = cancel.cancelled() => interrupted = true,
     }
     if timed_out || interrupted {
-        match stop {
-            Stop::Group(pid) => {
-                kill_group(pid, false);
-                match tokio::time::timeout(KILL_GRACE, child.wait()).await {
-                    Ok(s) => {
-                        status = s.ok();
-                        // A cooperative leader can exit before a child that ignores SIGTERM.
-                        kill_group(pid, true);
-                    }
-                    Err(_) => {
-                        kill_group(pid, true);
-                        status = child.wait().await.ok();
-                    }
-                }
+        if stop == Stop::Command {
+            kill_group(pid, false);
+            if let Ok(s) = tokio::time::timeout(KILL_GRACE, child.wait()).await {
+                status = s.ok();
             }
-            Stop::Client => {
-                // A client that does not die in time is left to the system, not the turn.
-                let _ = child.start_kill();
-                if let Ok(s) = tokio::time::timeout(KILL_GRACE, child.wait()).await {
-                    status = s.ok();
-                }
-            }
+        }
+        // Also after a leader that did as asked: it can end before a child that did not.
+        kill_group(pid, true);
+        // One that does not end even now (a dead network drive) is left to the system.
+        if status.is_none()
+            && let Ok(s) = tokio::time::timeout(KILL_GRACE, child.wait()).await
+        {
+            status = s.ok();
         }
     }
+    group.let_go();
+    let last_output = tokio::time::Instant::now() + LAST_OUTPUT;
     for reader in readers {
-        let abort = reader.abort_handle();
-        if tokio::time::timeout(READER_JOIN, reader).await.is_err() {
-            abort.abort();
-        }
+        let _ = tokio::time::timeout_at(last_output, reader).await;
     }
 
     let (bytes, dropped) = {
-        let s = sink.lock().unwrap();
-        (s.data.clone(), s.dropped)
+        let mut s = sink.lock().unwrap();
+        (std::mem::take(&mut s.data), s.dropped)
     };
+    drop(sink);
     let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
     let mut truncated = dropped;
     let mut output = if crate::util::char_len(&text) > limit {
