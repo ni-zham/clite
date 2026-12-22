@@ -10,7 +10,8 @@ use serde::de::DeserializeOwned;
 use crate::lock::FileLock;
 
 /// Write `data` to `path` atomically: a temp file in the same directory, fsync, rename. A file
-/// that is already there keeps its permissions (and its owner, where that is allowed).
+/// that is already there keeps its permissions (and its owner, where that is allowed), and a
+/// link stays one: the file it points to is written.
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     replace(path, data, false)
 }
@@ -41,6 +42,8 @@ pub fn read_tail(path: &Path, max: u64) -> io::Result<(Vec<u8>, bool)> {
 }
 
 fn replace(path: &Path, data: &[u8], private: bool) -> io::Result<()> {
+    let linked = path.is_symlink().then(|| std::fs::canonicalize(path).ok()).flatten();
+    let path = linked.as_deref().unwrap_or(path);
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     // Part of the name only: with the whole of a long one the temp file's would be too long.
@@ -164,6 +167,41 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_stays_a_link() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let real = elsewhere.path().join("config.yaml");
+        std::fs::write(&real, "old").unwrap();
+        let link = dir.path().join("config.yaml");
+        symlink(&real, &link).unwrap();
+        atomic_write(&link, b"new").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(&real).unwrap(), b"new");
+        assert_eq!(
+            (names(dir.path()), names(elsewhere.path())),
+            (vec!["config.yaml".into()], vec!["config.yaml".into()])
+        );
+        // One that leads nowhere gives way to the file.
+        let lost = dir.path().join("lost");
+        symlink(dir.path().join("nowhere"), &lost).unwrap();
+        atomic_write(&lost, b"x").unwrap();
+        assert!(!lost.is_symlink());
+        assert_eq!(names(dir.path()), ["config.yaml", "lost"]);
+    }
+
+    /// Times are stored as numbers and compared later: they must come back as they were.
+    #[test]
+    fn stored_times_come_back_exactly() {
+        for n in 0..2000 {
+            let time = 1_766_371_234.0 + f64::from(n) * 0.012_345_678_9;
+            let text = serde_json::to_string(&time).unwrap();
+            assert_eq!(serde_json::from_str::<f64>(&text).unwrap(), time, "{text}");
+        }
     }
 
     #[test]
