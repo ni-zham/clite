@@ -7,7 +7,7 @@
 //! - `tasks/<id>.json`: the tasks other agents sent, one file each, so a restart keeps them:
 //!   what came in, the result or the question, and the work under way. Only the process that
 //!   listens writes them.
-//! - `inbox/<id>/`: the files that came with a task.
+//! - `inbox/<id>/`: the files that came with a task. They go when the task is forgotten.
 //!
 //! The files are small and written atomically; the first two, which every process of the home
 //! may change, under a file lock (never held across an await).
@@ -129,13 +129,18 @@ impl TokenStore {
         found
     }
 
-    /// Note that `peer`'s token was just used (best effort).
+    /// Note that `peer`'s token was just used, to the minute (best effort).
     pub fn touch(&self, peer: &str) {
+        let now = now();
+        let noted = |r: &TokenRecord| r.last_used_at.is_some_and(|at| (now - at).abs() < 60.0);
+        if self.list().iter().any(|r| r.peer == peer && noted(r)) {
+            return;
+        }
         let _ = update_json(&self.path, &self.lock, |records: &mut Vec<TokenRecord>| {
             let record = records.iter_mut().find(|r| r.peer == peer);
             let known = record.is_some();
             if let Some(record) = record {
-                record.last_used_at = Some(now());
+                record.last_used_at = Some(now);
             }
             ((), known)
         });
@@ -248,6 +253,8 @@ impl RunRecord {
 }
 
 pub struct InboundStore {
+    /// `<home>/a2a`
+    home: PathBuf,
     dir: PathBuf,
 }
 
@@ -257,7 +264,12 @@ impl InboundStore {
     }
 
     pub fn at(dir: &Path) -> Self {
-        InboundStore { dir: dir.join("tasks") }
+        InboundStore { home: dir.to_path_buf(), dir: dir.join("tasks") }
+    }
+
+    /// Where the files that come with a task are kept.
+    pub fn inbox(&self, task_id: &str) -> PathBuf {
+        self.home.join("inbox").join(task_id)
     }
 
     fn path(&self, task_id: &str) -> PathBuf {
@@ -291,7 +303,9 @@ impl InboundStore {
         atomic_write_private(&self.path(&record.task.id), text.as_bytes())
     }
 
+    /// Forget a task and the files that came with it.
     pub fn remove(&self, task_id: &str) {
         let _ = std::fs::remove_file(self.path(task_id));
+        let _ = std::fs::remove_dir_all(self.inbox(task_id));
     }
 }

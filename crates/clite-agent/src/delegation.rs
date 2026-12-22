@@ -159,6 +159,7 @@ async fn run_child(
         parent.config().get_u64("delegation.max_iterations").filter(|v| *v > 0).unwrap_or(50) as u32;
     let tools = child_tools(parent, &toolsets);
     let child = parent.spawn_child(route.clone(), provider, tools, max_iterations);
+    let _linked = clite_tools::agents::lend_link(&parent.session_id, &child.session_id);
 
     let goal_preview: String = goal.chars().take(120).collect();
     let mut base = json!({

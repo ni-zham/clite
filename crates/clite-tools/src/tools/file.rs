@@ -44,8 +44,8 @@ impl FileRead {
     }
 }
 
-/// Read up to `max_bytes` without blocking on a file that never delivers data.
-pub(crate) fn read_text(path: &Path, max_bytes: u64) -> std::io::Result<FileRead> {
+/// The first `max_bytes` of a file and its size, without blocking on one that never delivers data.
+pub(crate) fn read_start(path: &Path, max_bytes: u64) -> std::io::Result<(Vec<u8>, u64)> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -57,6 +57,12 @@ pub(crate) fn read_text(path: &Path, max_bytes: u64) -> std::io::Result<FileRead
     let size = file.metadata()?.len();
     let mut raw = Vec::new();
     file.take(max_bytes).read_to_end(&mut raw)?;
+    Ok((raw, size))
+}
+
+/// Read up to `max_bytes` of a text.
+pub(crate) fn read_text(path: &Path, max_bytes: u64) -> std::io::Result<FileRead> {
+    let (raw, size) = read_start(path, max_bytes)?;
     Ok(FileRead::of(&raw, size))
 }
 

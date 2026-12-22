@@ -14,23 +14,39 @@
 //! allows it, with the hop count carried along. The other agent's answer is data, not
 //! instructions.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine;
 use clite_a2a::store::{OutboundRecord, OutboundStore};
-use clite_a2a::types::{CardSummary, Message, Part, Role, SendResult, Task, TaskState};
-use clite_a2a::{AgentsConfig, Client, Trace};
+use clite_a2a::trace::share_link;
+use clite_a2a::types::{CardSummary, Message, Part, Role, SendResult, Task, TaskState, codes};
+use clite_a2a::{AgentsConfig, Client, ClientError, Trace};
 use clite_core::{Config, PermissionMode, Tool, ToolContext};
 use serde_json::{Value, json};
 
+use crate::environments::FileAccess;
 use crate::guard;
 use crate::util::{arg_bool, arg_nonempty, error, error_with};
 
 /// The largest result kept from another agent.
 pub const MAX_RESULT_CHARS: usize = 50_000;
-const POLL: Duration = Duration::from_secs(2);
+/// Between the first two looks at a task; each pause is half as long again as the one before.
+/// The other agent allows only so many requests a minute (30 when it is a C-lite).
+const FIRST_LOOK: Duration = Duration::from_millis(500);
+const LONGEST_PAUSE: Duration = Duration::from_secs(10);
+/// How many looks in a row the other agent may refuse to answer before the wait ends.
+const REFUSALS: u32 = 5;
+/// How long an interrupted wait goes on for the other agent to confirm that it stopped.
+const TAKE_BACK: Duration = Duration::from_secs(5);
+
+/// A subagent's session works for its parent's: the policy and the hops of the task another
+/// agent sent hold there too, for as long as what this returns is kept.
+pub fn lend_link(parent: &str, child: &str) -> Option<impl Drop + Send + use<>> {
+    share_link(parent, child)
+}
 
 pub fn agent_tools() -> Vec<Arc<dyn Tool>> {
     vec![Arc::new(AgentListTool), Arc::new(AgentSendTool), Arc::new(AgentTaskTool), Arc::new(AgentCancelTool)]
@@ -260,17 +276,26 @@ fn build_message(
         Some(Value::String(one)) => vec![one.clone()],
         Some(_) => return Err("files must be a list of paths".into()),
     };
+    let most = config.limits.max_attachment_bytes;
     let mut total = 0usize;
     for file in files {
         let path = crate::resolve_path(ctx, &file);
+        // Only what `read_file` would show.
+        match crate::environments::file_access(ctx)? {
+            FileAccess::Host => {}
+            FileAccess::Confined(_) => crate::environments::confine(ctx, &path)?,
+            FileAccess::Ssh(_) => {
+                return Err("files of the remote host cannot be attached: read what the agent needs with \
+                            read_file and put it in the message"
+                    .into());
+            }
+        }
         guard::check_file_read(&path, ctx)?;
-        let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let (bytes, _) = crate::tools::file::read_start(&path, (most - total) as u64 + 1)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         total += bytes.len();
-        if total > config.limits.max_attachment_bytes {
-            return Err(format!(
-                "files are larger than {} MB together",
-                config.limits.max_attachment_bytes >> 20
-            ));
+        if total > most {
+            return Err(format!("files are larger than {} MB together", most >> 20));
         }
         let name =
             path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
@@ -281,6 +306,79 @@ fn build_message(
     message.context_id = arg_nonempty(args, "context_id");
     message.task_id = arg_nonempty(args, "task_id");
     Ok((message, text))
+}
+
+/// Work passed to another agent.
+#[derive(Clone)]
+struct Errand {
+    ctx: ToolContext,
+    client: Client,
+    agent: String,
+    summary: String,
+}
+
+impl Errand {
+    fn record(&self, task: &Task) {
+        record(&self.ctx, &self.agent, task, &self.summary);
+    }
+
+    /// Look at the task until it is over, asks something, or `limit` has passed. The last thing
+    /// known of it, and why nothing newer is, when the last look failed.
+    async fn follow(&self, mut task: Task, limit: Duration) -> (Task, Option<ClientError>) {
+        let until = Instant::now() + limit;
+        let (mut pause, mut refusals, mut trouble) = (FIRST_LOOK, 0, None);
+        while !(task.status.state.is_terminal() || task.status.state.is_interrupted()) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            tokio::time::sleep(pause.min(left)).await;
+            pause = pause.mul_f64(1.5).min(LONGEST_PAUSE);
+            match self.client.get_task(&task.id).await {
+                Ok(seen) => (task, refusals, trouble) = (seen, 0, None),
+                Err(e) => {
+                    tracing::warn!("a2a_send: checking {} on {}: {e}", task.id, self.agent);
+                    let lost = matches!(e, ClientError::Rpc { code: codes::TASK_NOT_FOUND, .. });
+                    // An agent that cannot be reached may only be restarting.
+                    let away = matches!(e, ClientError::Unreachable(_));
+                    refusals = if away { 0 } else { refusals + 1 };
+                    trouble = Some(e);
+                    if lost || refusals >= REFUSALS {
+                        break;
+                    }
+                }
+            }
+        }
+        (task, trouble)
+    }
+
+    /// Nobody waits any more: cancel the task there, once `task` says which it is. That goes on
+    /// after the short moment in which its outcome is waited for, to tell the user.
+    async fn take_back(self, task: impl Future<Output = Option<Task>> + Send + 'static) -> String {
+        let agent = self.agent.clone();
+        let undo = tokio::spawn(async move {
+            let Some(task) = task.await else { return error("interrupted") };
+            let named = json!({"task_id": task.id});
+            match self.client.cancel_task(&task.id).await {
+                Ok(canceled) => {
+                    self.record(&canceled);
+                    error_with("interrupted: the task was canceled on the other agent", named)
+                }
+                Err(e) => {
+                    self.record(&task);
+                    let why = guard::redact(&e.to_string());
+                    error_with(
+                        format!("interrupted, but the task was not canceled on {}: {why}", self.agent),
+                        named,
+                    )
+                }
+            }
+        });
+        match tokio::time::timeout(TAKE_BACK, undo).await {
+            Ok(Ok(told)) => told,
+            _ => error(format!("interrupted; {agent} has not confirmed yet that it stopped the task")),
+        }
+    }
 }
 
 #[async_trait]
@@ -351,12 +449,32 @@ impl Tool for AgentSendTool {
             .filter(|t| *t > 0)
             .map(Duration::from_secs)
             .unwrap_or(config.limits.task_timeout);
+        if ctx.cancel.is_cancelled() {
+            return error("interrupted");
+        }
+        // The agent is asked to answer at once, also when the result is waited for: its task is
+        // then on record here whatever happens next. A send that has begun is always finished, so
+        // that no work goes on there that nobody here knows of.
+        let errand = Errand { ctx: ctx.clone(), client: client.clone(), agent: agent.clone(), summary };
+        let mut sending = tokio::spawn(async move { client.send_message(message, &trace, true).await });
         let sent = tokio::select! {
             biased;
-            _ = ctx.cancel.cancelled() => return error("interrupted"),
-            r = client.send_message(message, &trace, !wait) => r,
+            _ = ctx.cancel.cancelled() => {
+                let task = async move {
+                    match sending.await {
+                        Ok(Ok(SendResult::Task(task))) => Some(task),
+                        _ => None,
+                    }
+                };
+                return errand.take_back(task).await;
+            }
+            sent = &mut sending => sent,
         };
-        let mut task = match sent {
+        let sent = match sent {
+            Ok(sent) => sent,
+            Err(e) => return error(format!("{agent}: the message could not be sent: {e}")),
+        };
+        let task = match sent {
             Ok(SendResult::Task(task)) => task,
             Ok(SendResult::Message(reply)) => {
                 let text = crate::cap_result(&guard::redact(&reply.text()), MAX_RESULT_CHARS);
@@ -366,32 +484,23 @@ impl Tool for AgentSendTool {
             }
             Err(e) => return error(format!("{agent}: {}", guard::redact(&e.to_string()))),
         };
-        record(ctx, &agent, &task, &summary);
-        if wait {
-            let started = Instant::now();
-            while !(task.status.state.is_terminal() || task.status.state.is_interrupted()) {
-                if started.elapsed() >= limit {
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    _ = ctx.cancel.cancelled() => {
-                        let _ = client.cancel_task(&task.id).await;
-                        record(ctx, &agent, &Task { status: clite_a2a::types::TaskStatus::new(TaskState::Canceled, None), ..task.clone() }, &summary);
-                        return error_with("interrupted: the task was canceled on the other agent", json!({"task_id": task.id}));
-                    }
-                    _ = tokio::time::sleep(POLL) => {}
-                }
-                match client.get_task(&task.id).await {
-                    Ok(t) => task = t,
-                    Err(e) => {
-                        tracing::warn!("a2a_send: checking {} on {agent}: {e}", task.id);
-                    }
-                }
-            }
-            record(ctx, &agent, &task, &summary);
+        errand.record(&task);
+        if !wait {
+            return task_result(&agent, &task).to_string();
         }
-        task_result(&agent, &task).to_string()
+        let followed = ctx.cancel.run_until_cancelled(errand.follow(task.clone(), limit)).await;
+        let Some((task, trouble)) = followed else {
+            return errand.take_back(std::future::ready(Some(task))).await;
+        };
+        errand.record(&task);
+        let mut result = task_result(&agent, &task);
+        if let Some(e) = trouble {
+            result["warning"] = json!(format!(
+                "not up to date, the last look at it failed: {}",
+                guard::redact(&e.to_string())
+            ));
+        }
+        result.to_string()
     }
 }
 

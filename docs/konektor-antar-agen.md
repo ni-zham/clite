@@ -110,6 +110,19 @@ ada minimal satu agen:
 - `a2a_task`: status dan hasil tugas yang pernah dikirim, atau daftar yang terbaru.
 - `a2a_cancel`: batalkan tugas yang masih jalan.
 
+## Menunggu hasil dan lampiran
+
+- `a2a_send` langsung dapat id tugas dan mencatatnya, baru menunggu hasil. Kalau menunggunya
+  terputus, hasilnya masih bisa diambil dengan `a2a_task`.
+- Pesan yang mungkin sudah sampai tidak dikirim lagi lewat alamat lain, supaya pekerjaannya tidak
+  dobel. C-lite bilang terus terang kalau tidak tahu pesannya sampai atau tidak.
+- Menghentikan C-lite selagi menunggu juga membatalkan tugas itu di agen tujuan.
+- Lampiran boleh sampai `agents.limits.max_attachment_mb` per pesan (bawaan 10), termasuk yang
+  dikirim bersama jawaban atas pertanyaan. Yang masuk disimpan di
+  `~/.clite-rust/a2a/inbox/<id tugas>/` dan terhapus bersama tugasnya.
+- Subagent terikat tugas yang sama: batas hop dan larangan meneruskan (`may_forward: false`)
+  berlaku juga untuknya.
+
 ## Izin
 
 Keputusan Bos: agen lain boleh meminta semua tool, dan aksi destruktif tetap minta izin Bos.

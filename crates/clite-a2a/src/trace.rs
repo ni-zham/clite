@@ -20,6 +20,14 @@ pub const TRACE_EXTENSION: &str = "https://github.com/ni-zham/clite/ext/trace/v1
 /// message on to that agent; no target lets the hub choose.
 pub const ROUTE_EXTENSION: &str = "https://github.com/ni-zham/clite/ext/route/v1";
 
+/// The longest path that is kept.
+const MOST_NAMES: usize = 64;
+
+/// A word from another agent as one line of at most `most` characters.
+pub(crate) fn one_line(text: &str, most: usize) -> String {
+    text.chars().filter(|c| !c.is_control()).take(most).collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Trace {
     pub trace_id: String,
@@ -51,6 +59,10 @@ impl Trace {
             .and_then(|t| serde_json::from_value::<Trace>(t.clone()).ok())
             .map(|mut t| {
                 t.max_hops = t.max_hops.min(local_max).max(1);
+                // Names of agents nobody here knows: they stand in prompts and logs.
+                t.path.truncate(MOST_NAMES);
+                t.path = t.path.iter().map(|name| one_line(name, 80)).collect();
+                t.trace_id = one_line(&t.trace_id, 80);
                 t
             })
             .unwrap_or_else(|| Trace {
@@ -101,8 +113,8 @@ impl Trace {
 
 // ── which session works for which incoming task ──────────────────────────────────────────
 
-/// The trace of the incoming task each running session serves, so the `a2a_send` tool in
-/// that session can count the hop (and refuse when the policy forbids passing work on).
+/// The incoming task a running session serves, so the `a2a_send` tool in that session can count
+/// the hop (and refuse when the policy forbids passing work on).
 #[derive(Debug, Clone)]
 pub struct SessionLink {
     pub trace: Trace,
@@ -112,12 +124,25 @@ pub struct SessionLink {
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, SessionLink>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub fn register_session(session_id: &str, link: SessionLink) {
-    SESSIONS.lock().unwrap().insert(session_id.to_string(), link);
+/// A session is linked to its task until this is dropped.
+#[derive(Debug)]
+#[must_use = "the link ends when this is dropped"]
+pub struct Linked(String);
+
+impl Drop for Linked {
+    fn drop(&mut self) {
+        SESSIONS.lock().unwrap().remove(&self.0);
+    }
 }
 
-pub fn unregister_session(session_id: &str) {
-    SESSIONS.lock().unwrap().remove(session_id);
+pub fn link_session(session_id: &str, link: SessionLink) -> Linked {
+    SESSIONS.lock().unwrap().insert(session_id.to_string(), link);
+    Linked(session_id.to_string())
+}
+
+/// The session `child` works for `parent`: what holds for the parent's task holds for it too.
+pub fn share_link(parent: &str, child: &str) -> Option<Linked> {
+    session_link(parent).map(|link| link_session(child, link))
 }
 
 pub fn session_link(session_id: &str) -> Option<SessionLink> {

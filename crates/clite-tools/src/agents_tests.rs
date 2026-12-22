@@ -3,10 +3,11 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use clite_a2a::server::{InboundJob, InboundRunner, Progress, RunOutcome, RunState};
 use clite_a2a::store::{OutboundStore, TokenStore};
-use clite_a2a::trace::{SessionLink, register_session, unregister_session};
+use clite_a2a::trace::{SessionLink, link_session};
 use clite_a2a::{AgentsConfig, Server, Trace};
 use clite_core::{Config, Paths, PermissionMode, Tool, ToolContext, async_trait};
 use serde_json::{Value, json};
@@ -29,6 +30,9 @@ impl InboundRunner for Echo {
         if message.contains("hang") {
             cancel.cancelled().await;
             return RunOutcome { state: RunState::Failed, text: "stopped".into(), session_id: None };
+        }
+        if message.contains("slow") {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
         }
         let files = if job.prompt.contains("Files that came with it") { " +files" } else { "" };
         RunOutcome { state: RunState::Completed, text: format!("echo: {message}{files}"), session_id: None }
@@ -64,8 +68,8 @@ async fn setup() -> Setup {
     std::fs::write(local.path().join(".env"), format!("A2A_TOKEN_HERMES={token}\n")).unwrap();
     let yaml = format!(
         "agents:\n  enabled: true\n  self: {{id: clite}}\n  limits: {{task_timeout: 20}}\n  peers:\n    hermes:\n      \
-         description: riset\n      addresses: [\"{url}\"]\n    nobody:\n      addresses: [\"http://127.0.0.1:1\"]\n      \
-         token_env: NOBODY_TOKEN\n"
+         description: riset\n      timeout: 1\n      addresses: [\"{url}\"]\n    nobody:\n      \
+         addresses: [\"http://127.0.0.1:1\"]\n      token_env: NOBODY_TOKEN\n"
     );
     let config = Arc::new(Config::from_yaml(&yaml).unwrap());
     Setup { _remote: remote, local, config }
@@ -137,6 +141,12 @@ async fn files_and_data_go_with_the_task() {
         AgentSendTool.call(json!({"agent": "hermes", "message": "x", "files": ["nope.txt"]}), &c).await,
     );
     assert!(missing["error"].as_str().unwrap().contains("cannot read"));
+    #[cfg(target_os = "linux")]
+    {
+        let endless = json!({"agent": "hermes", "message": "x", "files": ["/dev/zero"]});
+        let out = parse(AgentSendTool.call(endless, &c).await);
+        assert!(out["error"].as_str().unwrap().contains("larger than"), "{out}");
+    }
 }
 
 #[tokio::test]
@@ -155,7 +165,7 @@ async fn work_from_another_agent_is_passed_on_only_when_allowed() {
     let s = setup().await;
     let mut trace = Trace::origin("ncus", 4);
     trace.hop = 1;
-    register_session(
+    let linked = link_session(
         "s-forbidden",
         SessionLink { trace: trace.clone(), may_forward: false, peer: "ncus".into() },
     );
@@ -165,38 +175,106 @@ async fn work_from_another_agent_is_passed_on_only_when_allowed() {
             .await,
     );
     assert!(out["error"].as_str().unwrap().contains("does not allow"), "{out}");
-    unregister_session("s-forbidden");
+    drop(linked);
 
     let mut spent = Trace::origin("ncus", 2);
     spent.hop = 1;
-    register_session("s-spent", SessionLink { trace: spent, may_forward: true, peer: "ncus".into() });
+    let _spent =
+        link_session("s-spent", SessionLink { trace: spent, may_forward: true, peer: "ncus".into() });
     let out = parse(
         AgentSendTool
             .call(json!({"agent": "hermes", "message": "x"}), &ctx(&s, PermissionMode::Normal, "s-spent"))
             .await,
     );
     assert!(out["error"].as_str().unwrap().contains("no hops left"), "{out}");
-    unregister_session("s-spent");
 
     let mut looped = Trace::origin("hermes", 6);
     looped.hop = 1;
-    register_session("s-loop", SessionLink { trace: looped, may_forward: true, peer: "hermes".into() });
+    let _looped =
+        link_session("s-loop", SessionLink { trace: looped, may_forward: true, peer: "hermes".into() });
     let out = parse(
         AgentSendTool
             .call(json!({"agent": "hermes", "message": "x"}), &ctx(&s, PermissionMode::Normal, "s-loop"))
             .await,
     );
     assert!(out["error"].as_str().unwrap().contains("loop"), "{out}");
-    unregister_session("s-loop");
 
-    register_session("s-ok", SessionLink { trace, may_forward: true, peer: "ncus".into() });
+    let _ok = link_session("s-ok", SessionLink { trace, may_forward: true, peer: "ncus".into() });
     let out = parse(
         AgentSendTool
             .call(json!({"agent": "hermes", "message": "go"}), &ctx(&s, PermissionMode::Normal, "s-ok"))
             .await,
     );
     assert_eq!(out["state"], "completed", "{out}");
-    unregister_session("s-ok");
+}
+
+/// The other agent takes longer than one request may: its task is waited for all the same.
+#[tokio::test]
+async fn work_may_take_longer_than_a_request() {
+    let s = setup().await;
+    let c = ctx(&s, PermissionMode::Normal, "s-slow");
+    let out = parse(AgentSendTool.call(json!({"agent": "hermes", "message": "slow work"}), &c).await);
+    assert_eq!(out["result"], "echo: slow work", "{out}");
+}
+
+#[tokio::test]
+async fn an_interrupted_wait_takes_the_work_back() {
+    let s = setup().await;
+    let c = ctx(&s, PermissionMode::Normal, "s-stop");
+    let store = OutboundStore::for_home(&c.paths);
+    let stop = async {
+        while store.list().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        c.cancel.cancel();
+    };
+    let args = json!({"agent": "hermes", "message": "hang on"});
+    let (out, ()) = tokio::join!(AgentSendTool.call(args, &c), stop);
+    let out = parse(out);
+    assert!(out["error"].as_str().unwrap().contains("was canceled on the other agent"), "{out}");
+    assert_eq!(store.get(out["task_id"].as_str().unwrap()).unwrap().state, "canceled");
+}
+
+/// Interrupted before the other agent has answered: the work is taken back when it does.
+#[tokio::test]
+async fn an_interrupt_during_the_send_takes_the_work_back_too() {
+    let s = setup().await;
+    let c = ctx(&s, PermissionMode::Normal, "s-stop-early");
+    let stop = async {
+        tokio::task::yield_now().await;
+        c.cancel.cancel();
+    };
+    let args = json!({"agent": "hermes", "message": "hang on"});
+    let (out, ()) = tokio::join!(AgentSendTool.call(args, &c), stop);
+    let out = parse(out);
+    assert!(out["error"].as_str().unwrap().contains("was canceled on the other agent"), "{out}");
+    let tasks = OutboundStore::for_home(&c.paths).list();
+    assert_eq!((tasks.len(), tasks[0].state.as_str()), (1, "canceled"));
+    // Stopped before that, nothing is sent.
+    let out = parse(AgentSendTool.call(json!({"agent": "hermes", "message": "hang on"}), &c).await);
+    assert_eq!(out["error"], "interrupted");
+    assert_eq!(OutboundStore::for_home(&c.paths).list().len(), 1);
+}
+
+/// An agent that answers, but does not know the task any more, is not asked for half an hour.
+#[tokio::test]
+async fn a_task_the_agent_lost_ends_the_wait() {
+    let s = setup().await;
+    let c = ctx(&s, PermissionMode::Normal, "s-lost");
+    let config = AgentsConfig::from_config(&c.config).unwrap();
+    let errand = super::Errand {
+        client: super::client(&config, &c, "hermes").unwrap(),
+        ctx: c,
+        agent: "hermes".into(),
+        summary: String::new(),
+    };
+    let mut task = clite_a2a::types::Task::new("gone".into(), "c".into());
+    task.status = clite_a2a::types::TaskStatus::new(clite_a2a::types::TaskState::Working, None);
+    let started = Instant::now();
+    let (task, trouble) = errand.follow(task, Duration::from_secs(60)).await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(task.status.state, clite_a2a::types::TaskState::Working);
+    assert!(trouble.unwrap().to_string().contains("no task gone"));
 }
 
 #[tokio::test]

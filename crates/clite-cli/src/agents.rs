@@ -19,7 +19,7 @@ use clite_a2a::server::{
     InboundJob, InboundRunner, Progress, RunOutcome, RunState, is_listening, restart_prompt,
 };
 use clite_a2a::store::TokenStore;
-use clite_a2a::trace::{SessionLink, register_session, unregister_session};
+use clite_a2a::trace::{SessionLink, link_session};
 use clite_a2a::types::CardSummary;
 use clite_a2a::{AgentsConfig, Client, Server};
 use clite_agent::{Runtime, RuntimeOptions};
@@ -212,14 +212,12 @@ impl InboundRunner for AgentRunner {
             Err(e) => return failed(clite_tools::gate::redact(&format!("could not start a session: {e:#}"))),
         };
         let session_id = rt.session_id();
-        register_session(
-            &session_id,
-            SessionLink {
-                trace: job.trace.clone(),
-                may_forward: job.policy.may_forward,
-                peer: job.peer.clone(),
-            },
-        );
+        let link = SessionLink {
+            trace: job.trace.clone(),
+            may_forward: job.policy.may_forward,
+            peer: job.peer.clone(),
+        };
+        let linked = link_session(&session_id, link);
         let (sink, mut events) = EventSink::channel();
         let relay = {
             let (progress, session_id) = (progress.clone(), session_id.clone());
@@ -247,7 +245,7 @@ impl InboundRunner for AgentRunner {
         if report.as_ref().is_ok_and(|r| r.interrupted) {
             progress.in_session(&session_id); // the relay may not have come to it
         }
-        unregister_session(&session_id);
+        drop(linked);
         let released = session_id.clone();
         let _ = tokio::task::spawn_blocking(move || clite_tools::env::reset_environment(&released)).await;
         let session = Some(session_id);
@@ -715,6 +713,22 @@ mod tests {
         j.policy = clite_a2a::Policy::guest();
         let out = runner.run(j, Progress::none(), CancellationToken::new()).await;
         assert!(!target.exists(), "plan mode wrote a file: {out:?}");
+    }
+
+    /// The policy of the sender and the hops of its task hold for a subagent as well.
+    #[tokio::test]
+    async fn a_subagent_does_not_pass_on_what_the_task_may_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let config = "agents: {enabled: true, peers: {nexa: {addresses: ['http://127.0.0.1:1']}}}";
+        let runner = mock_runner(&home, config);
+        std::fs::write(home.join(".env"), "A2A_TOKEN_NEXA=fake-token-not-real\n").unwrap();
+        let send = r#"!a2a_send {"agent": "nexa", "message": "do it for me"}"#;
+        let ask = serde_json::json!({"goal": send, "toolsets": ["agents"]});
+        let mut j = job(&format!("!delegate_task {ask}"));
+        j.policy.may_forward = false;
+        let out = runner.run(j, Progress::none(), CancellationToken::new()).await;
+        assert!(out.text.contains("policy does not allow passing work on"), "{out:?}");
     }
 
     /// Run `job` and stop it once `ready` holds; how it ended, and the session it named.

@@ -128,7 +128,8 @@ impl Tool for SendFileTool {
         if !path.is_file() {
             return error(format!("no file at {}; check the path and try again", path.display()));
         }
-        if let Err(reason) = check_file_read(&path, ctx) {
+        let readable = crate::environments::confine(ctx, &path).and_then(|()| check_file_read(&path, ctx));
+        if let Err(reason) = readable {
             return error(format!("refusing to send {}: {reason}", path.display()));
         }
         let roots = allowed_roots(ctx);
