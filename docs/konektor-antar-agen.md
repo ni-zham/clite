@@ -125,6 +125,27 @@ Keputusan Bos: agen lain boleh meminta semua tool, dan aksi destruktif tetap min
 - Kebijakan `tamu` bawaan (web dan skill saja, mode plan) bisa dipasang untuk agen yang belum
   dipercaya.
 
+## Kalau C-lite restart
+
+Tugas masuk disimpan di `~/.clite-rust/a2a/tasks/`, satu file per tugas (500 terakhir), jadi tetap
+ada setelah C-lite dihentikan, diperbarui, atau mati mendadak:
+
+- Tugas yang sudah selesai tetap punya hasilnya, dan pertanyaan yang belum dijawab masih bisa
+  dijawab.
+- Tugas yang sedang dikerjakan dilanjutkan di sesi yang sama, dengan id yang sama. Perintah yang
+  sedang jalan ikut berhenti, dan agennya diminta memeriksa dulu sebelum mengulanginya.
+- Izin yang masih menunggu ditutup, lalu ditanyakan lagi.
+- Batas waktunya (`agents.limits.task_timeout`) tetap dihitung dari awal tugas, termasuk selama
+  C-lite mati.
+- Tugas yang sudah tiga kali terpotong karena C-lite mati mendadak dinyatakan gagal, supaya tidak
+  menjatuhkan C-lite terus-menerus. Restart biasa tidak dihitung.
+
+Pengirim yang sedang menunggu jawaban akan terputus. Hasilnya bisa diambil dengan `GetTask` (di
+C-lite: `a2a_task`) memakai id tugas itu.
+
+Satu home hanya punya satu listener: `agents serve` menolak jalan selagi listener gateway aktif, dan
+listener gateway menunggu sampai `agents serve` berhenti.
+
 ## Lewat Nexa
 
 Bila Nexa sudah ada, cukup ubah satu baris per agen:
@@ -141,7 +162,5 @@ Model tetap memanggil `a2a_send` dengan nama `hermes-ops`.
 
 ## Batas yang diketahui
 
-- Tugas masuk disimpan di memori proses: restart melupakannya, dan pengirim akan melihat "task not
-  found".
 - Tugas masuk berjalan di proses listener, belum di proses worker tersendiri seperti `mcp serve`.
 - Push notification, kartu bertanda tangan, dan mTLS belum ada (lihat [ROADMAP](../ROADMAP.md)).

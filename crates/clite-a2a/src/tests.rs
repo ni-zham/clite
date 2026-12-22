@@ -1,7 +1,8 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -12,10 +13,12 @@ use clite_core::{Config, Paths, PermissionMode};
 use crate::client::{Client, ClientError};
 use crate::config::{AgentsConfig, Network};
 use crate::net::{self, Cidr};
-use crate::server::{InboundJob, InboundRunner, Progress, RunOutcome, RunState, Server};
-use crate::store::{OutboundRecord, OutboundStore, TokenStore};
+use crate::server::{
+    InboundJob, InboundRunner, KEEP_TASKS, Progress, RunOutcome, RunState, Server, is_listening,
+};
+use crate::store::{InboundRecord, InboundStore, OutboundRecord, OutboundStore, RunRecord, TokenStore, now};
 use crate::trace::{ROUTE_EXTENSION, TRACE_EXTENSION, Trace};
-use crate::types::{CardSummary, Message, Part, Role, SendResult, Task, TaskState};
+use crate::types::{CardSummary, Message, Part, Role, SendResult, Task, TaskState, TaskStatus};
 
 // ── types ────────────────────────────────────────────────────────────────────────────────
 
@@ -285,15 +288,20 @@ fn outbound_records_update_in_place() {
 // ── client and server together ───────────────────────────────────────────────────────────
 
 /// Answers with what it was asked; asks a question when the message says "ask"; waits for
-/// cancellation when it says "hang".
+/// cancellation when it says "hang" (after a restart only when it says "hang forever").
+#[derive(Default)]
 struct FakeRunner {
     runs: AtomicUsize,
+    jobs: Mutex<Vec<InboundJob>>,
+    told_to_stop: AtomicUsize,
 }
 
 #[async_trait]
 impl InboundRunner for FakeRunner {
     async fn run(&self, job: InboundJob, progress: Progress, cancel: CancellationToken) -> RunOutcome {
         self.runs.fetch_add(1, Ordering::SeqCst);
+        self.jobs.lock().unwrap().push(job.clone());
+        progress.in_session("s0");
         progress.report("thinking");
         let message = job
             .prompt
@@ -302,9 +310,18 @@ impl InboundRunner for FakeRunner {
             .nth(1)
             .unwrap_or("")
             .to_string();
+        if job.restarted && !message.contains("forever") {
+            return RunOutcome {
+                state: RunState::Completed,
+                text: format!("went on in {}", job.resume_session.as_deref().unwrap_or("nowhere")),
+                session_id: job.resume_session,
+            };
+        }
         if message.contains("hang") {
             cancel.cancelled().await;
-            return RunOutcome { state: RunState::Failed, text: "stopped".into(), session_id: None };
+            self.told_to_stop.fetch_add(1, Ordering::SeqCst);
+            let state = if message.contains("but finish") { RunState::Completed } else { RunState::Failed };
+            return RunOutcome { state, text: "stopped".into(), session_id: None };
         }
         if job.resume_session.as_deref() == Some("s1") {
             return RunOutcome {
@@ -353,7 +370,7 @@ async fn harness(extra: Value) -> Harness {
     }
     let config = AgentsConfig::from_value(&section).unwrap();
     let token = TokenStore::for_home(&paths).create("hermes").unwrap();
-    let runner = Arc::new(FakeRunner { runs: AtomicUsize::new(0) });
+    let runner = Arc::new(FakeRunner::default());
     let server = Server::new(config.clone(), paths, runner.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -701,8 +718,7 @@ async fn an_auto_address_comes_from_tailscale() {
         "peers": {"hermes": {"addresses": ["http://127.0.0.1:1"]}},
     }))
     .unwrap();
-    let server =
-        Server::new(config, Paths::at(dir.path()), Arc::new(FakeRunner { runs: AtomicUsize::new(0) }));
+    let server = Server::new(config, Paths::at(dir.path()), Arc::new(FakeRunner::default()));
     let stop = CancellationToken::new();
     let serving = tokio::spawn(server.serve(stop.clone()));
     let c = Client::direct("x", vec![format!("http://127.0.0.1:{port}")], None, Duration::from_secs(2));
@@ -744,4 +760,322 @@ async fn the_doctor_names_what_is_wrong() {
     assert!(has(Level::Fail, "A2A_TOKEN_HERMES"), "{checks:?}");
     assert!(has(Level::Warn, "agents token create hermes"), "{checks:?}");
     assert!(has(Level::Warn, "public address over plain HTTP"), "{checks:?}");
+}
+
+// ── a restart ────────────────────────────────────────────────────────────────────────────
+
+/// A listener on `home` run the way C-lite runs it: a second one on the same home, after the
+/// first has stopped, is a restart.
+struct Listener {
+    runner: Arc<FakeRunner>,
+    client: Client,
+    url: String,
+    token: String,
+    stop: CancellationToken,
+    serving: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+fn start(home: &Path, limits: Value) -> Listener {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut all = json!({"blocking_wait": 5, "rate_per_minute": 1000});
+    all.as_object_mut().unwrap().extend(limits.as_object().unwrap().clone());
+    let config = AgentsConfig::from_value(&json!({
+        "enabled": true,
+        "self": {"id": "clite"},
+        "listen": [{"network": "local", "port": port}],
+        "limits": all,
+        "peers": {"hermes": {"addresses": ["http://127.0.0.1:1"]}},
+    }))
+    .unwrap();
+    let paths = Paths::at(home);
+    let token = TokenStore::for_home(&paths).create("hermes").unwrap();
+    let url = format!("http://127.0.0.1:{port}");
+    let runner = Arc::new(FakeRunner::default());
+    let stop = CancellationToken::new();
+    let serving = tokio::spawn(Server::new(config, paths, runner.clone()).serve(stop.clone()));
+    let client = Client::direct("hermes", vec![url.clone()], Some(token.clone()), Duration::from_secs(10));
+    Listener { runner, client, url, token, stop, serving }
+}
+
+async fn listen(home: &Path, limits: Value) -> Listener {
+    let listener = start(home, limits);
+    listener.answers_within(Duration::from_secs(5)).await;
+    listener
+}
+
+impl Listener {
+    async fn answers_within(&self, limit: Duration) {
+        let begun = Instant::now();
+        while self.client.fetch_card().await.is_err() {
+            assert!(begun.elapsed() < limit, "no listener at {}", self.url);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn send(&self, text: &str, immediately: bool) -> Task {
+        task_of(self.client.send_message(text_message(text), &origin(), immediately).await.unwrap())
+    }
+
+    async fn settled(&self, id: &str) -> Task {
+        let begun = Instant::now();
+        loop {
+            let task = self.client.get_task(id).await.unwrap();
+            if task.status.state != TaskState::Working {
+                return task;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(5), "still working: {task:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn post(&self, method: &str, params: Value) -> reqwest::Response {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        http.post(&self.url).bearer_auth(&self.token).json(&body).send().await.unwrap()
+    }
+
+    /// Stop as C-lite does; a stop that hangs fails the test.
+    async fn stop(self) {
+        let begun = Instant::now();
+        self.stop.cancel();
+        self.serving.await.unwrap().unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(1), "stopping took {:?}", begun.elapsed());
+    }
+}
+
+fn kept(home: &Path) -> Vec<InboundRecord> {
+    InboundStore::for_home(&Paths::at(home)).load()
+}
+
+#[tokio::test]
+async fn results_and_questions_survive_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let before = listen(home.path(), json!({})).await;
+    let hello = text_message("hello");
+    let done = task_of(before.client.send_message(hello.clone(), &origin(), false).await.unwrap());
+    let asked = before.send("ask me", false).await;
+    assert_eq!(asked.status.state, TaskState::InputRequired);
+    before.stop().await;
+
+    let after = listen(home.path(), json!({})).await;
+    let task = after.client.get_task(&done.id).await.unwrap();
+    assert_eq!((task.status.state, task.result_text()), (TaskState::Completed, "echo: hello".into()));
+    let list: Value = after.post("ListTasks", json!({})).await.json().await.unwrap();
+    let ids: Vec<&str> =
+        list["result"]["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [&asked.id, &done.id], "the newest first");
+    let again = task_of(after.client.send_message(hello, &origin(), false).await.unwrap());
+    assert_eq!(again.id, done.id, "a message sent again is the same task");
+    assert_eq!(after.runner.runs.load(Ordering::SeqCst), 0);
+
+    let mut answer = text_message("Jakarta");
+    answer.task_id = Some(asked.id.clone());
+    let answered = task_of(after.client.send_message(answer, &origin(), false).await.unwrap());
+    assert_eq!(
+        (answered.id.as_str(), answered.result_text()),
+        (asked.id.as_str(), "done for Jakarta".into())
+    );
+}
+
+#[tokio::test]
+async fn work_under_way_goes_on_after_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let before = listen(home.path(), json!({})).await;
+    let hanging = before.send("hang", true).await;
+    // Neither a request that waits for the result nor an open stream holds the stop up.
+    let waiting = {
+        let client = Client::direct(
+            "hermes",
+            vec![before.url.clone()],
+            Some(before.token.clone()),
+            Duration::from_secs(10),
+        );
+        tokio::spawn(async move { client.send_message(text_message("hang forever"), &origin(), false).await })
+    };
+    let stream = before.post("SubscribeToTask", json!({"id": hanging.id})).await;
+    while before.runner.runs.load(Ordering::SeqCst) < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let runner = before.runner.clone();
+    before.stop().await;
+    assert_eq!(runner.told_to_stop.load(Ordering::SeqCst), 2, "each run got to end what it started");
+    let waited = task_of(waiting.await.unwrap().unwrap());
+    assert_eq!(waited.status.state, TaskState::Working);
+    assert!(!stream.text().await.unwrap().contains(r#""final":true"#));
+
+    let mut after = listen(home.path(), json!({})).await;
+    let task = after.settled(&hanging.id).await;
+    assert_eq!((task.status.state, task.result_text()), (TaskState::Completed, "went on in s0".into()));
+    // An orderly stop is no failed attempt, however often it comes.
+    for _ in 0..4 {
+        after.stop().await;
+        after = listen(home.path(), json!({})).await;
+        assert_eq!(after.client.get_task(&waited.id).await.unwrap().status.state, TaskState::Working);
+    }
+    let canceled = after.client.cancel_task(&waited.id).await.unwrap();
+    assert_eq!(canceled.status.state, TaskState::Canceled);
+    after.stop().await;
+    let after = listen(home.path(), json!({})).await;
+    assert_eq!(after.client.get_task(&waited.id).await.unwrap().status.state, TaskState::Canceled);
+    assert_eq!(after.runner.runs.load(Ordering::SeqCst), 0);
+}
+
+/// What a process that died leaves behind for the task `id`.
+fn left_behind(id: &str, change: impl FnOnce(&mut InboundRecord)) -> InboundRecord {
+    let mut task = Task::new(id.into(), "c".into());
+    task.status = TaskStatus::new(TaskState::Working, Some("working"));
+    let prompt = crate::server::task_prompt("hermes", &origin(), id, &[], &[]);
+    let mut record = InboundRecord {
+        peer: "hermes".into(),
+        created_at: now(),
+        task,
+        trace: origin(),
+        message_ids: vec![format!("m-{id}")],
+        session_id: Some("s7".into()),
+        run: Some(RunRecord { in_session: true, ..RunRecord::new(prompt) }),
+    };
+    change(&mut record);
+    record
+}
+
+#[tokio::test]
+async fn what_a_crash_left_goes_on_or_fails_with_the_reason() {
+    fn run(record: &mut InboundRecord) -> &mut RunRecord {
+        record.run.as_mut().unwrap()
+    }
+    let home = tempfile::tempdir().unwrap();
+    let store = InboundStore::for_home(&Paths::at(home.path()));
+    let cases = [
+        (left_behind("cut-off", |r| run(r).attempts = 2), TaskState::Completed, "went on in s7"),
+        (
+            left_behind("never-in-the-session", |r| {
+                run(r).in_session = false;
+                r.session_id = None;
+            }),
+            TaskState::Completed,
+            "echo: never-in-the-session",
+        ),
+        (left_behind("too-late", |r| run(r).started_at -= 1801.0), TaskState::Failed, "timed out after 1800"),
+        (left_behind("too-often", |r| run(r).attempts = 3), TaskState::Failed, "died 3 times"),
+        (left_behind("a-stranger", |r| r.peer = "nobody".into()), TaskState::Failed, "no longer one of"),
+        (
+            left_behind("past-its-deadline", |r| r.trace.deadline = Some("2000-01-01T00:00:00Z".into())),
+            TaskState::Failed,
+            "past its deadline",
+        ),
+        (left_behind("without-a-run", |r| r.run = None), TaskState::Failed, "lost"),
+        (
+            left_behind("canceled", |r| {
+                r.task.status = TaskStatus::new(TaskState::Canceled, Some("by hand"))
+            }),
+            TaskState::Canceled,
+            "by hand",
+        ),
+    ];
+    for (record, ..) in &cases {
+        store.put(record).unwrap();
+    }
+    let after = listen(home.path(), json!({})).await;
+    let begun = Instant::now();
+    while kept(home.path()).iter().any(|r| r.run.is_some() && !r.task.status.state.is_terminal()) {
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", kept(home.path()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for (record, state, text) in &cases {
+        let task = kept(home.path()).into_iter().find(|r| r.task.id == record.task.id).unwrap().task;
+        assert_eq!(task.status.state, *state, "{}", task.id);
+        assert!(task.result_text().contains(text), "{}: {}", task.id, task.result_text());
+        if record.peer == "hermes" {
+            assert_eq!(after.client.get_task(&task.id).await.unwrap().result_text(), task.result_text());
+        }
+    }
+    let mut jobs = after.runner.jobs.lock().unwrap().clone();
+    jobs.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+    let taken: Vec<(&str, bool, Option<&str>)> =
+        jobs.iter().map(|j| (j.task_id.as_str(), j.restarted, j.resume_session.as_deref())).collect();
+    assert_eq!(taken, [("cut-off", true, Some("s7")), ("never-in-the-session", false, None)]);
+}
+
+#[tokio::test]
+async fn a_task_out_of_time_is_told_to_stop() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = listen(home.path(), json!({"task_timeout": 1})).await;
+    let (late, just_done) =
+        tokio::join!(listener.send("hang", false), listener.send("hang but finish", false));
+    assert_eq!(late.status.state, TaskState::Failed);
+    assert!(late.result_text().contains("timed out after 1 seconds"), "{}", late.result_text());
+    assert_eq!(just_done.status.state, TaskState::Completed, "what it finished all the same counts");
+    assert_eq!(listener.runner.told_to_stop.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn one_process_of_a_home_listens() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::at(home.path());
+    assert!(!is_listening(&paths));
+    let first = listen(home.path(), json!({})).await;
+    let task = first.send("hang", true).await;
+    assert!(is_listening(&paths));
+    let second = start(home.path(), json!({}));
+    let third = start(home.path(), json!({}));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(second.client.fetch_card().await.is_err());
+    assert_eq!(second.runner.runs.load(Ordering::SeqCst), 0, "the first one still works on it");
+    third.stop().await;
+    first.stop().await;
+    second.answers_within(Duration::from_secs(2)).await;
+    second.stop().await;
+    assert_eq!(kept(home.path())[0].task.id, task.id);
+    assert!(!is_listening(&paths));
+}
+
+#[tokio::test]
+async fn task_files_are_private_and_hold_no_attachments() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = listen(home.path(), json!({})).await;
+    let file = Part::file("c2VjcmV0IGJ5dGVz".into(), "report.pdf", "application/pdf");
+    let message = Message::new(Role::User, vec![Part::text("see the file"), file]);
+    let task = task_of(listener.client.send_message(message, &origin(), false).await.unwrap());
+    let path = crate::store::dir(&Paths::at(home.path())).join(format!("tasks/{}.json", task.id));
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("[file report.pdf]") && !raw.contains("c2VjcmV0"), "{raw}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+}
+
+#[tokio::test]
+async fn the_oldest_tasks_leave_the_disk_too() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = crate::store::dir(&Paths::at(home.path())).join("tasks");
+    std::fs::create_dir_all(&dir).unwrap();
+    let count = || std::fs::read_dir(&dir).unwrap().count();
+    for n in 0..=KEEP_TASKS {
+        let record = left_behind(&format!("t{n}"), |r| {
+            r.created_at = n as f64;
+            r.task.status = TaskStatus::new(TaskState::Completed, None);
+            r.run = None;
+        });
+        std::fs::write(dir.join(format!("t{n}.json")), serde_json::to_vec(&record).unwrap()).unwrap();
+    }
+    // Neither is a task: they are left alone, and do not stand in the way.
+    std::fs::write(dir.join("broken.json"), "{").unwrap();
+    std::fs::write(dir.join("copy.json"), std::fs::read(dir.join("t9.json")).unwrap()).unwrap();
+
+    let listener = listen(home.path(), json!({})).await;
+    assert_eq!(count(), KEEP_TASKS + 2);
+    assert!(!dir.join("t0.json").exists() && dir.join("t1.json").exists());
+    listener.send("one more", false).await;
+    assert_eq!(count(), KEEP_TASKS + 2);
+    assert!(!dir.join("t1.json").exists() && dir.join("t2.json").exists());
+    assert!(dir.join("broken.json").exists() && dir.join("copy.json").exists());
+}
+
+#[test]
+fn a_restart_is_explained_to_the_agent() {
+    let prompt = crate::server::restart_prompt("hermes");
+    assert!(prompt.contains("restarted") && prompt.contains("do not start over"));
+    assert!(prompt.contains("check before you run it again"));
 }

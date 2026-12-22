@@ -8,7 +8,7 @@
 //! - [`config`]: the `agents` section (listeners, peers, policies, limits).
 //! - [`net`]: address ranges, and the read-only `tailscale` questions (ip, whois, status).
 //! - [`trace`]: the hop-count extension against loops.
-//! - [`store`]: incoming tokens (hashed) and the record of tasks sent out.
+//! - [`store`]: incoming tokens (hashed), the tasks other agents sent and those sent out.
 //! - [`client`]: sending to another agent, with address fallback.
 //! - [`doctor`]: what would stop the connector, checked one by one.
 //! - [`server`]: receiving from other agents; the work itself is done by an [`InboundRunner`]

@@ -451,72 +451,138 @@ fn cron_and_goals_from_the_command_line() {
     assert!(stdout(&home.run(&["goals", "remove", &goal])).contains("removed"));
 }
 
-/// Two homes on loopback: one serves as "clite", the other passes it a task with `a2a_send`.
-/// Both run the mock provider, so the whole path (tool, client, HTTP, token, server, runner,
-/// agent session, result) is real except the model.
-#[test]
-fn one_agent_passes_a_task_to_another() {
-    let serving = Home::new();
-    let sending = Home::new();
-    let port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
-    let serving_home = serving.dir.path().join("home");
-    std::fs::create_dir_all(&serving_home).unwrap();
-    std::fs::write(
-        serving_home.join("config.yaml"),
-        format!(
-            "agents:\n  enabled: true\n  self: {{id: clite}}\n  listen:\n    - {{network: local, port: {port}}}\n  \
-             peers:\n    sender:\n      addresses: [\"http://127.0.0.1:1\"]\n"
-        ),
-    )
-    .unwrap();
-    let out = serving.run(&["agents", "token", "create", "sender"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    let token = stdout(&out).trim().to_string();
-    assert!(token.starts_with("clite_a2a_"), "{token}");
-    let out = serving.run(&["agents", "token", "create", "stranger"]);
-    assert_eq!(out.status.code(), Some(1), "a token only for a configured peer");
+/// Two homes on loopback: one listens as "clite", the other is the peer "sender" with its token.
+struct Agents {
+    serving: Home,
+    sending: Home,
+    port: u16,
+}
 
-    let mut server = Command::new(env!("CARGO_BIN_EXE_clite-rust"))
-        .args(["--provider", "mock", "agents", "serve"])
-        .env("CLITE_RUST_HOME", &serving_home)
-        .env_remove("CLITE_HOME")
-        .current_dir(serving.dir.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let started = std::time::Instant::now();
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(started.elapsed().as_secs() < 30, "agents serve did not start");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+impl Agents {
+    fn new() -> Self {
+        let (serving, sending) = (Home::new(), Home::new());
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let write = |home: &Home, name: &str, text: String| {
+            let dir = home.dir.path().join("home");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), text).unwrap();
+        };
+        write(
+            &serving,
+            "config.yaml",
+            format!(
+                "agents:\n  enabled: true\n  self: {{id: clite}}\n  listen:\n    - {{network: local, port: \
+                 {port}}}\n  peers:\n    sender:\n      addresses: [\"http://127.0.0.1:1\"]\n"
+            ),
+        );
+        let out = serving.run(&["agents", "token", "create", "sender"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let token = stdout(&out).trim().to_string();
+        assert!(token.starts_with("clite_a2a_"), "{token}");
+        write(
+            &sending,
+            "config.yaml",
+            format!(
+                "agents:\n  enabled: true\n  self: {{id: sender}}\n  peers:\n    clite:\n      addresses: \
+                 [\"http://127.0.0.1:{port}\"]\n"
+            ),
+        );
+        write(&sending, ".env", format!("A2A_TOKEN_CLITE={token}\n"));
+        Agents { serving, sending, port }
     }
 
-    let sending_home = sending.dir.path().join("home");
-    std::fs::create_dir_all(&sending_home).unwrap();
-    std::fs::write(
-        sending_home.join("config.yaml"),
-        format!(
-            "agents:\n  enabled: true\n  self: {{id: sender}}\n  peers:\n    clite:\n      addresses: \
-             [\"http://127.0.0.1:{port}\"]\n"
-        ),
-    )
-    .unwrap();
-    std::fs::write(sending_home.join(".env"), format!("A2A_TOKEN_CLITE={token}\n")).unwrap();
+    /// `agents serve` with these options, once it listens.
+    fn serve(&self, options: &[&str], model: &str) -> Listening {
+        let server = Listening(
+            Command::new(env!("CARGO_BIN_EXE_clite-rust"))
+                .args(options)
+                .args(["agents", "serve"])
+                .env("CLITE_RUST_HOME", self.serving.dir.path().join("home"))
+                .env("LMSTUDIO_BASE_URL", model)
+                .env("NO_PROXY", "127.0.0.1")
+                .env_remove("CLITE_HOME")
+                .current_dir(self.serving.dir.path())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let started = std::time::Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", self.port)).is_err() {
+            assert!(started.elapsed().as_secs() < 30, "agents serve did not start");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        server
+    }
+}
 
-    let out = sending.run(&["agents", "ping", "clite"]);
+/// `agents serve`, killed when it goes.
+struct Listening(std::process::Child);
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// One agent passes another a task with `a2a_send`. Both run the mock provider, so the whole path
+/// (tool, client, HTTP, token, server, runner, agent session, result) is real except the model.
+#[test]
+fn one_agent_passes_a_task_to_another() {
+    let agents = Agents::new();
+    let out = agents.serving.run(&["agents", "token", "create", "stranger"]);
+    assert_eq!(out.status.code(), Some(1), "a token only for a configured peer");
+
+    let _server = agents.serve(&["--provider", "mock"], "");
+    let out = agents.sending.run(&["agents", "ping", "clite"]);
     assert!(stdout(&out).contains("clite: ok"), "{}{}", stdout(&out), stderr(&out));
-    let out = sending.run(&[
-        "--provider",
-        "mock",
-        "-q",
-        r#"!a2a_send {"agent": "clite", "message": "check the stock"}"#,
-    ]);
-    let _ = server.kill();
-    let _ = server.wait();
+    let send = r#"!a2a_send {"agent": "clite", "message": "check the stock"}"#;
+    let out = agents.sending.run(&["--provider", "mock", "-q", send]);
     let text = stdout(&out);
     assert!(text.contains("completed"), "{text}{}", stderr(&out));
     assert!(text.contains("Task from another AI agent: sender"), "{text}");
+}
+
+/// C-lite is restarted while it works for another agent, which waits: the work goes on and its
+/// result arrives. The result is still there after C-lite is killed.
+#[cfg(unix)]
+#[test]
+fn a_task_from_another_agent_survives_restarts() {
+    let agents = Agents::new();
+    // A model that takes the request and never answers: the task is under way until the restart.
+    let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    model.set_nonblocking(true).unwrap();
+    let base = format!("http://{}/v1", model.local_addr().unwrap());
+    let mut server = agents.serve(&["--provider", "lmstudio", "--model", "silent"], &base);
+    std::thread::scope(|scope| {
+        let send = r#"!a2a_send {"agent": "clite", "message": "check the stock"}"#;
+        let sender = scope.spawn(|| agents.sending.run(&["--provider", "mock", "-q", send]));
+        let started = std::time::Instant::now();
+        let _request = loop {
+            if let Ok(request) = model.accept() {
+                break request;
+            }
+            assert!(started.elapsed().as_secs() < 30, "the model was not asked");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(Command::new("kill").args(["-TERM", &server.0.id().to_string()]).status().unwrap().success());
+        let ended = server.0.wait().unwrap();
+        assert!(ended.success(), "{ended}");
+        server = agents.serve(&["--provider", "mock"], "");
+        let out = sender.join().unwrap();
+        let text = stdout(&out);
+        assert!(text.contains("state: completed"), "{text}{}", stderr(&out));
+        assert!(text.contains("C-lite was restarted while you worked on this task for sender"), "{text}");
+    });
+
+    drop(server);
+    let _server = agents.serve(&["--provider", "mock"], "");
+    let sent = std::fs::read_to_string(agents.sending.dir.path().join("home/a2a/outbound.json")).unwrap();
+    let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(sent.as_array().unwrap().len(), 1, "{sent}");
+    let check = format!(r#"!a2a_task {{"task_id": {}}}"#, sent[0]["task_id"]);
+    let out = agents.sending.run(&["--provider", "mock", "-q", &check]);
+    let text = stdout(&out);
+    assert!(text.contains("state: completed") && text.contains("C-lite was restarted"), "{text}");
 }

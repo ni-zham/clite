@@ -32,6 +32,9 @@ pub const PROTECTED_PATHS: &[&str] = &[
     "tokens.json",
     "shell-hooks-allowlist.json",
     "gateway/pairing.json",
+    // Who may send work, and the work a restart goes on with, under the sender's policy.
+    "a2a/tokens.json",
+    "a2a/tasks",
     "cron/scripts",
     "integrity.json",
     "cron/autonomy/STOP",

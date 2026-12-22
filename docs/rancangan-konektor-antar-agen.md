@@ -20,6 +20,7 @@ Yang berbeda dari rancangan awal:
   antrean otonom (dan Hermes juga memakai awalan `a2a_`).
 - Tipe A2A ditulis sendiri untuk bagian yang dipakai, tanpa dependensi SDK baru.
 - Tugas masuk berjalan di proses listener; pemisahan ke proses worker ada di ROADMAP.
+- Tugas masuk dan keluar disimpan sebagai file JSON di `<home>/a2a/`, bukan di SQLite.
 
 ## Ringkasan keputusan
 

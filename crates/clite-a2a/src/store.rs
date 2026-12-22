@@ -4,10 +4,16 @@
 //!   digests. A token is shown once, when it is created, and never stored.
 //! - `outbound.json`: the tasks C-lite has sent to other agents (who, which task, its last
 //!   known state), so `agent_task` still finds them in a later session.
+//! - `tasks/<id>.json`: the tasks other agents sent, one file each, so a restart keeps them:
+//!   what came in, the result or the question, and the work under way. Only the process that
+//!   listens writes them.
+//! - `inbox/<id>/`: the files that came with a task.
 //!
-//! Both files are small, written atomically, under a file lock (never held across an await).
+//! The files are small and written atomically; the first two, which every process of the home
+//! may change, under a file lock (never held across an await).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -16,6 +22,9 @@ use subtle::ConstantTimeEq;
 
 use clite_core::Paths;
 use clite_state::FileLock;
+
+use crate::trace::Trace;
+use crate::types::Task;
 
 /// Bytes of randomness in a token.
 pub const TOKEN_BYTES: usize = 32;
@@ -28,7 +37,7 @@ pub fn dir(paths: &Paths) -> PathBuf {
     paths.home.join("a2a")
 }
 
-fn now() -> f64 {
+pub(crate) fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
@@ -37,7 +46,11 @@ fn read_list<T: for<'de> Deserialize<'de>>(path: &Path) -> Vec<T> {
 }
 
 fn write_list<T: Serialize>(path: &Path, items: &[T]) -> std::io::Result<()> {
-    let text = serde_json::to_string_pretty(items).map_err(std::io::Error::other)?;
+    write_private(path, items)
+}
+
+fn write_private<T: Serialize + ?Sized>(path: &Path, value: &T) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -202,5 +215,95 @@ impl OutboundStore {
         let excess = records.len().saturating_sub(KEEP_OUTBOUND);
         records.drain(..excess);
         write_list(&self.path, &records)
+    }
+}
+
+// ── tasks received from other agents ─────────────────────────────────────────────────────
+
+/// A task another agent sent, with what a restart needs to answer for it or go on with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InboundRecord {
+    pub peer: String,
+    pub created_at: f64,
+    pub task: Task,
+    pub trace: Trace,
+    /// The messages it took; one of them sent again does not run twice.
+    pub message_ids: Vec<String>,
+    /// The agent session that works on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The work under way. It stays when C-lite stops in the middle, for the next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub prompt: String,
+    pub started_at: f64,
+    /// The session holds the prompt, so the work goes on there instead of starting over.
+    #[serde(default)]
+    pub in_session: bool,
+    /// How many processes took this run up, less those that stopped in an orderly way.
+    pub attempts: u32,
+}
+
+impl RunRecord {
+    pub fn new(prompt: String) -> Self {
+        RunRecord { prompt, started_at: now(), in_session: false, attempts: 1 }
+    }
+
+    /// What is left of `limit`, which counts from the first start and goes on while C-lite is down.
+    pub fn left(&self, limit: Duration) -> Duration {
+        let spent = Duration::try_from_secs_f64((now() - self.started_at).max(0.0)).unwrap_or(limit);
+        limit.saturating_sub(spent)
+    }
+}
+
+pub struct InboundStore {
+    dir: PathBuf,
+}
+
+impl InboundStore {
+    pub fn for_home(paths: &Paths) -> Self {
+        InboundStore::at(&dir(paths))
+    }
+
+    pub fn at(dir: &Path) -> Self {
+        InboundStore { dir: dir.join("tasks") }
+    }
+
+    fn path(&self, task_id: &str) -> PathBuf {
+        self.dir.join(format!("{task_id}.json"))
+    }
+
+    /// Every task on disk, the oldest first. A file that cannot be read is left where it is.
+    pub fn load(&self) -> Vec<InboundRecord> {
+        let Ok(files) = std::fs::read_dir(&self.dir) else { return Vec::new() };
+        let mut records: Vec<InboundRecord> = files
+            .flatten()
+            .map(|f| f.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .filter_map(|path| {
+                let read = std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| serde_json::from_slice(&raw).map_err(|e| e.to_string()))
+                    .and_then(|r: InboundRecord| match self.path(&r.task.id) == path {
+                        true => Ok(r),
+                        false => Err(format!("it holds task {}", r.task.id)),
+                    });
+                read.inspect_err(|e| tracing::warn!("agents: {} is skipped: {e}", path.display())).ok()
+            })
+            .collect();
+        records.sort_by(|a, b| a.created_at.total_cmp(&b.created_at));
+        records
+    }
+
+    pub fn put(&self, record: &InboundRecord) -> std::io::Result<()> {
+        write_private(&self.path(&record.task.id), record)
+    }
+
+    pub fn remove(&self, task_id: &str) {
+        let _ = std::fs::remove_file(self.path(task_id));
     }
 }

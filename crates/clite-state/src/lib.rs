@@ -17,7 +17,7 @@ mod export;
 pub mod insights;
 pub mod journal;
 mod lock;
-pub use lock::FileLock;
+pub use lock::{FileLock, InstanceLock};
 pub mod memory;
 pub mod schema;
 pub mod search;

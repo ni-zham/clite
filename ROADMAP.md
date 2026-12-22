@@ -31,7 +31,7 @@ Pekerjaan yang diketahui masih terbuka.
 Yang belum ada dari [rancangan](docs/rancangan-konektor-antar-agen.md):
 
 - Uji dengan Hermes sungguhan (A2A v1.0) lewat WireGuard dan Tailscale.
-- Tugas masuk di proses worker tersendiri, dan tetap ada setelah restart.
+- Tugas masuk di proses worker tersendiri.
 - Hasil `a2a_send` dengan `wait: false` datang sebagai event, bukan hanya lewat `a2a_task`.
 - Push notification, kartu agen bertanda tangan, mTLS.
 - Pane tugas antar-agen di TUI.

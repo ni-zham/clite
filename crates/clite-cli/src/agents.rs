@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::Subcommand;
-use clite_a2a::server::{InboundJob, InboundRunner, Progress, RunOutcome, RunState};
+use clite_a2a::server::{
+    InboundJob, InboundRunner, Progress, RunOutcome, RunState, is_listening, restart_prompt,
+};
 use clite_a2a::store::TokenStore;
 use clite_a2a::trace::{SessionLink, register_session, unregister_session};
 use clite_a2a::types::CardSummary;
@@ -167,6 +169,10 @@ impl AgentRunner {
             _ => "cli".to_string(),
         };
         let task = format!("a2a-{}", &job.task_id[..job.task_id.len().min(8)]);
+        if job.restarted {
+            // What the process before asked is asked again when it is still needed.
+            home.broker.expire_task(&task, clite_cron::now());
+        }
         let title = format!("Task from {}: {}", job.peer, message_line(&job.prompt));
         let operator = OperatorChannel::new(
             "auto",
@@ -215,23 +221,41 @@ impl InboundRunner for AgentRunner {
             },
         );
         let (sink, mut events) = EventSink::channel();
-        let relay = tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
-                if let AgentEvent::ToolStart { name, .. } = event {
-                    progress.report(format!("using {name}"));
-                }
-            }
-        });
-        let watcher = {
-            let (cancel, rt) = (cancel.clone(), rt.clone());
+        let relay = {
+            let (progress, session_id) = (progress.clone(), session_id.clone());
             tokio::spawn(async move {
-                cancel.cancelled().await;
-                rt.interrupt();
+                let mut stored = false;
+                while let Some(event) = events.recv().await {
+                    match event {
+                        // The first step begins once the prompt is in the session.
+                        AgentEvent::Step { .. } if !stored => {
+                            stored = true;
+                            progress.in_session(&session_id);
+                        }
+                        AgentEvent::ToolStart { name, .. } => progress.report(format!("using {name}")),
+                        _ => {}
+                    }
+                }
             })
         };
-        let report = rt.run_turn_report(job.prompt.clone(), sink).await;
+        let watcher = {
+            let rt = rt.clone();
+            tokio::spawn(async move {
+                cancel.cancelled().await;
+                // Before the turn has begun an interrupt does nothing, so it is repeated.
+                loop {
+                    rt.interrupt();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+        };
+        let prompt = if job.restarted { restart_prompt(&job.peer) } else { job.prompt.clone() };
+        let report = rt.run_turn_report(prompt, sink).await;
         watcher.abort();
         relay.abort();
+        if report.as_ref().is_ok_and(|r| r.interrupted) {
+            progress.in_session(&session_id); // the relay may not have come to it
+        }
         unregister_session(&session_id);
         let released = session_id.clone();
         let _ = tokio::task::spawn_blocking(move || clite_tools::env::reset_environment(&released)).await;
@@ -240,12 +264,12 @@ impl InboundRunner for AgentRunner {
             Err(e) => {
                 RunOutcome { session_id: session, ..failed(clite_tools::gate::redact(&format!("{e:#}"))) }
             }
-            Ok(_) if cancel.is_cancelled() => RunOutcome { session_id: session, ..failed("canceled".into()) },
             Ok(_) if approver.question().is_some() => RunOutcome {
                 state: RunState::InputRequired,
                 text: approver.question().unwrap_or_default(),
                 session_id: session,
             },
+            Ok(r) if r.interrupted => RunOutcome { session_id: session, ..failed("canceled".into()) },
             Ok(r) if r.error.is_some() && r.final_text.trim().is_empty() => RunOutcome {
                 session_id: session,
                 ..failed(clite_tools::gate::redact(r.error.as_deref().unwrap_or("failed")))
@@ -286,23 +310,32 @@ pub fn server(
     Ok(Some(Server::new(agents, paths.clone(), Arc::new(runner))))
 }
 
-/// Start the listener beside the gateway, when configured; it stops with `stop`.
-pub fn spawn_beside_gateway(paths: &Paths, global: &GlobalArgs, stop: CancellationToken) {
-    let config = match Config::load(&paths.config_file()) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    match server(paths, &config, global, Some(Arc::new(clite_cron::scheduler::GatewayDeliverer))) {
-        Ok(Some(server)) => {
-            tokio::spawn(async move {
-                if let Err(e) = server.serve(stop).await {
-                    tracing::warn!("agents: {e:#}");
-                }
-            });
+/// Start the listener beside the gateway, when configured. It waits until the gateway runs,
+/// since a task that goes on after a restart may need the operator's yes at once, and stops with
+/// `stop`; await it then, so that running tasks end their commands and can go on later.
+pub fn spawn_beside_gateway(
+    paths: &Paths,
+    global: &GlobalArgs,
+    stop: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let server = Config::load(&paths.config_file()).ok().and_then(|config| {
+        server(paths, &config, global, Some(Arc::new(clite_cron::scheduler::GatewayDeliverer)))
+            .inspect_err(|e| tracing::warn!("agents: not started: {e}"))
+            .ok()
+            .flatten()
+    });
+    tokio::spawn(async move {
+        let Some(server) = server else { return };
+        while clite_core::messaging::active().is_none() {
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
         }
-        Ok(None) => {}
-        Err(e) => tracing::warn!("agents: not started: {e}"),
-    }
+        if let Err(e) = server.serve(stop).await {
+            tracing::warn!("agents: {e:#}");
+        }
+    })
 }
 
 // ── the command ──────────────────────────────────────────────────────────────────────────
@@ -328,6 +361,12 @@ pub async fn command(
             }
             if agents.listen.is_empty() {
                 eprintln!("Nothing to listen on: add agents.listen (a WireGuard or Tailscale address).");
+                return 1;
+            }
+            if is_listening(paths) {
+                eprintln!(
+                    "Another C-lite process already listens for agents in this home (the gateway does so too)."
+                );
                 return 1;
             }
             let Ok(Some(server)) = server(paths, config, global, None) else { return 1 };
@@ -556,6 +595,7 @@ mod tests {
             policy: clite_a2a::Policy::full(),
             prompt: "x\n<<<AGENT MESSAGE (untrusted)>>>\nbuild the report\n<<<END AGENT MESSAGE>>>".into(),
             resume_session: None,
+            restarted: false,
             trace: clite_a2a::Trace::origin("hermes", 4),
         };
         let approver = runner.approver(&job);
@@ -584,6 +624,7 @@ mod tests {
             policy: clite_a2a::Policy::full(),
             prompt: "<<<AGENT MESSAGE (untrusted)>>>\nclean up\n".into(),
             resume_session: None,
+            restarted: false,
             trace: clite_a2a::Trace::origin("hermes", 4),
         };
         let approver = runner.approver(&job);
@@ -622,6 +663,7 @@ mod tests {
             policy: clite_a2a::Policy::full(),
             prompt: prompt.into(),
             resume_session: None,
+            restarted: false,
             trace: clite_a2a::Trace::origin("hermes", 4),
         }
     }
@@ -682,5 +724,85 @@ mod tests {
         j.policy = clite_a2a::Policy::guest();
         let out = runner.run(j, Progress::none(), CancellationToken::new()).await;
         assert!(!target.exists(), "plan mode wrote a file: {out:?}");
+    }
+
+    /// Run `job` and stop it once `ready` holds; how it ended, and the session it named.
+    async fn cut_off(
+        runner: &AgentRunner,
+        job: InboundJob,
+        ready: impl Fn(&AgentRunner) -> bool,
+    ) -> (RunOutcome, Option<String>) {
+        let named = Arc::new(Mutex::new(None));
+        let progress = {
+            let named = named.clone();
+            Progress::new(|_| {}, move |id| *named.lock().unwrap() = Some(id))
+        };
+        let cancel = CancellationToken::new();
+        let stopping = async {
+            while !ready(runner) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            cancel.cancel();
+        };
+        let both = async { tokio::join!(runner.run(job, progress, cancel.clone()), stopping).0 };
+        let out = tokio::time::timeout(Duration::from_secs(20), both).await.expect("the run did not stop");
+        let named = named.lock().unwrap().clone();
+        (out, named)
+    }
+
+    fn pending(runner: &AgentRunner) -> usize {
+        clite_cron::Autonomy::for_home(&runner.paths, &runner.config).broker.pending().len()
+    }
+
+    #[tokio::test]
+    async fn work_that_was_cut_off_goes_on_in_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = mock_runner(&dir.path().join("home"), "{}");
+        let begun = dir.path().join("begun");
+        let first = job(&format!(r#"!terminal {{"command": "touch {}; sleep 60"}}"#, begun.display()));
+        let (out, named) = cut_off(&runner, first.clone(), |_| begun.exists()).await;
+        assert_eq!((out.state, out.text.as_str()), (RunState::Failed, "canceled"));
+        assert!(named.is_some() && named == out.session_id, "{named:?} {out:?}");
+
+        let next = InboundJob { resume_session: named.clone(), restarted: true, ..first };
+        let out = runner.run(next, Progress::none(), CancellationToken::new()).await;
+        assert_eq!(out.session_id, named);
+        // The mock model answers with what it was told.
+        assert!(out.text.contains("restarted while you worked on this task for hermes"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_comes_before_the_turn_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = mock_runner(&dir.path().join("home"), "{}");
+        let (out, _) = cut_off(&runner, job(r#"!terminal {"command": "sleep 60"}"#), |_| true).await;
+        assert_eq!((out.state, out.text.as_str()), (RunState::Failed, "canceled"));
+    }
+
+    #[tokio::test]
+    async fn no_approval_stays_open_for_a_run_that_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        std::fs::create_dir(&marker).unwrap();
+        let runner = mock_runner(&dir.path().join("home"), "{}");
+        let asking = job(&format!(r#"!terminal {{"command": "rm -rf {}"}}"#, marker.display()));
+        let (out, _) = cut_off(&runner, asking.clone(), |r| pending(r) == 1).await;
+        assert_eq!(out.state, RunState::Failed, "{out:?}");
+        assert!(marker.exists());
+        assert_eq!(pending(&runner), 0);
+
+        // Left by a process that died: closed when the work goes on.
+        let task = format!("a2a-{}", &asking.task_id[..8]);
+        clite_cron::Autonomy::for_home(&runner.paths, &runner.config).broker.request(
+            &task,
+            "x",
+            "run `rm`",
+            "is destructive",
+            1.0,
+        );
+        runner.approver(&asking);
+        assert_eq!(pending(&runner), 1);
+        runner.approver(&InboundJob { restarted: true, ..asking });
+        assert_eq!(pending(&runner), 0);
     }
 }

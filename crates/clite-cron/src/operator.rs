@@ -240,6 +240,14 @@ impl OperatorBroker {
         expired
     }
 
+    /// Expire what `task_id` still waits for: the process that asked died, and nobody would
+    /// hear the answer.
+    pub fn expire_task(&self, task_id: &str, now: f64) {
+        for entry in self.pending().iter().filter(|e| e["task_id"] == task_id) {
+            self.expire(entry["id"].as_str().unwrap_or(""), now);
+        }
+    }
+
     /// Wait until the request is answered: `approved`, `denied` or `expired` (timed out,
     /// stopped, or gone).
     pub async fn wait(
@@ -270,6 +278,19 @@ impl OperatorBroker {
 }
 
 // ── one run's approver ───────────────────────────────────────────────────────────────────
+
+/// A request somebody waits for. Dropped before the answer (the run was stopped meanwhile), it
+/// expires: left open, the operator would allow something nobody does any more.
+struct Waiting<'a> {
+    broker: &'a OperatorBroker,
+    id: &'a str,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.broker.expire(self.id, crate::now());
+    }
+}
 
 /// The approver of one unattended task run: asks the operator in `manual`/`auto`, refuses in
 /// `full`, and turns `clarify` into an escalation.
@@ -350,6 +371,7 @@ impl OperatorChannel {
         let entry = self.broker.request(&self.task_id, &self.title, what, why, crate::now());
         self.asked.fetch_add(1, Ordering::SeqCst);
         let id = entry["id"].as_str().unwrap_or("").to_string();
+        let waiting = Waiting { broker: &self.broker, id: &id };
         if channel == "chat"
             && let Some(deliver) = &self.deliver
         {
@@ -365,6 +387,7 @@ impl OperatorChannel {
             }
         }
         let status = self.broker.wait(&id, self.timeout, self.poll, &self.stop).await;
+        std::mem::forget(waiting); // answered, or expired already
         if status != "approved" {
             self.refused.fetch_add(1, Ordering::SeqCst);
         }
@@ -499,6 +522,28 @@ mod tests {
         quick.poll = Duration::from_millis(5);
         assert_eq!(quick.approve(request("rm -rf build")).await, ApprovalChoice::Deny);
         assert!(b.read().iter().any(|e| e["task_id"] == "t2" && e["status"] == "expired"));
+    }
+
+    #[tokio::test]
+    async fn a_request_nobody_waits_for_any_more_expires() {
+        let (_d, b) = broker();
+        let limit = Duration::from_secs(60);
+        let channel = OperatorChannel::new("auto", "t1", "x", "cli", Value::Null, None, b.clone(), limit);
+        let asking = tokio::spawn(async move { channel.approve(request("rm -rf build")).await });
+        while b.pending().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        asking.abort(); // the run is stopped while it waits
+        let _ = asking.await;
+        assert!(b.pending().is_empty());
+        assert_eq!(b.read()[0]["status"], "expired");
+
+        // A process that dies expires nothing; the next one does it for the task it takes up.
+        b.request("t1", "x", "run `a`", "is destructive", 1.0);
+        b.request("t2", "y", "run `b`", "is destructive", 1.0);
+        b.expire_task("t1", 2.0);
+        let open: Vec<Value> = b.pending().iter().map(|e| e["task_id"].clone()).collect();
+        assert_eq!(open, ["t2"]);
     }
 
     #[tokio::test]

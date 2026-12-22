@@ -3,12 +3,12 @@
 //! 110 seconds to finish; `/restart` exits with 75 so the service manager starts it again.
 //! It also writes the per-user systemd unit or macOS LaunchAgent that keeps it running.
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use clite_core::Paths;
+use clite_state::InstanceLock;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -103,37 +103,22 @@ pub async fn connect_platforms(runner: &Arc<Runner>) -> (Vec<String>, Vec<String
 /// An advisory lock on `<home>/gateway/.service.lock`: one gateway per home. The OS drops it
 /// with the process, so a crash leaves nothing stale.
 pub struct GatewayLock {
-    _file: File,
+    _lock: InstanceLock,
+}
+
+fn lock_path(home: &Path) -> PathBuf {
+    home.join("gateway").join(".service.lock")
 }
 
 impl GatewayLock {
     pub fn acquire(home: &Path) -> anyhow::Result<GatewayLock> {
-        use std::io::Write;
-        let dir = home.join("gateway");
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(".service.lock");
-        let mut file =
-            std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
-        if !try_lock(&file) {
-            anyhow::bail!("A gateway is already running for this home; use `clite-rust gateway status`.");
+        match InstanceLock::try_acquire(&lock_path(home))? {
+            Some(lock) => Ok(GatewayLock { _lock: lock }),
+            None => {
+                anyhow::bail!("A gateway is already running for this home; use `clite-rust gateway status`.")
+            }
         }
-        file.set_len(0)?;
-        write!(file, "{}", std::process::id())?;
-        Ok(GatewayLock { _file: file })
     }
-}
-
-#[cfg(unix)]
-fn try_lock(file: &File) -> bool {
-    use std::os::unix::io::AsRawFd;
-    // SAFETY: flock on a descriptor we own; released when the file is closed.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
-}
-
-#[cfg(not(unix))]
-fn try_lock(file: &File) -> bool {
-    // The standard library's lock (`LockFileEx` on Windows); released when the file is closed.
-    file.try_lock().is_ok()
 }
 
 /// `<home>/gateway/state.json`: what `gateway status` reports about a running gateway.
@@ -158,11 +143,7 @@ pub fn read_state(home: &Path) -> Option<Value> {
 
 /// Whether the gateway that wrote the state file still holds the lock.
 pub fn is_running(home: &Path) -> bool {
-    let path = home.join("gateway").join(".service.lock");
-    match std::fs::OpenOptions::new().read(true).write(true).open(path) {
-        Ok(file) => !try_lock(&file),
-        Err(_) => false,
-    }
+    InstanceLock::is_held(&lock_path(home))
 }
 
 /// Run until `stop` is cancelled or `/restart` is sent; the exit code to leave with.

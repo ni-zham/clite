@@ -8,10 +8,13 @@
 //! are asked to the operator); this module only keeps their state and speaks the protocol.
 //!
 //! Methods: `SendMessage`, `SendStreamingMessage` (SSE), `GetTask`, `CancelTask`,
-//! `SubscribeToTask` (SSE), `ListTasks`, under their v1.0 names and their 0.3 aliases. Tasks
-//! live in memory: a restart forgets them (the sender sees "task not found" and may resend).
+//! `SubscribeToTask` (SSE), `ListTasks`, under their v1.0 names and their 0.3 aliases.
+//!
+//! Tasks outlive the process ([`InboundStore`]): after a restart a finished one still has its
+//! result, a question can still be answered, and work that was cut off goes on in its session
+//! ([`go_on`]), under the id the sender knows. One process of a home listens at a time.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -30,21 +33,31 @@ use base64::Engine;
 use futures::Stream;
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use clite_core::Paths;
+use clite_state::InstanceLock;
 
 use crate::config::{AgentsConfig, Listen, Network, Policy};
 use crate::net::{self, WhoIs};
-use crate::store::TokenStore;
+use crate::store::{InboundRecord, InboundStore, RunRecord, TokenStore, now};
 use crate::trace::{ROUTE_EXTENSION, TRACE_EXTENSION, Trace};
 use crate::types::{
     Artifact, Message, Part, Role, Task, TaskState, TaskStatus, agent_card, canonical_method, codes,
     rpc_error, rpc_result,
 };
 
-/// Tasks kept in memory; the oldest finished ones go first.
+/// Tasks kept, in memory and on disk; the oldest finished ones go first.
 pub const KEEP_TASKS: usize = 500;
+/// How often a run is started again after C-lite died in the middle of it, the first start
+/// included: work that brings C-lite down must not do so forever.
+pub const MAX_ATTEMPTS: u32 = 3;
+/// How long a run that is told to stop has to end its commands and close its session.
+const WIND_DOWN: Duration = Duration::from_secs(10);
+/// Between two tries for an address or the listener lock that is not free yet.
+const RETRY: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(15) };
 /// The largest JSON-RPC request read.
 pub const MAX_REQUEST_BYTES: usize = 32 << 20;
 const WHOIS_TTL: Duration = Duration::from_secs(60);
@@ -61,8 +74,11 @@ pub struct InboundJob {
     pub policy: Policy,
     /// The prompt, with the sender's words fenced as untrusted.
     pub prompt: String,
-    /// The session to continue (an answer to a question the task asked).
+    /// The session to continue (an answer to a question the task asked, or a restart).
     pub resume_session: Option<String>,
+    /// A restart cut this run off, and the session already holds `prompt`: go on from there
+    /// (see [`restart_prompt`]).
+    pub restarted: bool,
     pub trace: Trace,
 }
 
@@ -81,38 +97,63 @@ pub struct RunOutcome {
     pub session_id: Option<String>,
 }
 
-/// Progress lines from a running task (what it is doing now), shown as its status message.
+/// What a running task tells about itself.
 #[derive(Clone)]
-pub struct Progress(Arc<dyn Fn(String) + Send + Sync>);
+pub struct Progress {
+    report: Arc<dyn Fn(String) + Send + Sync>,
+    in_session: Arc<dyn Fn(String) + Send + Sync>,
+}
 
 impl Progress {
-    pub fn new(f: impl Fn(String) + Send + Sync + 'static) -> Self {
-        Progress(Arc::new(f))
+    pub fn new(
+        report: impl Fn(String) + Send + Sync + 'static,
+        in_session: impl Fn(String) + Send + Sync + 'static,
+    ) -> Self {
+        Progress { report: Arc::new(report), in_session: Arc::new(in_session) }
     }
     pub fn none() -> Self {
-        Progress(Arc::new(|_| {}))
+        Progress::new(|_| {}, |_| {})
     }
+    /// What it is doing now, shown as the task's status message.
     pub fn report(&self, text: impl Into<String>) {
-        (self.0)(text.into())
+        (self.report)(text.into())
+    }
+    /// The session `id` holds the prompt now: after a restart the work goes on there.
+    pub fn in_session(&self, id: impl Into<String>) {
+        (self.in_session)(id.into())
     }
 }
 
 #[async_trait]
 pub trait InboundRunner: Send + Sync + 'static {
-    /// Do the work. Cancelled through `cancel` when the sender cancels or the task times out.
+    /// Do the work. Cancelled through `cancel` when the sender cancels, the task times out or
+    /// C-lite stops; the runner then ends what it started and returns.
     async fn run(&self, job: InboundJob, progress: Progress, cancel: CancellationToken) -> RunOutcome;
 }
 
 // ── task state ───────────────────────────────────────────────────────────────────────────
 
 struct Entry {
-    peer: String,
-    task: watch::Sender<Task>,
+    /// The task as it is on disk.
+    record: InboundRecord,
+    /// The task as the sender sees it: the same, with what the run is doing now.
+    live: watch::Sender<Task>,
     cancel: CancellationToken,
-    session_id: Option<String>,
-    message_ids: HashSet<String>,
-    running: bool,
-    trace: Trace,
+}
+
+impl Entry {
+    fn new(record: InboundRecord) -> Entry {
+        let (live, _) = watch::channel(record.task.clone());
+        Entry { record, live, cancel: CancellationToken::new() }
+    }
+    fn running(&self) -> bool {
+        self.record.run.is_some()
+    }
+}
+
+/// No longer working: done, or waiting for the sender.
+fn settled(task: &Task) -> bool {
+    task.status.state.is_terminal() || task.status.state.is_interrupted()
 }
 
 /// A WhoIs answer and when it was asked.
@@ -123,8 +164,12 @@ struct Inner {
     paths: Paths,
     runner: Arc<dyn InboundRunner>,
     tokens: TokenStore,
+    store: InboundStore,
     tasks: Mutex<HashMap<String, Entry>>,
     order: Mutex<VecDeque<String>>,
+    runs: TaskTracker,
+    /// C-lite stops: runs are cut off, open requests and streams end.
+    stopping: CancellationToken,
     rates: Mutex<HashMap<String, VecDeque<Instant>>>,
     whois_cache: Mutex<HashMap<IpAddr, CachedWhois>>,
 }
@@ -154,12 +199,16 @@ fn json_response(status: StatusCode, body: Value) -> Response {
 impl Server {
     pub fn new(config: AgentsConfig, paths: Paths, runner: Arc<dyn InboundRunner>) -> Server {
         let tokens = TokenStore::for_home(&paths);
+        let store = InboundStore::for_home(&paths);
         Server {
             inner: Arc::new(Inner {
                 config,
                 paths,
                 runner,
                 tokens,
+                store,
+                runs: TaskTracker::new(),
+                stopping: CancellationToken::new(),
                 tasks: Mutex::new(HashMap::new()),
                 order: Mutex::new(VecDeque::new()),
                 rates: Mutex::new(HashMap::new()),
@@ -185,25 +234,74 @@ impl Server {
             .with_state(state)
     }
 
-    /// Bind every listener and serve until `stop`. A listener whose address is not there yet
-    /// (the tunnel is down) is retried until it appears; it never falls back to another one.
+    /// Take up the tasks of the process before, bind every listener and serve until `stop`; runs
+    /// that are not done by then are left for the next start. A listener whose address is not
+    /// there yet (the tunnel is down) is retried until it appears; it never falls back to
+    /// another one.
     pub async fn serve(self, stop: CancellationToken) -> anyhow::Result<()> {
         let listeners = self.inner.config.listen.clone();
         if listeners.is_empty() {
             anyhow::bail!("agents.listen is empty: nothing to serve");
         }
-        let mut handles = Vec::new();
+        let Some(_lock) = self.lock_home(&stop).await? else { return Ok(()) };
+        self.restore();
+        let mut listening = JoinSet::new();
         for listen in listeners {
-            let server = self.clone();
-            let stop = stop.clone();
-            handles.push(tokio::spawn(async move { server.serve_one(listen, stop).await }));
+            listening.spawn(self.clone().serve_one(listen, stop.clone()));
         }
-        for handle in handles {
-            if let Ok(Err(e)) = handle.await {
-                tracing::warn!("agent listener stopped: {e:#}");
-            }
+        tokio::select! {
+            _ = stop.cancelled() => {}
+            _ = all_ended(&mut listening) => {}
+        }
+        self.inner.stopping.cancel();
+        self.inner.runs.close();
+        let moment = Duration::from_secs(2);
+        let runs = tokio::time::timeout(WIND_DOWN + moment, self.inner.runs.wait()).await;
+        let replies = tokio::time::timeout(moment, all_ended(&mut listening)).await;
+        if runs.is_err() || replies.is_err() {
+            tracing::warn!("agents: stopped without waiting for the last runs and requests");
         }
         Ok(())
+    }
+
+    /// The right to listen for this home: two processes would both go on with the same tasks.
+    /// Waits while another one has it; None when `stop` comes first.
+    async fn lock_home(&self, stop: &CancellationToken) -> anyhow::Result<Option<InstanceLock>> {
+        let path = lock_path(&self.inner.paths);
+        let mut warned = false;
+        loop {
+            if let Some(lock) = InstanceLock::try_acquire(&path)? {
+                return Ok(Some(lock));
+            }
+            if !warned {
+                tracing::warn!("agents: another C-lite process of this home listens; waiting until it stops");
+                warned = true;
+            }
+            tokio::select! {
+                _ = stop.cancelled() => return Ok(None),
+                _ = tokio::time::sleep(RETRY) => {}
+            }
+        }
+    }
+
+    /// Load what the process before left: settled tasks answer again, cut-off work goes on.
+    fn restore(&self) {
+        let inner = &self.inner;
+        let mut tasks = inner.tasks.lock().unwrap();
+        let mut order = inner.order.lock().unwrap();
+        for mut record in inner.store.load() {
+            let id = record.task.id.clone();
+            if settled(&record.task) {
+                record.run = None; // canceled, and the run had not ended yet
+            }
+            let mut entry = Entry::new(record);
+            if !settled(&entry.record.task) {
+                go_on(inner, &mut entry);
+            }
+            tasks.insert(id.clone(), entry);
+            order.push_back(id);
+        }
+        inner.forget_oldest(&mut tasks, &mut order);
     }
 
     async fn resolve_address(&self, listen: &Listen) -> Result<IpAddr, String> {
@@ -236,7 +334,7 @@ impl Server {
                     }
                     tokio::select! {
                         _ = stop.cancelled() => return Ok(()),
-                        _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                        _ = tokio::time::sleep(RETRY) => {}
                     }
                 }
             }
@@ -257,7 +355,24 @@ impl Server {
 
     /// A snapshot of a task (tests and the CLI).
     pub fn task(&self, id: &str) -> Option<Task> {
-        self.inner.tasks.lock().unwrap().get(id).map(|e| e.task.borrow().clone())
+        self.inner.tasks.lock().unwrap().get(id).map(|e| e.live.borrow().clone())
+    }
+}
+
+fn lock_path(paths: &Paths) -> PathBuf {
+    crate::store::dir(paths).join(".listener.lock")
+}
+
+/// Whether a process of this home listens for other agents now.
+pub fn is_listening(paths: &Paths) -> bool {
+    InstanceLock::is_held(&lock_path(paths))
+}
+
+async fn all_ended(listening: &mut JoinSet<anyhow::Result<()>>) {
+    while let Some(ended) = listening.join_next().await {
+        if let Ok(Err(e)) = ended {
+            tracing::warn!("agent listener stopped: {e:#}");
+        }
     }
 }
 
@@ -296,6 +411,29 @@ fn unauthorized() -> Response {
 }
 
 impl Inner {
+    fn save(&self, record: &InboundRecord) {
+        if let Err(e) = self.store.put(record) {
+            tracing::warn!("agents: a restart will not know task {}: {e}", record.task.id);
+        }
+    }
+
+    /// Make a change to `entry.record` known: on disk first, so nobody is told what a restart
+    /// would take back.
+    fn publish(&self, entry: &Entry) {
+        self.save(&entry.record);
+        entry.live.send_replace(entry.record.task.clone());
+    }
+
+    /// Drop the oldest tasks that are not running, down to [`KEEP_TASKS`].
+    fn forget_oldest(&self, tasks: &mut HashMap<String, Entry>, order: &mut VecDeque<String>) {
+        while order.len() > KEEP_TASKS {
+            let idle = |id: &String| tasks.get(id).is_none_or(|e| !e.running());
+            let Some(old) = order.iter().position(idle).and_then(|at| order.remove(at)) else { break };
+            tasks.remove(&old);
+            self.store.remove(&old);
+        }
+    }
+
     /// Whether `peer` is still under its per-minute request limit (counts this request).
     fn take_rate(&self, peer: &str) -> bool {
         let mut rates = self.rates.lock().unwrap();
@@ -446,15 +584,18 @@ fn owned_task_id(inner: &Inner, peer: &str, params: &Value) -> Result<String, St
         .ok_or_else(|| StartError(codes::INVALID_PARAMS, "id is required".into()))?;
     let tasks = inner.tasks.lock().unwrap();
     match tasks.get(id) {
-        Some(entry) if entry.peer == peer => Ok(id.to_string()),
+        Some(entry) if entry.record.peer == peer => Ok(id.to_string()),
         _ => Err(StartError(codes::TASK_NOT_FOUND, format!("no task {id}"))),
     }
 }
 
 fn get_task(inner: &Inner, peer: &str, params: &Value, legacy: bool) -> Result<Value, RpcError> {
     let id = owned_task_id(inner, peer, params).map_err(|e| (e.0, e.1))?;
-    let tasks = inner.tasks.lock().unwrap();
-    let mut task = tasks[&id].task.borrow().clone();
+    let mut task = {
+        let tasks = inner.tasks.lock().unwrap();
+        let entry = tasks.get(&id).ok_or_else(|| (codes::TASK_NOT_FOUND, format!("no task {id}")))?;
+        entry.live.borrow().clone()
+    };
     match params.get("historyLength").and_then(Value::as_u64) {
         Some(n) if n > 0 => {
             let skip = task.history.len().saturating_sub(n as usize);
@@ -467,17 +608,16 @@ fn get_task(inner: &Inner, peer: &str, params: &Value, legacy: bool) -> Result<V
 
 fn cancel_task(inner: &Inner, peer: &str, params: &Value, legacy: bool) -> Result<Value, RpcError> {
     let id = owned_task_id(inner, peer, params).map_err(|e| (e.0, e.1))?;
-    let tasks = inner.tasks.lock().unwrap();
-    let entry = &tasks[&id];
-    let state = entry.task.borrow().status.state;
+    let mut tasks = inner.tasks.lock().unwrap();
+    let entry = tasks.get_mut(&id).ok_or_else(|| (codes::TASK_NOT_FOUND, format!("no task {id}")))?;
+    let state = entry.record.task.status.state;
     if state.is_terminal() {
         return Err((codes::TASK_NOT_CANCELABLE, format!("task {id} is already {}", state.short())));
     }
     entry.cancel.cancel();
-    entry
-        .task
-        .send_modify(|t| t.status = TaskStatus::new(TaskState::Canceled, Some("canceled by the sender")));
-    let mut task = entry.task.borrow().clone();
+    entry.record.task.status = TaskStatus::new(TaskState::Canceled, Some("canceled by the sender"));
+    inner.publish(entry);
+    let mut task = entry.record.task.clone();
     task.history.clear();
     Ok(task_reply(&task, legacy))
 }
@@ -485,16 +625,17 @@ fn cancel_task(inner: &Inner, peer: &str, params: &Value, legacy: bool) -> Resul
 fn list_tasks(inner: &Inner, peer: &str, params: &Value) -> Result<Value, RpcError> {
     let size =
         params.get("pageSize").and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(50).min(200) as usize;
-    let order = inner.order.lock().unwrap();
+    // In this order everywhere: tasks, then order.
     let tasks = inner.tasks.lock().unwrap();
+    let order = inner.order.lock().unwrap();
     let list: Vec<Value> = order
         .iter()
         .rev()
         .filter_map(|id| tasks.get(id))
-        .filter(|e| e.peer == peer)
+        .filter(|e| e.record.peer == peer)
         .take(size)
         .map(|e| {
-            let mut t = e.task.borrow().clone();
+            let mut t = e.live.borrow().clone();
             t.history.clear();
             serde_json::to_value(t).unwrap_or(Value::Null)
         })
@@ -517,11 +658,10 @@ async fn send_message(
         let tasks = inner.tasks.lock().unwrap();
         tasks
             .get(&task_id)
-            .map(|e| e.task.subscribe())
+            .map(|e| e.live.subscribe())
             .ok_or((codes::INTERNAL, "task vanished".to_string()))?
     };
     if !immediately {
-        let settled = |t: &Task| t.status.state.is_terminal() || t.status.state.is_interrupted();
         let wait = async {
             loop {
                 if settled(&rx.borrow()) {
@@ -532,7 +672,10 @@ async fn send_message(
                 }
             }
         };
-        let _ = tokio::time::timeout(inner.config.limits.blocking_wait, wait).await;
+        tokio::select! {
+            _ = tokio::time::timeout(inner.config.limits.blocking_wait, wait) => {}
+            _ = inner.stopping.cancelled() => {}
+        }
     }
     let mut task = rx.borrow().clone();
     task.history.clear();
@@ -557,13 +700,14 @@ fn start_task(inner: &Arc<Inner>, peer: &str, params: &Value) -> Result<String, 
     if let Some(task_id) = message.task_id.clone() {
         let mut tasks = inner.tasks.lock().unwrap();
         let entry = match tasks.get_mut(&task_id) {
-            Some(e) if e.peer == peer => e,
+            Some(e) if e.record.peer == peer => e,
             _ => return Err(StartError(codes::TASK_NOT_FOUND, format!("no task {task_id}"))),
         };
-        if entry.message_ids.contains(&message.message_id) {
+        let record = &mut entry.record;
+        if record.message_ids.contains(&message.message_id) {
             return Ok(task_id);
         }
-        let state = entry.task.borrow().status.state;
+        let state = record.task.status.state;
         if state != TaskState::InputRequired {
             return Err(StartError(
                 codes::UNSUPPORTED_OPERATION,
@@ -573,37 +717,24 @@ fn start_task(inner: &Arc<Inner>, peer: &str, params: &Value) -> Result<String, 
                 ),
             ));
         }
-        entry.message_ids.insert(message.message_id.clone());
+        record.message_ids.push(message.message_id.clone());
+        record.run = Some(RunRecord::new(answer_prompt(peer, &message.text())));
+        let mut incoming = without_bytes(message);
+        incoming.context_id = Some(record.task.context_id.clone());
+        record.task.history.push(incoming);
+        record.task.status = TaskStatus::new(TaskState::Working, Some("continuing with the answer"));
         entry.cancel = CancellationToken::new();
-        entry.running = true;
-        let context_id = entry.task.borrow().context_id.clone();
-        let mut incoming = message.clone();
-        incoming.context_id = Some(context_id.clone());
-        entry.task.send_modify(|t| {
-            t.history.push(incoming);
-            t.status = TaskStatus::new(TaskState::Working, Some("continuing with the answer"));
-        });
-        let prompt = answer_prompt(peer, &message.text());
-        let job = InboundJob {
-            task_id: task_id.clone(),
-            context_id,
-            peer: peer.to_string(),
-            policy: config.policy_for(peer),
-            prompt,
-            resume_session: entry.session_id.clone(),
-            trace: entry.trace.clone(),
-        };
-        let (sender, cancel) = (entry.task.clone(), entry.cancel.clone());
-        drop(tasks);
-        spawn_run(inner.clone(), job, sender, cancel);
+        inner.publish(entry);
+        spawn_run(inner, entry);
         return Ok(task_id);
     }
 
     // The same message sent again (a retry after a dropped connection): the same task.
     {
         let tasks = inner.tasks.lock().unwrap();
-        if let Some((id, _)) =
-            tasks.iter().find(|(_, e)| e.peer == peer && e.message_ids.contains(&message.message_id))
+        if let Some((id, _)) = tasks
+            .iter()
+            .find(|(_, e)| e.record.peer == peer && e.record.message_ids.contains(&message.message_id))
         {
             return Ok(id.clone());
         }
@@ -614,7 +745,7 @@ fn start_task(inner: &Arc<Inner>, peer: &str, params: &Value) -> Result<String, 
     let task_id = uuid::Uuid::new_v4().to_string();
     let context_id = message.context_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let mut task = Task::new(task_id.clone(), context_id.clone());
-    let mut incoming = message.clone();
+    let mut incoming = without_bytes(message.clone());
     incoming.task_id = Some(task_id.clone());
     incoming.context_id = Some(context_id.clone());
     task.history.push(incoming);
@@ -629,7 +760,8 @@ fn start_task(inner: &Arc<Inner>, peer: &str, params: &Value) -> Result<String, 
     {
         Some(format!("{} is not a hub: it cannot pass work on to '{target}'", config.name))
     } else {
-        let running = inner.tasks.lock().unwrap().values().filter(|e| e.peer == peer && e.running).count();
+        let tasks = inner.tasks.lock().unwrap();
+        let running = tasks.values().filter(|e| e.record.peer == peer && e.running()).count();
         (running >= config.limits.max_concurrent)
             .then(|| format!("busy: {running} tasks from {peer} are already running"))
     };
@@ -643,121 +775,206 @@ fn start_task(inner: &Arc<Inner>, peer: &str, params: &Value) -> Result<String, 
         Err(e) => Some(e),
     });
 
-    if let Some(why) = &refusal {
-        task.status = TaskStatus::new(TaskState::Rejected, Some(why));
-    }
-    let (sender, _) = watch::channel(task);
-    let cancel = CancellationToken::new();
-    let entry = Entry {
-        peer: peer.to_string(),
-        task: sender.clone(),
-        cancel: cancel.clone(),
-        session_id: None,
-        message_ids: HashSet::from([message.message_id.clone()]),
-        running: refusal.is_none(),
-        trace: trace.clone(),
+    let run = match refusal {
+        Some(why) => {
+            task.status = TaskStatus::new(TaskState::Rejected, Some(&why));
+            None
+        }
+        None => {
+            task.status = TaskStatus::new(TaskState::Working, Some("working"));
+            let data: Vec<String> = message
+                .parts
+                .iter()
+                .filter_map(|p| p.data.as_ref())
+                .map(|d| serde_json::to_string_pretty(d).unwrap_or_default())
+                .collect();
+            Some(RunRecord::new(task_prompt(peer, &trace, &message.text(), &attachments, &data)))
+        }
     };
-    insert(inner, task_id.clone(), entry);
-    if refusal.is_some() {
-        return Ok(task_id);
-    }
-    let data: Vec<String> = message
-        .parts
-        .iter()
-        .filter_map(|p| p.data.as_ref())
-        .map(|d| serde_json::to_string_pretty(d).unwrap_or_default())
-        .collect();
-    let prompt = task_prompt(peer, &trace, &message.text(), &attachments, &data);
-    let job = InboundJob {
-        task_id: task_id.clone(),
-        context_id,
+    let mut tasks = inner.tasks.lock().unwrap();
+    let mut order = inner.order.lock().unwrap();
+    let entry = Entry::new(InboundRecord {
         peer: peer.to_string(),
-        policy: config.policy_for(peer),
-        prompt,
-        resume_session: None,
+        created_at: now(),
+        task,
         trace,
-    };
-    spawn_run(inner.clone(), job, sender, cancel);
+        message_ids: vec![message.message_id],
+        session_id: None,
+        run,
+    });
+    inner.save(&entry.record);
+    spawn_run(inner, &entry);
+    tasks.insert(task_id.clone(), entry);
+    order.push_back(task_id.clone());
+    inner.forget_oldest(&mut tasks, &mut order);
     Ok(task_id)
 }
 
-fn insert(inner: &Inner, id: String, entry: Entry) {
-    let mut tasks = inner.tasks.lock().unwrap();
-    let mut order = inner.order.lock().unwrap();
-    tasks.insert(id.clone(), entry);
-    order.push_back(id);
-    while order.len() > KEEP_TASKS {
-        // The oldest task that is not running.
-        let Some(pos) = order.iter().position(|id| tasks.get(id).is_none_or(|e| !e.running)) else { break };
-        if let Some(old) = order.remove(pos) {
-            tasks.remove(&old);
+/// A message as the history keeps it: a file by its name only, its bytes are in the inbox.
+fn without_bytes(mut message: Message) -> Message {
+    for part in message.parts.iter_mut().filter(|p| p.raw.is_some()) {
+        *part = Part::text(format!("[file {}]", part.filename.as_deref().unwrap_or("without a name")));
+    }
+    message
+}
+
+/// Take up a task the process before left at work: on in its session, or from its prompt when
+/// the session never got it. Its time limit does not start again. What nobody wants any more, or
+/// brought C-lite down too often, fails.
+fn go_on(inner: &Arc<Inner>, entry: &mut Entry) {
+    let record = &mut entry.record;
+    let limit = inner.config.limits.task_timeout;
+    let refusal = match &mut record.run {
+        _ if !inner.config.peers.contains_key(&record.peer) => {
+            Some(format!("{} is no longer one of the agents C-lite works for", record.peer))
         }
+        None => Some("lost when C-lite was restarted".to_string()),
+        Some(run) if run.left(limit).is_zero() => {
+            Some(format!("timed out after {} seconds; C-lite was down for part of them", limit.as_secs()))
+        }
+        Some(run) if run.attempts >= MAX_ATTEMPTS => {
+            Some(format!("given up: C-lite died {} times while it worked on this", run.attempts))
+        }
+        Some(run) => {
+            run.attempts += 1;
+            record.trace.admit(&inner.config.id).err()
+        }
+    };
+    record.task.status = match &refusal {
+        Some(why) => TaskStatus::new(TaskState::Failed, Some(why)),
+        None => TaskStatus::new(TaskState::Working, Some("going on after a restart")),
+    };
+    if refusal.is_some() {
+        record.run = None;
+    }
+    inner.publish(entry);
+    spawn_run(inner, entry);
+}
+
+/// Start the run in `entry.record` (without one: nothing to do) and keep how it ends. Called
+/// with the task table locked, so the end waits until the task is in it.
+fn spawn_run(inner: &Arc<Inner>, entry: &Entry) {
+    let record = &entry.record;
+    let Some(run) = &record.run else { return };
+    let task_id = record.task.id.clone();
+    let job = InboundJob {
+        task_id: task_id.clone(),
+        context_id: record.task.context_id.clone(),
+        peer: record.peer.clone(),
+        policy: inner.config.policy_for(&record.peer),
+        prompt: run.prompt.clone(),
+        resume_session: record.session_id.clone(),
+        restarted: run.in_session,
+        trace: record.trace.clone(),
+    };
+    let progress = {
+        let live = entry.live.clone();
+        let (keeper, id) = (inner.clone(), task_id.clone());
+        Progress::new(
+            move |text: String| {
+                live.send_if_modified(|t| {
+                    if t.status.state != TaskState::Working {
+                        return false;
+                    }
+                    t.status = TaskStatus::new(TaskState::Working, Some(&text));
+                    true
+                });
+            },
+            move |session: String| {
+                let mut tasks = keeper.tasks.lock().unwrap();
+                let Some(entry) = tasks.get_mut(&id) else { return };
+                if let Some(run) = &mut entry.record.run {
+                    run.in_session = true;
+                    entry.record.session_id = Some(session);
+                    keeper.save(&entry.record);
+                }
+            },
+        )
+    };
+    let left = run.left(inner.config.limits.task_timeout);
+    let cancel = entry.cancel.clone();
+    let inner = inner.clone();
+    inner.runs.clone().spawn(async move {
+        let outcome = run_to_end(&inner, job, progress, cancel, left).await;
+        let mut tasks = inner.tasks.lock().unwrap();
+        if let Some(entry) = tasks.get_mut(&task_id) {
+            end_run(&inner, entry, outcome);
+        }
+    });
+}
+
+/// Why a run was told to stop before it was done.
+enum Cut {
+    Stopping,
+    OutOfTime,
+}
+
+/// Run `job` until it is done, C-lite stops or the time `left` is up. A run that is told to stop
+/// gets a moment to end its commands and close its session; what it finished all the same counts.
+async fn run_to_end(
+    inner: &Inner,
+    job: InboundJob,
+    progress: Progress,
+    cancel: CancellationToken,
+    left: Duration,
+) -> Result<RunOutcome, Cut> {
+    if inner.stopping.is_cancelled() {
+        return Err(Cut::Stopping);
+    }
+    let mut run = inner.runner.run(job, progress, cancel.clone());
+    let cut = tokio::select! {
+        biased;
+        outcome = &mut run => return Ok(outcome),
+        _ = inner.stopping.cancelled() => Cut::Stopping,
+        _ = tokio::time::sleep(left) => Cut::OutOfTime,
+    };
+    cancel.cancel();
+    match tokio::time::timeout(WIND_DOWN, run).await {
+        Ok(outcome) if outcome.state != RunState::Failed => Ok(outcome),
+        _ => Err(cut),
     }
 }
 
-fn spawn_run(inner: Arc<Inner>, job: InboundJob, sender: watch::Sender<Task>, cancel: CancellationToken) {
-    let task_id = job.task_id.clone();
-    sender.send_modify(|t| {
-        if t.status.state == TaskState::Submitted {
-            t.status = TaskStatus::new(TaskState::Working, Some("working"));
-        }
-    });
-    let progress = {
-        let sender = sender.clone();
-        Progress::new(move |text: String| {
-            sender.send_if_modified(|t| {
-                if t.status.state != TaskState::Working {
-                    return false;
-                }
-                t.status = TaskStatus::new(TaskState::Working, Some(&text));
-                true
-            });
-        })
-    };
-    tokio::spawn(async move {
-        let limit = inner.config.limits.task_timeout;
-        let run = inner.runner.run(job, progress, cancel.clone());
-        let outcome = tokio::time::timeout(limit, run).await;
-        let canceled = sender.borrow().status.state == TaskState::Canceled;
-        let session = match &outcome {
-            Ok(o) => o.session_id.clone(),
-            Err(_) => None,
-        };
-        if !canceled {
-            sender.send_modify(|t| match outcome {
-                Ok(o) => match o.state {
-                    RunState::Completed => {
-                        t.artifacts.push(Artifact {
-                            artifact_id: uuid::Uuid::new_v4().to_string(),
-                            name: Some("result".into()),
-                            parts: vec![Part::text(o.text.clone())],
-                        });
-                        t.history.push(agent_message(&o.text, t));
-                        t.status = TaskStatus::new(TaskState::Completed, None);
-                    }
-                    RunState::Failed => t.status = TaskStatus::new(TaskState::Failed, Some(&o.text)),
-                    RunState::InputRequired => {
-                        t.history.push(agent_message(&o.text, t));
-                        t.status = TaskStatus::new(TaskState::InputRequired, Some(&o.text));
-                    }
-                },
-                Err(_) => {
-                    cancel.cancel();
-                    t.status = TaskStatus::new(
-                        TaskState::Failed,
-                        Some(&format!("timed out after {} seconds", limit.as_secs())),
-                    );
-                }
-            });
-        }
-        let mut tasks = inner.tasks.lock().unwrap();
-        if let Some(entry) = tasks.get_mut(&task_id) {
-            entry.running = false;
-            if session.is_some() {
-                entry.session_id = session;
+fn end_run(inner: &Inner, entry: &mut Entry, outcome: Result<RunOutcome, Cut>) {
+    let record = &mut entry.record;
+    let task = &mut record.task;
+    match outcome {
+        _ if task.status.state == TaskState::Canceled => {}
+        Err(Cut::Stopping) => {
+            // Left for the next start. An orderly stop does not count as an attempt.
+            if let Some(run) = &mut record.run {
+                run.attempts = run.attempts.saturating_sub(1);
             }
+            inner.save(record);
+            return;
         }
-    });
+        Err(Cut::OutOfTime) => {
+            let limit = inner.config.limits.task_timeout.as_secs();
+            task.status =
+                TaskStatus::new(TaskState::Failed, Some(&format!("timed out after {limit} seconds")));
+        }
+        Ok(o) => {
+            match o.state {
+                RunState::Completed => {
+                    task.artifacts.push(Artifact {
+                        artifact_id: uuid::Uuid::new_v4().to_string(),
+                        name: Some("result".into()),
+                        parts: vec![Part::text(o.text.clone())],
+                    });
+                    task.history.push(agent_message(&o.text, task));
+                    task.status = TaskStatus::new(TaskState::Completed, None);
+                }
+                RunState::Failed => task.status = TaskStatus::new(TaskState::Failed, Some(&o.text)),
+                RunState::InputRequired => {
+                    task.history.push(agent_message(&o.text, task));
+                    task.status = TaskStatus::new(TaskState::InputRequired, Some(&o.text));
+                }
+            }
+            record.session_id = o.session_id.or(record.session_id.take());
+        }
+    }
+    record.run = None;
+    inner.publish(entry);
 }
 
 fn agent_message(text: &str, task: &Task) -> Message {
@@ -851,6 +1068,19 @@ pub fn answer_prompt(peer: &str, text: &str) -> String {
     )
 }
 
+/// The prompt that goes on with a task after a restart; its session holds the work so far.
+pub fn restart_prompt(peer: &str) -> String {
+    format!(
+        "[C-lite was restarted while you worked on this task for {peer}]\n\
+         What is above still counts: go on from there, do not start over. If something above reads as \
+         interrupted, that was the restart; nobody asked you to stop. What ran at that moment may be done, \
+         half done or not done: check before you run it again. Your shell starts in its first directory \
+         again, and processes you left in the background are gone or out of your reach.\n\
+         If you asked {peer} something and no answer is above, ask again with `clarify`. Your final answer \
+         still goes to {peer}."
+    )
+}
+
 // ── streaming ────────────────────────────────────────────────────────────────────────────
 
 fn stream_event(id: &Value, payload: Value) -> Event {
@@ -858,9 +1088,8 @@ fn stream_event(id: &Value, payload: Value) -> Event {
 }
 
 fn status_payload(task: &Task, legacy: bool) -> Value {
-    let done = task.status.state.is_terminal() || task.status.state.is_interrupted();
-    let update =
-        json!({"taskId": task.id, "contextId": task.context_id, "status": task.status, "final": done});
+    let update = json!({"taskId": task.id, "contextId": task.context_id, "status": task.status,
+                        "final": settled(task)});
     if legacy {
         let mut v = update;
         v["kind"] = json!("status-update");
@@ -882,7 +1111,8 @@ fn artifact_payload(task: &Task, artifact: &Artifact, legacy: bool) -> Value {
     }
 }
 
-/// An SSE stream of one task: its snapshot, then each change, ending when it settles.
+/// An SSE stream of one task: its snapshot, then each change, ending when it settles (or when
+/// C-lite stops; the sender subscribes again after the restart).
 fn stream(
     inner: Arc<Inner>,
     task_id: String,
@@ -890,34 +1120,38 @@ fn stream(
     legacy: bool,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     use futures::StreamExt;
-    let rx = inner.tasks.lock().unwrap().get(&task_id).map(|e| e.task.subscribe());
+    let rx = inner.tasks.lock().unwrap().get(&task_id).map(|e| e.live.subscribe());
+    let stopping = inner.stopping.clone();
     let state = (rx, id, true, 0usize, false);
-    let batches = futures::stream::unfold(state, move |(rx, id, first, sent_artifacts, done)| async move {
-        if done {
-            return None;
+    let batches = futures::stream::unfold(state, move |(rx, id, first, sent_artifacts, done)| {
+        let stopping = stopping.clone();
+        async move {
+            if done {
+                return None;
+            }
+            let mut rx = rx?;
+            if first {
+                let mut task = rx.borrow_and_update().clone();
+                task.history.clear();
+                let done = settled(&task);
+                let payload = if legacy { task.legacy_json() } else { json!({"task": task}) };
+                let artifacts = task.artifacts.len();
+                return Some((vec![stream_event(&id, payload)], (Some(rx), id, false, artifacts, done)));
+            }
+            tokio::select! {
+                changed = rx.changed() => changed.ok()?,
+                _ = stopping.cancelled() => return None,
+            }
+            let task = rx.borrow_and_update().clone();
+            let mut events: Vec<Event> = task
+                .artifacts
+                .iter()
+                .skip(sent_artifacts)
+                .map(|artifact| stream_event(&id, artifact_payload(&task, artifact, legacy)))
+                .collect();
+            events.push(stream_event(&id, status_payload(&task, legacy)));
+            Some((events, (Some(rx), id, false, task.artifacts.len(), settled(&task))))
         }
-        let mut rx = rx?;
-        if first {
-            let mut task = rx.borrow_and_update().clone();
-            task.history.clear();
-            let settled = task.status.state.is_terminal() || task.status.state.is_interrupted();
-            let payload = if legacy { task.legacy_json() } else { json!({"task": task}) };
-            let artifacts = task.artifacts.len();
-            return Some((vec![stream_event(&id, payload)], (Some(rx), id, false, artifacts, settled)));
-        }
-        if rx.changed().await.is_err() {
-            return None;
-        }
-        let task = rx.borrow_and_update().clone();
-        let settled = task.status.state.is_terminal() || task.status.state.is_interrupted();
-        let mut events: Vec<Event> = task
-            .artifacts
-            .iter()
-            .skip(sent_artifacts)
-            .map(|artifact| stream_event(&id, artifact_payload(&task, artifact, legacy)))
-            .collect();
-        events.push(stream_event(&id, status_payload(&task, legacy)));
-        Some((events, (Some(rx), id, false, task.artifacts.len(), settled)))
     });
     let events = batches.flat_map(|batch| futures::stream::iter(batch.into_iter().map(Ok)));
     Sse::new(events).keep_alive(KeepAlive::default())

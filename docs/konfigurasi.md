@@ -354,7 +354,7 @@ Mati secara bawaan. Panduan lengkap: [konektor-antar-agen.md](konektor-antar-age
 | `agents.limits.max_hops` | `4` | Batas agen yang dilewati satu pekerjaan |
 | `agents.limits.max_concurrent` | `2` | Tugas bersamaan dari satu agen |
 | `agents.limits.rate_per_minute` | `30` | Permintaan per menit dari satu agen |
-| `agents.limits.task_timeout` | `1800` | Detik sebelum tugas masuk dihentikan |
+| `agents.limits.task_timeout` | `1800` | Detik sebelum tugas masuk dihentikan, dihitung dari awal tugas termasuk selama C-lite mati |
 | `agents.limits.max_attachment_mb` | `10` | Total ukuran lampiran per pesan |
 | `agents.limits.blocking_wait` | `60` | Detik `SendMessage` menunggu hasil sebelum menjawab "masih bekerja" |
 | `agents.tailscale.command` | `tailscale` | CLI untuk `ip`, `whois`, `status` |
