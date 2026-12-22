@@ -17,17 +17,20 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
-use clite_core::hooks::bus_for;
-use clite_core::{Config, Paths};
+use clite_core::hooks::{Hook, bus_for};
+use clite_core::{Config, FileLock, NamedLocks, Paths};
+use clite_cron::discovery::Discoverer;
 use once_cell::sync::Lazy;
 use serde_json::{Value, json};
 
 use super::manifest::{
     KIND_EXCLUSIVE, ManifestError, PluginManifest, RESERVED_DIRS, load_manifest, validate_plugin_name,
 };
-use super::shell_hooks::{self, ShellHook};
+use super::shell_hooks::{self, SHELL_HOOKS_OWNER, ShellHook};
+use crate::whole::remove_directory;
 
 pub const SOURCE_USER: &str = "user";
 pub const SOURCE_PROJECT: &str = "project";
@@ -89,11 +92,9 @@ impl PluginInfo {
     }
 }
 
-#[derive(Default)]
 struct HomeState {
     plugins: BTreeMap<String, PluginInfo>,
     pending_shell_hooks: Vec<ShellHook>,
-    loaded: bool,
 }
 
 static STATES: Lazy<Mutex<HashMap<PathBuf, HomeState>>> = Lazy::new(Default::default);
@@ -158,8 +159,15 @@ fn gate(info: &PluginInfo, config: &Config) -> &'static str {
     "not_enabled"
 }
 
-/// What loading `info` adds: its hooks registered on the bus. Sets its status.
-fn load(paths: &Paths, info: &mut PluginInfo) {
+/// What the loaded plugins and `config.yaml` have running in this process.
+#[derive(Default)]
+struct Running {
+    hooks: Vec<Hook>,
+    discoverers: Vec<(String, Discoverer)>,
+}
+
+/// Load `info`: what it brings goes into `running`, how it went into its status.
+fn load(paths: &Paths, info: &mut PluginInfo, hook_limit: Option<Duration>, running: &mut Running) {
     let missing: Vec<String> =
         info.manifest.requires_env.iter().filter(|v| paths.secret(v).is_none()).cloned().collect();
     if !missing.is_empty() {
@@ -178,10 +186,10 @@ fn load(paths: &Paths, info: &mut PluginInfo) {
             .into();
         return;
     }
-    shell_hooks::register_hooks(paths, info.name(), &hooks);
+    running.hooks.extend(shell_hooks::for_bus(info.name(), &hooks, hook_limit));
     info.added = hooks.iter().map(|h| format!("hook {}: {}", h.event, h.command)).collect();
     info.added.extend(discoverers.iter().map(|d| format!("discoverer: {}", d.command)));
-    super::discoverers::register(paths, info.name(), discoverers);
+    running.discoverers.extend(super::discoverers::source(paths, info.name(), discoverers));
     if let Some(dir) = skills {
         info.added.push(format!("skills: {}", dir.display()));
     }
@@ -192,23 +200,23 @@ fn load(paths: &Paths, info: &mut PluginInfo) {
     info.error = String::new();
 }
 
+/// One load of a home at a time: whoever comes second finds what the first one did.
+static LOADING: NamedLocks<Mutex<()>> = NamedLocks::new();
+
 /// Discover, then load every plugin the config enables, and register the approved shell hooks
-/// from `config.yaml`. Idempotent: earlier registrations of this home are replaced.
+/// from `config.yaml`. What an earlier load of this home registered is replaced in one step, so
+/// a tool call made meanwhile still meets its guards.
 pub fn load_all(paths: &Paths, config: &Config, cwd: &Path) -> Vec<PluginInfo> {
-    let bus = bus_for(&paths.home);
+    let lock = LOADING.of(&paths.home.to_string_lossy());
+    let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    load_now(paths, config, cwd)
+}
+
+fn load_now(paths: &Paths, config: &Config, cwd: &Path) -> Vec<PluginInfo> {
     let timeout = config.get_f64("plugins.hook_callback_timeout").unwrap_or(30.0);
-    bus.set_timeout((timeout > 0.0).then(|| clite_core::seconds(timeout)));
+    let hook_limit = (timeout > 0.0).then(|| clite_core::seconds(timeout));
     let mut plugins = discover(paths, cwd);
-    let previous: Vec<String> = STATES
-        .lock()
-        .unwrap()
-        .get(&paths.home)
-        .map(|s| s.plugins.keys().cloned().collect())
-        .unwrap_or_default();
-    for name in previous {
-        bus.unregister_plugin(&name);
-        super::discoverers::unregister(paths, &name);
-    }
+    let mut running = Running::default();
     let mut active_categories: HashMap<String, String> = HashMap::new();
     for (name, info) in plugins.iter_mut() {
         match gate(info, config) {
@@ -225,31 +233,68 @@ pub fn load_all(paths: &Paths, config: &Config, cwd: &Path) -> Vec<PluginInfo> {
                     }
                     active_categories.insert(category, name.clone());
                 }
-                load(paths, info);
+                load(paths, info, hook_limit, &mut running);
             }
             other => info.status = other.into(),
         }
     }
-    let (_, pending) = shell_hooks::register_shell_hooks(paths, config);
+    let (approved, pending) = shell_hooks::by_approval(paths, config);
+    running.hooks.extend(shell_hooks::for_bus(SHELL_HOOKS_OWNER, &approved, hook_limit));
+
     let list: Vec<PluginInfo> = plugins.values().cloned().collect();
-    STATES
-        .lock()
-        .unwrap()
-        .insert(paths.home.clone(), HomeState { plugins, pending_shell_hooks: pending, loaded: true });
+    let mut states = STATES.lock().unwrap();
+    let previous = states.get(&paths.home).map(|s| s.plugins.keys().cloned().collect()).unwrap_or_default();
+    bus_for(&paths.home).set_timeout(hook_limit);
+    run(paths, previous, running);
+    states.insert(paths.home.clone(), HomeState { plugins, pending_shell_hooks: pending });
     list
+}
+
+/// Let `running` take the place of what the plugins named in `previous`, those it names itself
+/// and `config.yaml` have registered.
+fn run(paths: &Paths, previous: Vec<String>, running: Running) {
+    let sources: Vec<String> =
+        previous.iter().map(|p| super::discoverers::registered_name(paths, p)).collect();
+    clite_cron::discovery::replace_discoverers(&sources, running.discoverers);
+    let mut owners = previous;
+    owners.extend(running.hooks.iter().map(|h| h.plugin.clone()));
+    owners.push(SHELL_HOOKS_OWNER.to_string());
+    bus_for(&paths.home).replace(&owners, running.hooks);
 }
 
 /// Load once per home and process.
 pub fn ensure_loaded(paths: &Paths, config: &Config, cwd: &Path) {
-    let loaded = STATES.lock().unwrap().get(&paths.home).is_some_and(|s| s.loaded);
-    if !loaded {
-        load_all(paths, config, cwd);
+    let loaded = || STATES.lock().unwrap().contains_key(&paths.home);
+    if loaded() {
+        return;
     }
+    let lock = LOADING.of(&paths.home.to_string_lossy());
+    let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if !loaded() {
+        load_now(paths, config, cwd);
+    }
+}
+
+/// Stop what a loaded plugin has running: its files are about to be replaced or removed, and
+/// nobody has agreed to the new ones.
+pub(crate) fn unload(paths: &Paths, name: &str) {
+    let mut states = STATES.lock().unwrap();
+    if let Some(info) = states.get_mut(&paths.home).and_then(|s| s.plugins.get_mut(name)) {
+        info.status = "not_enabled".into();
+        info.added.clear();
+    }
+    bus_for(&paths.home).unregister_plugin(name);
+    clite_cron::discovery::unregister_discoverer(&super::discoverers::registered_name(paths, name));
+}
+
+/// Held while the installed plugins (`<home>/plugins`) are changed, across processes.
+pub(crate) fn changing(paths: &Paths) -> std::io::Result<FileLock> {
+    FileLock::acquire(&super::hub::hub_dir(paths).join(".lock"))
 }
 
 /// The plugins of this home as last loaded (discovered now when nothing was loaded).
 pub fn list_plugins(paths: &Paths, cwd: &Path) -> Vec<PluginInfo> {
-    if let Some(state) = STATES.lock().unwrap().get(&paths.home).filter(|s| s.loaded) {
+    if let Some(state) = STATES.lock().unwrap().get(&paths.home) {
         return state.plugins.values().cloned().collect();
     }
     discover(paths, cwd).into_values().collect()
@@ -272,15 +317,10 @@ pub fn plugin_skill_dirs(paths: &Paths) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Forget what was loaded for this home (tests, `/reload`).
+/// Forget what was loaded for this home (tests).
 pub fn reset(paths: &Paths) {
     if let Some(state) = STATES.lock().unwrap().remove(&paths.home) {
-        let bus = bus_for(&paths.home);
-        for name in state.plugins.keys() {
-            bus.unregister_plugin(name);
-            super::discoverers::unregister(paths, name);
-        }
-        bus.unregister_plugin(shell_hooks::SHELL_HOOKS_OWNER);
+        run(paths, state.plugins.into_keys().collect(), Running::default());
     }
 }
 
@@ -305,57 +345,6 @@ pub fn set_plugin_enabled(paths: &Paths, name: &str, enabled: bool) -> anyhow::R
     Ok(())
 }
 
-pub(crate) fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == ".git" {
-            continue;
-        }
-        let kind = entry.file_type()?;
-        let target = to.join(&name);
-        if kind.is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else if kind.is_file() {
-            std::fs::copy(entry.path(), &target)?;
-        }
-        // Symlinks are not followed: a plugin cannot reach outside what it ships.
-    }
-    Ok(())
-}
-
-/// Install a plugin from a local directory into `<home>/plugins/<name>`. Installing does not
-/// enable it. A git URL or a catalog name needs the hub, which this runtime does not have yet.
-pub fn install_plugin(paths: &Paths, source: &str, force: bool) -> anyhow::Result<PluginInfo> {
-    let dir = PathBuf::from(source);
-    if !dir.is_dir() {
-        anyhow::bail!(
-            "'{source}' is not a plugin directory. Installing from a git URL or the catalog is not \
-             available in clite-rust yet: clone it yourself and install the directory."
-        );
-    }
-    let manifest = load_manifest(&dir).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let root = plugins_dir(paths);
-    std::fs::create_dir_all(&root)?;
-    let target = root.join(&manifest.name);
-    if target.exists() {
-        if !force {
-            anyhow::bail!("plugin '{}' is already installed; use --force to replace it", manifest.name);
-        }
-        std::fs::remove_dir_all(&target)?;
-    }
-    copy_dir(&dir, &target)?;
-    Ok(PluginInfo {
-        manifest,
-        source: SOURCE_USER.into(),
-        path: target,
-        status: "not_enabled".into(),
-        error: String::new(),
-        added: Vec::new(),
-    })
-}
-
 /// Remove a plugin installed under `<home>/plugins`, and only there. A symlinked plugin
 /// directory is refused rather than followed.
 pub fn remove_plugin(paths: &Paths, name: &str) -> bool {
@@ -370,8 +359,9 @@ pub fn remove_plugin(paths: &Paths, name: &str) -> bool {
         (Ok(t), Ok(r)) if t.parent() == Some(r.as_path()) => {}
         _ => return false,
     }
-    bus_for(&paths.home).unregister_plugin(&name);
-    std::fs::remove_dir_all(&target).is_ok()
+    let Ok(_one) = changing(paths) else { return false };
+    unload(paths, &name);
+    remove_directory(&target).is_ok()
 }
 
 const HOOK_SCRIPT: &str = r#"#!/bin/sh

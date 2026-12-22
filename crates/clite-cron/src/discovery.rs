@@ -50,15 +50,24 @@ static DISCOVERERS: Lazy<Mutex<Vec<(String, Discoverer)>>> = Lazy::new(Default::
 /// Add a source of tasks, run on every tick after the built-in ones (a second one under the
 /// same name replaces the first).
 pub fn register_discoverer(name: &str, discoverer: Discoverer) {
-    let mut all = DISCOVERERS.lock().unwrap();
-    match all.iter_mut().find(|(n, _)| n == name) {
-        Some(entry) => entry.1 = discoverer,
-        None => all.push((name.to_string(), discoverer)),
-    }
+    replace_discoverers(&[], vec![(name.to_string(), discoverer)]);
 }
 
 pub fn unregister_discoverer(name: &str) {
-    DISCOVERERS.lock().unwrap().retain(|(n, _)| n != name);
+    replace_discoverers(&[name.to_string()], Vec::new());
+}
+
+/// Put `new` in place of the sources named in `old`, in one step: a tick that starts meanwhile
+/// runs the ones or the others. A name in both keeps its place in the order.
+pub fn replace_discoverers(old: &[String], new: Vec<(String, Discoverer)>) {
+    let mut all = DISCOVERERS.lock().unwrap();
+    all.retain(|(n, _)| !old.contains(n) || new.iter().any(|(name, _)| name == n));
+    for (name, discoverer) in new {
+        match all.iter_mut().find(|(n, _)| *n == name) {
+            Some(entry) => entry.1 = discoverer,
+            None => all.push((name, discoverer)),
+        }
+    }
 }
 
 /// The names of the registered discoverers, in the order they run.

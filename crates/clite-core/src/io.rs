@@ -97,6 +97,52 @@ fn keep_access(file: &File, old: &std::fs::Metadata, private: bool) {
     }
 }
 
+/// Put the directory `new` in the place `place`; what was there is at `new` afterwards. On
+/// Linux it is one step: nobody finds the place empty, and no crash leaves it so. When it fails,
+/// the old one is still there.
+pub fn swap_dir(new: &Path, place: &Path) -> io::Result<()> {
+    if !place.exists() {
+        return std::fs::rename(new, place);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other);
+        let (a, b) = (c(new)?, c(place)?);
+        // SAFETY: both are NUL-terminated paths that outlive the call.
+        let done = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                a.as_ptr(),
+                libc::AT_FDCWD,
+                b.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        if done == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        // A file system or a kernel that cannot do it: two steps, as elsewhere.
+        if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EPERM)) {
+            return Err(error);
+        }
+    }
+    let aside = new.with_file_name(format!(
+        "{}.previous",
+        new.file_name().and_then(|n| n.to_str()).unwrap_or("directory")
+    ));
+    let _ = std::fs::remove_dir_all(&aside); // left by a crash; `place` is whole again
+    std::fs::rename(place, &aside)?;
+    if let Err(e) = std::fs::rename(new, place) {
+        std::fs::rename(&aside, place)?;
+        return Err(e);
+    }
+    let _ = std::fs::rename(&aside, new);
+    Ok(())
+}
+
 // ── small JSON files several processes change ─────────────────────────────────────────────
 
 /// The JSON file at `path`; `None` when there is none, or an empty one. One that cannot be read,
@@ -192,6 +238,25 @@ mod tests {
         atomic_write(&lost, b"x").unwrap();
         assert!(!lost.is_symlink());
         assert_eq!(names(dir.path()), ["config.yaml", "lost"]);
+    }
+
+    #[test]
+    fn directories_change_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let (new, place) = (dir.path().join("new"), dir.path().join("place"));
+        let make = |path: &Path, text: &str| {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("file"), text).unwrap();
+        };
+        make(&new, "one");
+        swap_dir(&new, &place).unwrap();
+        assert_eq!(names(dir.path()), ["place"]);
+        make(&new, "two");
+        swap_dir(&new, &place).unwrap();
+        let read = |path: &Path| std::fs::read_to_string(path.join("file")).unwrap();
+        assert_eq!((read(&place).as_str(), read(&new).as_str()), ("two", "one"));
+        assert!(swap_dir(&dir.path().join("missing"), &place).is_err());
+        assert_eq!((names(dir.path()), read(&place)), (vec!["new".into(), "place".into()], "two".into()));
     }
 
     /// Times are stored as numbers and compared later: they must come back as they were.

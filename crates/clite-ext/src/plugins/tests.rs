@@ -91,16 +91,18 @@ fn consent_and_running() {
     let hooks = configured_hooks(&c);
     assert_eq!(hooks.len(), 4);
     assert!(hooks.iter().all(|h| !is_approved(&paths, h)));
-    let (registered, pending) = register_shell_hooks(&paths, &c);
-    assert!(registered.is_empty() && pending.len() == 4);
+    load_all(&paths, &c, dir.path());
+    assert_eq!(pending_shell_hooks(&paths).len(), 4);
+    assert!(bus_for(&paths.home).registrations().is_empty());
     assert!(
         invoke_hook(&paths.home, "pre_tool_call", hook_args([("tool_name", json!("write_file"))])).is_empty()
     );
 
     assert_eq!(approve_hooks(&paths, &hooks).unwrap(), 4);
     assert_eq!(approve_hooks(&paths, &hooks).unwrap(), 0);
-    let (registered, pending) = register_shell_hooks(&paths, &c);
-    assert_eq!((registered.len(), pending.len()), (4, 0));
+    load_all(&paths, &c, dir.path());
+    assert!(pending_shell_hooks(&paths).is_empty());
+    assert_eq!(bus_for(&paths.home).registrations().len(), 4);
 
     let call = |tool: &str| {
         let results = invoke_hook(
@@ -244,26 +246,75 @@ fn plugins_discovery_enable_and_hooks() {
     assert_eq!(saved.get_list("plugins.enabled"), vec!["guard"]);
     assert!(saved.get_list("plugins.disabled").is_empty());
 
-    // Install from a directory, then remove; names cannot escape the plugins directory.
-    let source = dir.path().join("src-plugin");
-    std::fs::create_dir_all(source.join("skills/demo")).unwrap();
-    std::fs::write(source.join("plugin.yaml"), "name: extra\nversion: 2.0.0\n").unwrap();
-    std::fs::write(source.join("skills/demo/SKILL.md"), "---\nname: demo\ndescription: d\n---\nbody\n")
+    // Its skills count while it is loaded; names cannot escape the plugins directory.
+    let extra = plugins_dir(&paths).join("extra");
+    std::fs::create_dir_all(extra.join("skills/demo")).unwrap();
+    std::fs::write(extra.join("plugin.yaml"), "name: extra\nversion: 2.0.0\n").unwrap();
+    std::fs::write(extra.join("skills/demo/SKILL.md"), "---\nname: demo\ndescription: d\n---\nbody\n")
         .unwrap();
-    let installed = install_plugin(&paths, &source.to_string_lossy(), false).unwrap();
-    assert_eq!(installed.manifest.version, "2.0.0");
-    assert!(
-        install_plugin(&paths, &source.to_string_lossy(), false).unwrap_err().to_string().contains("--force")
-    );
-    assert!(install_plugin(&paths, &source.to_string_lossy(), true).is_ok());
-    assert!(install_plugin(&paths, "https://example.invalid/x.git", false).is_err());
     set_plugin_enabled(&paths, "extra", true).unwrap();
     load_all(&paths, &Config::load(&paths.config_file()).unwrap(), cwd);
     assert_eq!(plugin_skill_dirs(&paths), vec![plugins_dir(&paths).join("extra/skills")]);
     assert!(!remove_plugin(&paths, "../home"));
     assert!(remove_plugin(&paths, "extra"));
-    assert!(!plugins_dir(&paths).join("extra").exists());
+    assert!(!extra.exists());
+    assert!(plugin_skill_dirs(&paths).is_empty());
     manager::reset(&paths);
+}
+
+/// Sessions start and `/reload` runs while others make tool calls.
+#[test]
+fn loading_again_never_leaves_a_moment_without_the_guards_or_doubles_them() {
+    let (dir, paths) = home();
+    new_plugin(&paths, "guard", "", None).unwrap();
+    let c = config("plugins:\n  enabled: [guard]\nhooks:\n  pre_tool_call: [check.sh]\n");
+    approve_hooks(&paths, &configured_hooks(&c)).unwrap();
+    let guards = || {
+        let found = bus_for(&paths.home).registrations();
+        found.iter().filter(|(event, ..)| event == "pre_tool_call").count()
+    };
+    std::thread::scope(|threads| {
+        for _ in 0..4 {
+            threads.spawn(|| {
+                ensure_loaded(&paths, &c, dir.path());
+                for _ in 0..20 {
+                    assert_eq!(guards(), 2);
+                    load_all(&paths, &c, dir.path());
+                }
+            });
+        }
+        threads.spawn(|| {
+            ensure_loaded(&paths, &c, dir.path());
+            for _ in 0..20_000 {
+                assert_eq!(guards(), 2);
+            }
+        });
+    });
+    manager::reset(&paths);
+    assert_eq!(guards(), 0);
+}
+
+#[test]
+fn approvals_given_at_the_same_time_are_all_kept() {
+    let (_dir, paths) = home();
+    let hook = |n: usize| config(&format!("hooks:\n  on_session_end: [hook-{n}]\n"));
+    std::thread::scope(|threads| {
+        for n in 0..8 {
+            let (paths, hook) = (&paths, &hook);
+            threads.spawn(move || assert_eq!(approve_hooks(paths, &configured_hooks(&hook(n))).unwrap(), 1));
+        }
+    });
+    assert!((0..8).all(|n| is_approved(&paths, &configured_hooks(&hook(n))[0])));
+
+    // A damaged file approves nothing, and is kept when something is written in its place.
+    let file = shell_hooks::allowlist_path(&paths);
+    std::fs::write(&file, "{\"approvals\": [").unwrap();
+    assert!(!is_approved(&paths, &configured_hooks(&hook(1))[0]));
+    assert_eq!(revoke_hooks(&paths, None).unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"approvals\": [");
+    assert_eq!(approve_hooks(&paths, &configured_hooks(&hook(1))).unwrap(), 1);
+    let kept = std::fs::read_dir(&paths.home).unwrap().flatten().map(|e| e.file_name());
+    assert_eq!(kept.filter(|n| n.to_string_lossy().contains("allowlist.json.corrupt-")).count(), 1);
 }
 
 fn page_plugin(paths: &Paths, name: &str) -> std::path::PathBuf {
@@ -398,6 +449,12 @@ echo '{"tasks": [{"prompt": "Rotate the fake-log-not-real file", "title": "Rotat
 
     // Disabled, it is gone.
     load_all(&paths, &config("plugins:\n  disabled: [watcher]\n"), &paths.home);
+    assert!(!registered_discoverers().contains(&name));
+
+    // Removed while it is loaded, too.
+    load_all(&paths, &cfg, &paths.home);
+    assert!(registered_discoverers().contains(&name));
+    assert!(remove_plugin(&paths, "watcher"));
     assert!(!registered_discoverers().contains(&name));
     manager::reset(&paths);
 }

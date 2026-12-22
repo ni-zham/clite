@@ -30,9 +30,10 @@ use serde_json::{Map, Value, json};
 
 use clite_core::config::{edit_user_settings, set_value, unset_value, value_at};
 use clite_core::{Config, Paths};
+use clite_ext::skills::changing;
 
 use crate::evals::EvalError;
-use crate::suite::{AttemptRunner, Case, now, round_to, run_suite, write_json_atomic};
+use crate::suite::{AttemptRunner, Case, now, round_to, run_suite};
 
 /// The type and range of a tuning knob.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -368,14 +369,12 @@ pub fn load_archive(paths: &Paths) -> Vec<Value> {
 /// Add or replace (by id) an entry, under a lock shared with other processes.
 pub fn save_entry(paths: &Paths, entry: &Value) -> Result<(), EvalError> {
     let path = archive_path(paths);
-    let directory = path.parent().expect("a parent").to_path_buf();
-    std::fs::create_dir_all(&directory).map_err(|e| EvalError(format!("{}: {e}", directory.display())))?;
-    let _lock = clite_core::FileLock::acquire(&directory.join(".archive.lock"))
-        .map_err(|e| EvalError(format!("cannot lock the archive: {e}")))?;
-    let mut entries: Vec<Value> =
-        load_archive(paths).into_iter().filter(|e| e["id"] != entry["id"]).collect();
-    entries.push(entry.clone());
-    write_json_atomic(&path, &Value::Array(entries))
+    clite_core::io::update_json(&path, &path.with_file_name(".archive.lock"), |entries: &mut Vec<Value>| {
+        entries.retain(|e| e.is_object() && e["id"] != entry["id"]);
+        entries.push(entry.clone());
+        ((), true)
+    })
+    .map_err(|e| EvalError(format!("{}: {e}", path.display())))
 }
 
 /// The entry whose id starts with `variant_id` (exactly one).
@@ -799,6 +798,7 @@ pub fn promote(paths: &Paths, config: &Config, variant_id: &str) -> Result<Value
     }
     // Validated again: the archive file may have been edited.
     let variant = Variant::from_value(&entry["variant"])?;
+    let one = changing(paths).map_err(|e| EvalError(format!("the skills cannot be changed now: {e}")))?;
     for skill in &variant.skills {
         // The whole directory: taking a promotion back removes it.
         if paths.skills_dir().join(&skill.name).exists() {
@@ -820,6 +820,7 @@ pub fn promote(paths: &Paths, config: &Config, variant_id: &str) -> Result<Value
             return eerr(format!("{}: {e}", target.display()));
         }
     }
+    drop(one);
     // What the user's own file said (null: not set there), so rollback can unset it again.
     let previous = edit_user_settings(&paths.config_file(), |settings| {
         let mut previous = Map::new();

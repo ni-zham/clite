@@ -10,7 +10,7 @@
 //! Only skills that work without the Python package are shipped: Markdown instructions and
 //! references, no helper scripts.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clite_core::Paths;
 use once_cell::sync::Lazy;
@@ -78,16 +78,18 @@ pub fn fetch(identifier: &str) -> anyhow::Result<Bundle> {
 }
 
 /// Write the embedded skills to `<home>/bundled/skills` unless the copy there is current.
-/// Returns true when it wrote them.
+/// Returns true when it wrote them. One process does it, others that start meanwhile wait.
 pub fn sync(paths: &Paths) -> std::io::Result<bool> {
-    let target = bundled_dir(paths);
-    let stamp = stamp_path(paths);
-    if target.is_dir() && std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == digest()) {
+    let (target, stamp) = (bundled_dir(paths), stamp_path(paths));
+    let current = || target.is_dir() && std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == digest());
+    if current() {
         return Ok(false);
     }
-    let parent = target.parent().map(Path::to_path_buf).unwrap_or_else(|| paths.home.clone());
-    std::fs::create_dir_all(&parent)?;
-    let staged = parent.join(format!(".skills-new-{}", std::process::id()));
+    let _one = clite_core::FileLock::acquire(&stamp.with_file_name(".skills-lock"))?;
+    if current() {
+        return Ok(false);
+    }
+    let staged = target.with_file_name(".skills-new");
     let _ = std::fs::remove_dir_all(&staged);
     for (relative, content) in files() {
         let path = staged.join(relative);
@@ -96,17 +98,8 @@ pub fn sync(paths: &Paths) -> std::io::Result<bool> {
         }
         std::fs::write(&path, content)?;
     }
-    let previous = parent.join(format!(".skills-old-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&previous);
-    if target.exists() {
-        std::fs::rename(&target, &previous)?;
-    }
-    if let Err(e) = std::fs::rename(&staged, &target) {
-        let _ = std::fs::rename(&previous, &target);
-        let _ = std::fs::remove_dir_all(&staged);
-        return Err(e);
-    }
-    let _ = std::fs::remove_dir_all(&previous);
+    clite_core::io::swap_dir(&staged, &target)?;
+    let _ = std::fs::remove_dir_all(&staged);
     clite_core::io::atomic_write(&stamp, digest().as_bytes())?;
     Ok(true)
 }

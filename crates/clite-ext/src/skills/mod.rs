@@ -15,5 +15,7 @@ pub mod manage;
 pub mod scanner;
 pub mod sources;
 
+pub use clite_tools::tools::skills::changing;
+
 #[cfg(test)]
 mod tests;

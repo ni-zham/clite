@@ -79,6 +79,14 @@ struct Registration {
     stuck: Arc<AtomicUsize>,
 }
 
+/// A hook to register: the event, who it is for, its name in the log, and what to call.
+pub struct Hook {
+    pub event: String,
+    pub plugin: String,
+    pub label: String,
+    pub callback: HookFn,
+}
+
 /// Hook registrations for one home.
 #[derive(Default)]
 pub struct HookBus {
@@ -109,15 +117,32 @@ impl HookBus {
         if !is_valid_hook(name) {
             return Err(format!("unknown hook {name:?}; valid hooks: {}", VALID_HOOKS.join(", ")));
         }
+        let hook = Hook { event: name.into(), plugin: plugin.into(), label: label.into(), callback };
+        Ok(self.add(&mut self.hooks.write().unwrap(), hook))
+    }
+
+    fn add(&self, hooks: &mut HashMap<String, Vec<Registration>>, hook: Hook) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        self.hooks.write().unwrap().entry(name.to_string()).or_default().push(Registration {
-            id,
-            plugin: plugin.to_string(),
-            label: label.to_string(),
-            callback,
-            stuck: Arc::default(),
-        });
-        Ok(id)
+        let Hook { event, plugin, label, callback } = hook;
+        let registration = Registration { id, plugin, label, callback, stuck: Arc::default() };
+        hooks.entry(event).or_default().push(registration);
+        id
+    }
+
+    /// Put `new` in place of everything `plugins` registered, in one step: what happens
+    /// meanwhile meets the old guards or the new ones, never none.
+    pub fn replace(&self, plugins: &[String], new: Vec<Hook>) {
+        let mut hooks = self.hooks.write().unwrap();
+        for entries in hooks.values_mut() {
+            entries.retain(|r| !plugins.contains(&r.plugin));
+        }
+        for hook in new {
+            if is_valid_hook(&hook.event) {
+                self.add(&mut hooks, hook);
+            } else {
+                tracing::warn!("unknown hook {:?} from plugin {:?}", hook.event, hook.plugin);
+            }
+        }
     }
 
     pub fn unregister(&self, id: u64) {
@@ -455,6 +480,38 @@ mod tests {
         let out = bus.invoke("pre_tool_call", &HookArgs::new());
         assert!(out[0]["message"].as_str().unwrap().contains("panicked"), "{out:?}");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn hooks_are_replaced_without_a_moment_without_them() {
+        let bus = Arc::new(HookBus::new());
+        let guard = |label: &str| {
+            let text = label.to_string();
+            Hook {
+                event: "pre_tool_call".into(),
+                plugin: "guard".into(),
+                label: label.into(),
+                callback: cb(move |_| Ok(Some(json!(text)))),
+            }
+        };
+        bus.register("pre_tool_call", "other", "x", cb(|_| Ok(None))).unwrap();
+        bus.replace(&[], vec![guard("0")]);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asker = {
+            let (bus, stop) = (bus.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    assert_eq!(bus.invoke("pre_tool_call", &HookArgs::new()).len(), 1);
+                }
+            })
+        };
+        for n in 1..2000 {
+            bus.replace(&["guard".to_string()], vec![guard(&n.to_string())]);
+        }
+        stop.store(true, Ordering::SeqCst);
+        asker.join().unwrap();
+        assert_eq!(bus.invoke("pre_tool_call", &HookArgs::new()), vec![json!("1999")]);
+        assert_eq!(bus.registrations().len(), 2, "what others registered stays");
     }
 
     #[test]

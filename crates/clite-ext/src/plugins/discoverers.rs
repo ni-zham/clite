@@ -26,6 +26,7 @@ use std::sync::Arc;
 use clite_core::Paths;
 use clite_core::hooks::HookArgs;
 use clite_cron::Autonomy;
+use clite_cron::discovery::Discoverer;
 use clite_cron::settings::AutonomySettings;
 use clite_cron::tasks::NewTask;
 use serde_json::{Value, json};
@@ -178,28 +179,21 @@ pub fn run_discoverers(
     added
 }
 
-/// Register `commands` as plugin `plugin`'s discoverer for the loop of `paths` (replacing an
-/// earlier one; none registered when there are no commands).
-pub fn register(paths: &Paths, plugin: &str, commands: Vec<ShellHook>) {
-    let name = registered_name(paths, plugin);
+/// Plugin `plugin`'s commands as a source of tasks for the loop of `paths`, with the name to
+/// register it under. None when it has no commands.
+pub fn source(paths: &Paths, plugin: &str, commands: Vec<ShellHook>) -> Option<(String, Discoverer)> {
     if commands.is_empty() {
-        clite_cron::discovery::unregister_discoverer(&name);
-        return;
+        return None;
     }
     let autonomy_dir: PathBuf = clite_cron::cron_dir(paths).join("autonomy");
     let home_dir = paths.home.clone();
+    let name = registered_name(paths, plugin);
     let plugin = plugin.to_string();
-    clite_cron::discovery::register_discoverer(
-        &name,
-        Arc::new(move |home: &Autonomy, settings: &AutonomySettings, now: f64| {
-            if home.queue.directory != autonomy_dir {
-                return 0; // another home's loop
-            }
-            run_discoverers(home, settings, &plugin, &commands, &home_dir, now)
-        }),
-    );
-}
-
-pub fn unregister(paths: &Paths, plugin: &str) {
-    clite_cron::discovery::unregister_discoverer(&registered_name(paths, plugin));
+    let run = move |home: &Autonomy, settings: &AutonomySettings, now: f64| {
+        if home.queue.directory != autonomy_dir {
+            return 0; // another home's loop
+        }
+        run_discoverers(home, settings, &plugin, &commands, &home_dir, now)
+    };
+    Some((name, Arc::new(run)))
 }

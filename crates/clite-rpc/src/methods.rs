@@ -16,6 +16,7 @@ use clite_agent::agent::Compression;
 use clite_agent::settings::{set_config_value, set_config_values};
 use clite_core::{Config, Paths};
 use clite_state::{ListFilter, MemoryStore, MemoryTarget, SessionDb};
+use clite_tools::tools::skills::skill_files;
 
 use crate::hub::{Hub, SessionSpec};
 use crate::protocol::{NOT_CONFIGURED, PROTOCOL_VERSION, RpcError, invalid_params};
@@ -993,26 +994,8 @@ fn frontmatter(text: &str) -> Map<String, Value> {
     out
 }
 
-fn skill_files(paths: &Paths) -> Vec<std::path::PathBuf> {
-    let mut found = Vec::new();
-    let mut stack = vec![paths.skills_dir()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.file_name().is_some_and(|n| n == "SKILL.md") {
-                found.push(path);
-            }
-        }
-    }
-    found.sort();
-    found
-}
-
 fn skills(paths: &Paths) -> Vec<Value> {
-    skill_files(paths)
+    skill_files(&paths.skills_dir())
         .iter()
         .filter_map(|file| {
             let text = std::fs::read_to_string(file).ok()?;
@@ -1050,7 +1033,7 @@ fn skills_view(server: &RpcServer, params: Value) -> Outcome {
     }
     let p: P = parse("skills.view", params)?;
     let paths = server.hub().factory.paths();
-    let file = skill_files(&paths)
+    let file = skill_files(&paths.skills_dir())
         .into_iter()
         .find(|f| {
             let meta = std::fs::read_to_string(f).map(|t| frontmatter(&t)).unwrap_or_default();

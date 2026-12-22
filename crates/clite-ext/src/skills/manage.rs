@@ -14,14 +14,15 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
-use clite_core::{ApprovalChoice, ApprovalRequest, Tool, ToolContext};
-use clite_tools::tools::skills::{Skill, discover_skills, parse_skill};
+use clite_core::{ApprovalChoice, ApprovalRequest, FileLock, Tool, ToolContext};
+use clite_tools::tools::skills::{Skill, changing, discover_skills, parse_skill};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::hub::safe_local_path;
 use super::scanner::scan_bundle;
+use crate::whole::{copy_directory, remove_directory};
 
 const SKILL_FILE: &str = "SKILL.md";
 const LINKED_DIRS: [&str; 4] = ["references", "templates", "scripts", "assets"];
@@ -78,6 +79,25 @@ fn check_support_content(path: &str, content: &str) -> Result<(), String> {
     scan(path, content, "file content")
 }
 
+/// `file_path` names a supporting file: a plain path below one of the directories for them.
+fn check_support_path(file_path: &str) -> Result<(), String> {
+    let parts: Vec<Component> = Path::new(file_path).components().collect();
+    let normal = parts.iter().all(|c| matches!(c, Component::Normal(_)));
+    let first = parts.first().map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
+    if !normal || parts.len() < 2 || !LINKED_DIRS.contains(&first.as_str()) {
+        return Err(format!("supporting files must live under one of: {}", LINKED_DIRS.join(", ")));
+    }
+    Ok(())
+}
+
+/// The error for a supporting file `skill` does not have.
+fn has_file(skill: &Skill, file_path: &str) -> Result<(), String> {
+    if skill.directory.join(file_path).is_file() {
+        return Ok(());
+    }
+    Err(format!("{file_path:?} does not exist in skill {:?}", skill.name))
+}
+
 fn write(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("could not create {}: {e}", parent.display()))?;
@@ -98,6 +118,11 @@ struct Manager<'a> {
 impl Manager<'_> {
     fn root(&self) -> PathBuf {
         self.ctx.paths.skills_dir()
+    }
+
+    /// Held from the look at a skill to the write: two sessions may work on the same one.
+    fn changing(&self) -> Result<FileLock, String> {
+        changing(&self.ctx.paths).map_err(|e| format!("the skills cannot be changed now: {e}"))
     }
 
     fn find(&self, name: &str) -> Option<Skill> {
@@ -132,44 +157,30 @@ impl Manager<'_> {
         Ok(self.root().join(category).join(name))
     }
 
-    fn support_path(&self, skill: &Skill, file_path: &str) -> Result<PathBuf, String> {
-        let relative = Path::new(file_path);
-        let parts: Vec<Component> = relative.components().collect();
-        let normal = parts.iter().all(|c| matches!(c, Component::Normal(_)));
-        let first = parts.first().map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
-        if file_path.is_empty() || !normal || parts.len() < 2 || !LINKED_DIRS.contains(&first.as_str()) {
-            return Err(format!("supporting files must live under one of: {}", LINKED_DIRS.join(", ")));
-        }
-        let target = skill.directory.join(relative);
-        self.safe(&target)?;
-        Ok(target)
-    }
-
-    /// `skill` in the local tier, copied there first when it lives in a read-only tier.
-    fn writable(&self, skill: Skill, file_path: Option<&str>) -> Result<Skill, String> {
-        if skill.tier == "local" {
-            self.safe(&skill.directory)?;
-            return Ok(skill);
-        }
-        let target = self.local_dir(&skill.name, &skill.category)?;
-        self.safe(&target)?;
-        let local = Skill { directory: target.clone(), tier: "local", ..skill.clone() };
-        let first_write = match file_path {
-            Some(path) => self.support_path(&local, path)?,
-            None => target.join(SKILL_FILE),
+    /// Where `file_path` of `skill` (its SKILL.md when none is given) is changed: in the local
+    /// tier, where a skill from a read-only tier is copied first. Asked last, when nothing else
+    /// can refuse the change: the copy hides the original from then on.
+    fn place(&self, skill: Skill, file_path: Option<&str>) -> Result<PathBuf, String> {
+        let directory = match skill.tier {
+            "local" => skill.directory.clone(),
+            _ => self.local_dir(&skill.name, &skill.category)?,
         };
-        self.guard(&first_write)?;
-        if target.exists() {
-            return Err(format!(
-                "cannot copy {:?} to the local tier: {} already exists",
-                skill.name,
-                target.display()
-            ));
+        let target = directory.join(file_path.unwrap_or(SKILL_FILE));
+        self.safe(&target)?;
+        self.guard(&target)?;
+        if skill.tier != "local" {
+            if directory.exists() {
+                return Err(format!(
+                    "cannot copy {:?} to the local tier: {} already exists",
+                    skill.name,
+                    directory.display()
+                ));
+            }
+            copy_directory(&skill.directory, &directory)
+                .map_err(|e| format!("could not copy {:?} to the local tier: {e}", skill.name))?;
+            tracing::info!("copied {} skill {} to the local tier for editing", skill.tier, skill.name);
         }
-        crate::plugins::manager::copy_dir(&skill.directory, &target)
-            .map_err(|e| format!("could not copy {:?} to the local tier: {e}", skill.name))?;
-        tracing::info!("copied {} skill {} to the local tier for editing", skill.tier, skill.name);
-        Ok(local)
+        Ok(target)
     }
 
     async fn notify(&self, action: &str, name: &str) {
@@ -205,7 +216,15 @@ impl Manager<'_> {
     }
 
     async fn create(&self, name: &str, content: &str, category: &str) -> Outcome {
+        let file = self.created(name, content, category)?;
+        clite_tools::tools::skill_usage::record_created(&self.ctx.paths, name, ORIGIN);
+        self.notify("create", name).await;
+        Ok(outcome(json!({"name": name, "path": file.display().to_string(), "created": true})))
+    }
+
+    fn created(&self, name: &str, content: &str, category: &str) -> Result<PathBuf, String> {
         validate_name(name)?;
+        let _one = self.changing()?;
         if self.find(name).is_some_and(|s| s.tier == "local") {
             return Err(format!("skill {name:?} already exists; use action='patch' or 'edit' to change it"));
         }
@@ -213,39 +232,59 @@ impl Manager<'_> {
         let file = self.local_dir(name, category)?.join(SKILL_FILE);
         self.safe(&file)?;
         self.guard(&file)?;
+        // One that goes by another name than its directory, or that does not load as it is.
+        if file.exists() {
+            return Err(format!("{} already exists; pick another name", file.display()));
+        }
         write(&file, content)?;
-        clite_tools::tools::skill_usage::record_created(&self.ctx.paths, name, ORIGIN);
-        self.notify("create", name).await;
-        Ok(outcome(json!({"name": name, "path": file.display().to_string(), "created": true})))
+        Ok(file)
     }
 
     async fn edit(&self, name: &str, content: &str) -> Outcome {
-        let skill = self.writable(self.require(name)?, None)?;
-        check_content(content, name)?;
-        let file = skill.directory.join(SKILL_FILE);
-        self.safe(&file)?;
-        self.guard(&file)?;
-        write(&file, content)?;
+        let file = self.edited(name, content)?;
         self.notify("edit", name).await;
         Ok(outcome(json!({"name": name, "path": file.display().to_string(), "updated": true})))
     }
 
+    fn edited(&self, name: &str, content: &str) -> Result<PathBuf, String> {
+        let _one = self.changing()?;
+        let skill = self.require(name)?;
+        check_content(content, name)?;
+        let file = self.place(skill, None)?;
+        write(&file, content)?;
+        Ok(file)
+    }
+
     async fn patch(&self, name: &str, old: &str, new: &str, file_path: &str, replace_all: bool) -> Outcome {
+        let (target, count) = self.patched(name, old, new, file_path, replace_all)?;
+        self.notify("patch", name).await;
+        Ok(outcome(json!({"name": name, "path": target.display().to_string(), "replacements": count})))
+    }
+
+    fn patched(
+        &self,
+        name: &str,
+        old: &str,
+        new: &str,
+        file_path: &str,
+        replace_all: bool,
+    ) -> Result<(PathBuf, usize), String> {
         if old.is_empty() {
             return Err("old_string is required".into());
         }
         let support = (!file_path.is_empty()).then_some(file_path);
-        let skill = self.writable(self.require(name)?, support)?;
-        let target = match support {
-            Some(path) => self.support_path(&skill, path)?,
-            None => skill.directory.join(SKILL_FILE),
-        };
-        self.safe(&target)?;
-        self.guard(&target)?;
-        if !target.is_file() {
-            return Err(format!("{file_path:?} does not exist in skill {name:?}"));
+        let _one = self.changing()?;
+        let skill = self.require(name)?;
+        if let Some(path) = support {
+            check_support_path(path)?;
+            has_file(&skill, path)?;
         }
-        let current = std::fs::read_to_string(&target).map_err(|e| e.to_string())?;
+        let source = skill.directory.join(support.unwrap_or(SKILL_FILE));
+        if skill.tier == "local" {
+            self.safe(&source)?;
+        }
+        let current = std::fs::read_to_string(&source)
+            .map_err(|e| format!("could not read {}: {e}", source.display()))?;
         let count = current.matches(old).count();
         if count == 0 {
             return Err("old_string was not found; view the skill again and copy the text exactly".into());
@@ -260,12 +299,13 @@ impl Manager<'_> {
             Some(path) => check_support_content(path, &updated)?,
             None => check_content(&updated, name)?,
         }
+        let target = self.place(skill, support)?;
         write(&target, &updated)?;
-        self.notify("patch", name).await;
-        Ok(outcome(json!({"name": name, "path": target.display().to_string(), "replacements": count})))
+        Ok((target, count))
     }
 
-    async fn delete(&self, name: &str) -> Outcome {
+    /// The skill `name` when it is one of the local ones, which alone can be deleted.
+    fn deletable(&self, name: &str) -> Result<Skill, String> {
         let skill = self.require(name)?;
         if skill.tier != "local" {
             return Err(format!(
@@ -276,34 +316,55 @@ impl Manager<'_> {
         }
         self.safe(&skill.directory)?;
         self.guard(&skill.directory)?;
+        Ok(skill)
+    }
+
+    async fn delete(&self, name: &str) -> Outcome {
+        self.deletable(name)?;
         self.confirm_delete(format!("delete the skill {name}")).await?;
-        std::fs::remove_dir_all(&skill.directory)
-            .map_err(|e| format!("could not delete {}: {e}", skill.directory.display()))?;
+        self.deleted(name)?;
         self.notify("delete", name).await;
         Ok(outcome(json!({"name": name, "deleted": true})))
     }
 
+    fn deleted(&self, name: &str) -> Result<(), String> {
+        let _one = self.changing()?;
+        let skill = self.deletable(name)?;
+        remove_directory(&skill.directory)
+            .map_err(|e| format!("could not delete {}: {e}", skill.directory.display()))
+    }
+
     async fn write_file(&self, name: &str, file_path: &str, content: &str) -> Outcome {
-        let skill = self.writable(self.require(name)?, Some(file_path))?;
-        let target = self.support_path(&skill, file_path)?;
-        self.guard(&target)?;
-        check_support_content(file_path, content)?;
-        write(&target, content)?;
+        let target = self.file_written(name, file_path, content)?;
         self.notify("write_file", name).await;
         Ok(outcome(json!({"name": name, "path": target.display().to_string(), "written": true})))
     }
 
+    fn file_written(&self, name: &str, file_path: &str, content: &str) -> Result<PathBuf, String> {
+        check_support_path(file_path)?;
+        check_support_content(file_path, content)?;
+        let _one = self.changing()?;
+        let target = self.place(self.require(name)?, Some(file_path))?;
+        write(&target, content)?;
+        Ok(target)
+    }
+
     async fn remove_file(&self, name: &str, file_path: &str) -> Outcome {
-        let skill = self.writable(self.require(name)?, Some(file_path))?;
-        let target = self.support_path(&skill, file_path)?;
-        self.guard(&target)?;
-        if !target.is_file() {
-            return Err(format!("{file_path:?} does not exist in skill {name:?}"));
-        }
+        check_support_path(file_path)?;
+        has_file(&self.require(name)?, file_path)?;
         self.confirm_delete(format!("remove {file_path} from the skill {name}")).await?;
-        std::fs::remove_file(&target).map_err(|e| format!("could not remove {}: {e}", target.display()))?;
+        let target = self.file_removed(name, file_path)?;
         self.notify("remove_file", name).await;
         Ok(outcome(json!({"name": name, "path": target.display().to_string(), "removed": true})))
+    }
+
+    fn file_removed(&self, name: &str, file_path: &str) -> Result<PathBuf, String> {
+        let _one = self.changing()?;
+        let skill = self.require(name)?;
+        has_file(&skill, file_path)?;
+        let target = self.place(skill, Some(file_path))?;
+        std::fs::remove_file(&target).map_err(|e| format!("could not remove {}: {e}", target.display()))?;
+        Ok(target)
     }
 }
 

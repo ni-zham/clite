@@ -29,9 +29,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use clite_core::hooks::{HookArgs, HookFn, VALID_HOOKS, bus_for};
+use clite_core::hooks::{Hook, HookArgs, HookFn, VALID_HOOKS};
 use clite_core::{Config, Paths};
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -195,18 +195,42 @@ pub fn allowlist_path(paths: &Paths) -> PathBuf {
     paths.home.join(ALLOWLIST_FILENAME)
 }
 
-fn load_approvals(paths: &Paths) -> Vec<Map<String, Value>> {
-    let Ok(text) = std::fs::read_to_string(allowlist_path(paths)) else { return Vec::new() };
-    let Ok(data) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
-    data.get("approvals")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|e| e.as_object().cloned()).collect())
-        .unwrap_or_default()
+fn approvals_in(file: &Map<String, Value>) -> Vec<Map<String, Value>> {
+    let list = file.get("approvals").and_then(Value::as_array).into_iter().flatten();
+    list.filter_map(|e| e.as_object().cloned()).collect()
 }
 
-fn save_approvals(paths: &Paths, approvals: Vec<Map<String, Value>>) -> std::io::Result<()> {
-    let text = serde_json::to_string_pretty(&json!({"approvals": approvals})).unwrap_or_default();
-    clite_core::io::atomic_write(&allowlist_path(paths), text.as_bytes())
+/// What the user agreed to; nothing when the file cannot be read.
+fn load_approvals(paths: &Paths) -> Vec<Map<String, Value>> {
+    match clite_core::io::read_json(&allowlist_path(paths)) {
+        Ok(file) => approvals_in(&file.unwrap_or_default()),
+        Err(e) => {
+            tracing::warn!("no shell hook counts as approved: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Change the approvals; `change` answers how many entries it added or took away.
+fn change_approvals(
+    paths: &Paths,
+    change: impl FnOnce(&mut Vec<Map<String, Value>>) -> usize,
+) -> std::io::Result<usize> {
+    let path = allowlist_path(paths);
+    let lock = paths.home.join(format!(".{ALLOWLIST_FILENAME}.lock"));
+    clite_core::io::update_json(&path, &lock, |file: &mut Map<String, Value>| {
+        let mut approvals = approvals_in(file);
+        let changed = change(&mut approvals);
+        if changed > 0 {
+            file.insert("approvals".into(), json!(approvals));
+        }
+        (changed, changed > 0)
+    })
+}
+
+fn names_hook(entry: &Map<String, Value>, hook: &ShellHook) -> bool {
+    entry.get("event").and_then(Value::as_str) == Some(hook.event.as_str())
+        && entry.get("command").and_then(Value::as_str) == Some(hook.command.as_str())
 }
 
 pub fn accept_all_from_env() -> bool {
@@ -216,55 +240,34 @@ pub fn accept_all_from_env() -> bool {
 }
 
 pub fn is_approved(paths: &Paths, hook: &ShellHook) -> bool {
-    if accept_all_from_env() {
-        return true;
-    }
-    load_approvals(paths).iter().any(|e| {
-        e.get("event").and_then(Value::as_str) == Some(hook.event.as_str())
-            && e.get("command").and_then(Value::as_str) == Some(hook.command.as_str())
-    })
+    accept_all_from_env() || load_approvals(paths).iter().any(|e| names_hook(e, hook))
 }
 
 /// Record the user's consent for these hooks. Returns how many were newly approved.
 pub fn approve_hooks(paths: &Paths, hooks: &[ShellHook]) -> std::io::Result<usize> {
-    let mut approvals = load_approvals(paths);
-    let mut added = 0;
-    for hook in hooks {
-        let known = approvals.iter().any(|e| {
-            e.get("event").and_then(Value::as_str) == Some(hook.event.as_str())
-                && e.get("command").and_then(Value::as_str) == Some(hook.command.as_str())
-        });
-        if !known {
-            let mut entry = Map::new();
-            entry.insert("event".into(), json!(hook.event));
-            entry.insert("command".into(), json!(hook.command));
-            entry.insert(
-                "approved_at".into(),
-                json!(chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()),
-            );
-            approvals.push(entry);
-            added += 1;
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    change_approvals(paths, |approvals| {
+        let before = approvals.len();
+        for hook in hooks {
+            if !approvals.iter().any(|e| names_hook(e, hook)) {
+                approvals.push(Map::from_iter([
+                    ("event".to_string(), json!(hook.event)),
+                    ("command".to_string(), json!(hook.command)),
+                    ("approved_at".to_string(), json!(now)),
+                ]));
+            }
         }
-    }
-    if added > 0 {
-        save_approvals(paths, approvals)?;
-    }
-    Ok(added)
+        approvals.len() - before
+    })
 }
 
 /// Withdraw consent for `command`, or for everything. Returns how many were removed.
 pub fn revoke_hooks(paths: &Paths, command: Option<&str>) -> std::io::Result<usize> {
-    let approvals = load_approvals(paths);
-    let before = approvals.len();
-    let kept: Vec<Map<String, Value>> = approvals
-        .into_iter()
-        .filter(|e| command.is_some() && e.get("command").and_then(Value::as_str) != command)
-        .collect();
-    let removed = before - kept.len();
-    if removed > 0 {
-        save_approvals(paths, kept)?;
-    }
-    Ok(removed)
+    change_approvals(paths, |approvals| {
+        let before = approvals.len();
+        approvals.retain(|e| command.is_some() && e.get("command").and_then(Value::as_str) != command);
+        before - approvals.len()
+    })
 }
 
 // ── running a hook ───────────────────────────────────────────────────────────────────────
@@ -426,32 +429,29 @@ pub fn make_callback(hook: ShellHook) -> HookFn {
     })
 }
 
-/// Register `hooks` on `paths`' bus under `owner`, after dropping what `owner` had there.
-/// A hook whose own timeout would outlast the bus's is cut short, so its policy decides.
-pub fn register_hooks(paths: &Paths, owner: &str, hooks: &[ShellHook]) {
-    let bus = bus_for(&paths.home);
-    bus.unregister_plugin(owner);
-    for hook in hooks {
-        let mut hook = hook.clone();
-        if let Some(limit) = bus.timeout()
+/// `hooks` as registrations for a bus that waits `limit` for a hook, on behalf of `owner`. A hook
+/// whose own timeout would outlast the bus's is cut short, so its policy decides.
+pub fn for_bus(owner: &str, hooks: &[ShellHook], limit: Option<Duration>) -> Vec<Hook> {
+    let hooks = hooks.iter().cloned().map(|mut hook| {
+        if let Some(limit) = limit
             && hook.timeout >= limit.as_secs_f64()
         {
             hook.timeout = (limit.as_secs_f64() - 1.0).max(1.0);
         }
-        let label = format!("shell_hook[{}:{}]", hook.event, hook.command);
-        let event = hook.event.clone();
-        if let Err(e) = bus.register(&event, owner, &label, make_callback(hook)) {
-            tracing::warn!("{e}");
+        Hook {
+            event: hook.event.clone(),
+            plugin: owner.to_string(),
+            label: format!("shell_hook[{}:{}]", hook.event, hook.command),
+            callback: make_callback(hook),
         }
-    }
+    });
+    hooks.collect()
 }
 
-/// (Re)register the configured hooks. Returns `(registered, pending)`: hooks that now run, and
-/// hooks waiting for `hooks approve`.
-pub fn register_shell_hooks(paths: &Paths, config: &Config) -> (Vec<ShellHook>, Vec<ShellHook>) {
+/// The hooks of `config.yaml`: those the user approved, and those waiting for `hooks approve`.
+pub fn by_approval(paths: &Paths, config: &Config) -> (Vec<ShellHook>, Vec<ShellHook>) {
     let (approved, pending): (Vec<ShellHook>, Vec<ShellHook>) =
         configured_hooks(config).into_iter().partition(|h| is_approved(paths, h));
-    register_hooks(paths, SHELL_HOOKS_OWNER, &approved);
     if !pending.is_empty() {
         tracing::warn!(
             "{} shell hook(s) are configured but not approved; run `clite-rust hooks approve`",

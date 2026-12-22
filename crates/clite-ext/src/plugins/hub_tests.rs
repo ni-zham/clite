@@ -95,11 +95,37 @@ async fn a_local_plugin_installs_disabled_with_its_provenance() {
     let plan = hub.plan_update("guard").await.unwrap();
     assert!(plan.edited_locally);
     assert!(hub.apply_update(&plan, false).unwrap_err().to_string().contains("was edited"));
+    // Written over only as far as the plan has seen it.
+    std::fs::write(target.join("local.txt"), "more of mine").unwrap();
+    assert!(hub.apply_update(&plan, true).unwrap_err().to_string().contains("was changed since"));
+    assert_eq!(std::fs::read_to_string(target.join("local.txt")).unwrap(), "more of mine");
+    let plan = hub.plan_update("guard").await.unwrap();
     assert!(hub.apply_update(&plan, true).unwrap());
 
     assert!(super::remove_plugin(&paths, "guard"));
     assert!(hub.forget("guard").unwrap());
     assert!(installed_plugins(&paths).is_empty());
+}
+
+#[test]
+fn plugins_installed_at_the_same_time_are_all_recorded() {
+    let (dir, paths) = home();
+    std::thread::scope(|threads| {
+        for n in 0..8 {
+            let (dir, paths) = (&dir, &paths);
+            threads.spawn(move || {
+                let name = format!("guard-{n}");
+                let source = plugin(&dir.path().join("src").join(&name), &name, "");
+                let config = Config::default();
+                let hub = PluginHub::new(paths, &config);
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let (_, target) =
+                    runtime.block_on(hub.install(source.to_str().unwrap(), false, &mut |_| true)).unwrap();
+                assert!(target.join("plugin.yaml").is_file());
+            });
+        }
+    });
+    assert_eq!(installed_plugins(&paths).len(), 8);
 }
 
 #[tokio::test]

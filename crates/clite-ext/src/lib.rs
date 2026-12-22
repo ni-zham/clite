@@ -10,6 +10,7 @@
 pub mod mcp;
 pub mod plugins;
 pub mod skills;
+mod whole;
 
 /// Python's truthiness for a JSON value (config values are read the way C-lite reads them).
 pub(crate) fn truthy(v: &serde_json::Value) -> bool {

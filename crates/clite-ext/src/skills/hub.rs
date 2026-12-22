@@ -32,9 +32,10 @@ use serde_json::{Map, Value, json};
 use super::bundled;
 use super::scanner::{ScanReport, scan_bundle};
 use super::sources::{
-    self, Bundle, Files, GitHub, SOURCE_BUNDLED, SOURCE_GIT, SOURCE_GITHUB, SOURCE_LOCAL, TempDir,
-    bundle_digest, count_by_status, diff, dir_files, directory_digest, scratch_dir, write_files,
+    self, Bundle, GitHub, SOURCE_BUNDLED, SOURCE_GIT, SOURCE_GITHUB, SOURCE_LOCAL, TempDir, bundle_digest,
+    count_by_status, diff, dir_files, directory_digest, scratch_dir,
 };
+use crate::whole::{remove_directory, replace_directory};
 
 pub const INDEX_FILENAME: &str = "skills-index.json";
 pub const INDEX_VERSION: i64 = 1;
@@ -73,17 +74,26 @@ pub(crate) fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
-pub(crate) fn read_json(path: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| if let Value::Object(m) = v { Some(m) } else { None })
+/// A small file of records; empty when there is none, or it cannot be read.
+pub(crate) fn read_records(path: &Path) -> Map<String, Value> {
+    clite_core::io::read_json(path)
+        .unwrap_or_else(|e| {
+            tracing::warn!("{e}");
+            None
+        })
         .unwrap_or_default()
 }
 
-pub(crate) fn write_json(path: &Path, value: &Value) -> anyhow::Result<()> {
-    clite_core::io::atomic_write(path, serde_json::to_string_pretty(value)?.as_bytes())?;
-    Ok(())
+/// Change such a file; `change` says whether there is something to write.
+pub(crate) fn change_records(
+    path: &Path,
+    change: impl FnOnce(&mut Map<String, Value>) -> bool,
+) -> anyhow::Result<bool> {
+    let lock = path.with_file_name(".records.lock");
+    Ok(clite_core::io::update_json(path, &lock, |records| {
+        let changed = change(records);
+        (changed, changed)
+    })?)
 }
 
 /// Refuse a symlink at every component from the skills root down to `path`, and a path that
@@ -152,6 +162,8 @@ pub struct UpdatePlan {
     pub changed: BTreeMap<String, String>,
     pub edited_locally: bool,
     pub report: ScanReport,
+    /// The digest of the installed files the plan was made for.
+    pub on_disk: String,
 }
 
 impl UpdatePlan {
@@ -199,7 +211,7 @@ impl<'a> SkillHub<'a> {
 
     /// Where each skill installed from a hub came from, by name.
     pub fn installed(&self) -> Map<String, Value> {
-        read_json(&self.lock_path())
+        read_records(&self.lock_path())
     }
 
     fn find_skill(&self, name: &str) -> Option<clite_tools::tools::skills::Skill> {
@@ -316,6 +328,7 @@ impl<'a> SkillHub<'a> {
         if !on_report(&report) {
             bail!("{name} was not approved after the scan");
         }
+        let _one = clite_tools::tools::skills::changing(self.paths)?;
         let existing = self.find_skill(&name);
         if existing.as_ref().is_some_and(|s| s.tier == "local") && !options.force {
             bail!("skill {name:?} is already installed; use --force to replace it");
@@ -331,24 +344,23 @@ impl<'a> SkillHub<'a> {
         if let Some(old) = existing.filter(|s| s.tier == "local" && s.directory != directory)
             && safe_local_path(&root, &old.directory).is_ok()
         {
-            let _ = std::fs::remove_dir_all(&old.directory);
+            let _ = remove_directory(&old.directory);
         }
-        let mut lock = self.installed();
         let relative = directory.strip_prefix(&root).unwrap_or(&directory).to_string_lossy().into_owned();
-        lock.insert(
-            name.clone(),
-            json!({
-                "source": bundle.source,
-                "identifier": bundle.identifier,
-                "ref": bundle.git_ref,
-                "commit": bundle.commit,
-                "installed_at": now(),
-                "version": skill_version(&text),
-                "hash": bundle_digest(&bundle.files),
-                "path": relative,
-            }),
-        );
-        write_json(&self.lock_path(), &Value::Object(lock))?;
+        let record = json!({
+            "source": bundle.source,
+            "identifier": bundle.identifier,
+            "ref": bundle.git_ref,
+            "commit": bundle.commit,
+            "installed_at": now(),
+            "version": skill_version(&text),
+            "hash": bundle_digest(&bundle.files),
+            "path": relative,
+        });
+        change_records(&self.lock_path(), |lock| {
+            lock.insert(name.clone(), record);
+            true
+        })?;
         clite_tools::tools::skill_usage::record_created(self.paths, &name, &format!("hub:{}", bundle.source));
         Ok(Installed { name, path: directory, source: bundle.source, report })
     }
@@ -356,6 +368,7 @@ impl<'a> SkillHub<'a> {
     /// Delete a local skill (only the local tier is writable) and its lock entry, and tell
     /// `on_skill_lifecycle` listeners (as `skills remove` does in the Python build).
     pub fn remove(&self, name: &str) -> anyhow::Result<PathBuf> {
+        let one = clite_tools::tools::skills::changing(self.paths)?;
         let Some(skill) = self.find_skill(name) else {
             bail!("skill {name:?} does not exist");
         };
@@ -367,12 +380,10 @@ impl<'a> SkillHub<'a> {
             );
         }
         safe_local_path(&self.root(), &skill.directory)?;
-        std::fs::remove_dir_all(&skill.directory)
+        remove_directory(&skill.directory)
             .with_context(|| format!("could not remove {}", skill.directory.display()))?;
-        let mut lock = self.installed();
-        if lock.remove(name).is_some() {
-            write_json(&self.lock_path(), &Value::Object(lock))?;
-        }
+        change_records(&self.lock_path(), |lock| lock.remove(name).is_some())?;
+        drop(one);
         clite_core::hooks::invoke_hook(
             &self.paths.home,
             "on_skill_lifecycle",
@@ -415,14 +426,15 @@ impl<'a> SkillHub<'a> {
         let report = scan_bundle(&bundle.files);
         let local = dir_files(&directory)?;
         let recorded = text("hash");
-        let edited_locally = !recorded.is_empty() && directory_digest(&directory) != recorded;
+        let on_disk = directory_digest(&directory);
         Ok(UpdatePlan {
             name: name.to_string(),
             changed: diff(&local, &bundle.files),
             directory,
             bundle,
-            edited_locally,
+            edited_locally: !recorded.is_empty() && on_disk != recorded,
             report,
+            on_disk,
         })
     }
 
@@ -447,46 +459,48 @@ impl<'a> SkillHub<'a> {
         if plan.up_to_date() {
             return Ok(false);
         }
+        let _one = clite_tools::tools::skills::changing(self.paths)?;
         safe_local_path(&self.root(), &plan.directory)?;
+        if directory_digest(&plan.directory) != plan.on_disk {
+            bail!("{} was changed since the update was worked out; run the update again", plan.name);
+        }
         replace_directory(&plan.directory, &plan.bundle.files)?;
-        let mut lock = self.installed();
-        let mut record = lock.get(&plan.name).and_then(Value::as_object).cloned().unwrap_or_default();
         let text =
             String::from_utf8_lossy(plan.bundle.files.get(SKILL_FILE).map(Vec::as_slice).unwrap_or_default())
                 .into_owned();
-        record.insert("source".into(), json!(plan.bundle.source));
-        record.insert("identifier".into(), json!(plan.bundle.identifier));
-        record.insert("installed_at".into(), json!(now()));
-        record.insert("version".into(), json!(skill_version(&text)));
-        record.insert("hash".into(), json!(bundle_digest(&plan.bundle.files)));
-        if !plan.bundle.commit.is_empty() {
-            record.insert("commit".into(), json!(plan.bundle.commit));
-        }
-        lock.insert(plan.name.clone(), Value::Object(record));
-        write_json(&self.lock_path(), &Value::Object(lock))?;
-        Ok(true)
+        change_records(&self.lock_path(), |lock| {
+            let mut record = lock.get(&plan.name).and_then(Value::as_object).cloned().unwrap_or_default();
+            record.insert("source".into(), json!(plan.bundle.source));
+            record.insert("identifier".into(), json!(plan.bundle.identifier));
+            record.insert("installed_at".into(), json!(now()));
+            record.insert("version".into(), json!(skill_version(&text)));
+            record.insert("hash".into(), json!(bundle_digest(&plan.bundle.files)));
+            if !plan.bundle.commit.is_empty() {
+                record.insert("commit".into(), json!(plan.bundle.commit));
+            }
+            lock.insert(plan.name.clone(), Value::Object(record));
+            true
+        })
     }
 
     // ── taps and the index ───────────────────────────────────────────────────────────────
 
     /// The extra indexes the user added, in the order they were added.
     pub fn taps(&self) -> Vec<(String, String)> {
-        read_json(&self.taps_path())
-            .get("taps")
-            .and_then(Value::as_array)
-            .map(|taps| {
-                taps.iter()
-                    .filter_map(|t| {
-                        Some((t.get("name")?.as_str()?.to_string(), t.get("index")?.as_str()?.to_string()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        taps_in(&read_records(&self.taps_path()))
     }
 
-    fn write_taps(&self, taps: &[(String, String)]) -> anyhow::Result<()> {
-        let list: Vec<Value> = taps.iter().map(|(n, i)| json!({"name": n, "index": i})).collect();
-        write_json(&self.taps_path(), &json!({"taps": list}))
+    /// Change the list of taps; `change` says whether it did.
+    fn change_taps(&self, change: impl FnOnce(&mut Vec<(String, String)>) -> bool) -> anyhow::Result<bool> {
+        change_records(&self.taps_path(), |file| {
+            let mut taps = taps_in(file);
+            let changed = change(&mut taps);
+            if changed {
+                let list: Vec<Value> = taps.iter().map(|(n, i)| json!({"name": n, "index": i})).collect();
+                file.insert("taps".into(), json!(list));
+            }
+            changed
+        })
     }
 
     /// Add an index: `owner/repo` on GitHub, a git URL, a path, or a URL to an index file.
@@ -513,20 +527,20 @@ impl<'a> SkillHub<'a> {
                 path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| spec.into());
             (name, path.to_string_lossy().into_owned())
         };
-        let mut taps: Vec<(String, String)> = self.taps().into_iter().filter(|(n, _)| *n != name).collect();
-        taps.push((name.clone(), location.clone()));
-        self.write_taps(&taps)?;
+        self.change_taps(|taps| {
+            taps.retain(|(n, _)| *n != name);
+            taps.push((name.clone(), location.clone()));
+            true
+        })?;
         Ok((name, location))
     }
 
     pub fn remove_tap(&self, name: &str) -> anyhow::Result<bool> {
-        let taps = self.taps();
-        let kept: Vec<(String, String)> = taps.iter().filter(|(n, _)| n != name).cloned().collect();
-        if kept.len() == taps.len() {
-            return Ok(false);
-        }
-        self.write_taps(&kept)?;
-        Ok(true)
+        self.change_taps(|taps| {
+            let before = taps.len();
+            taps.retain(|(n, _)| n != name);
+            taps.len() < before
+        })
     }
 
     /// Where a search looks, in order: the configured index (or the bundled one), then every tap.
@@ -636,6 +650,12 @@ impl<'a> SkillHub<'a> {
     }
 }
 
+fn taps_in(file: &Map<String, Value>) -> Vec<(String, String)> {
+    let taps = file.get("taps").and_then(Value::as_array).into_iter().flatten();
+    taps.filter_map(|t| Some((t.get("name")?.as_str()?.to_string(), t.get("index")?.as_str()?.to_string())))
+        .collect()
+}
+
 /// What a relative identifier in an index is relative to.
 enum IndexBase {
     Dir(PathBuf),
@@ -678,31 +698,6 @@ fn looks_like_a_repo(spec: &str) -> bool {
         && !spec.ends_with(".git")
         && !Path::new(spec).exists()
         && spec.trim_matches('/').split('/').count() == 2
-}
-
-/// Put `files` at `directory`, replacing what is there: staged next to it, then swapped, so a
-/// failure leaves the old copy in place.
-pub(crate) fn replace_directory(directory: &Path, files: &Files) -> anyhow::Result<()> {
-    let parent = directory.parent().context("a skill directory has a parent")?;
-    std::fs::create_dir_all(parent)?;
-    let name = directory.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let temp = TempDir(scratch_dir(parent, &format!("{name}.update"))?);
-    let staged = temp.0.join("next");
-    write_files(&staged, files)?;
-    let previous = temp.0.join("previous");
-    let had_previous = directory.exists();
-    if had_previous {
-        std::fs::rename(directory, &previous)?;
-    }
-    if let Err(e) = std::fs::rename(&staged, directory) {
-        if had_previous {
-            std::fs::rename(&previous, directory).with_context(|| {
-                format!("could not restore the skill; its previous files are at {}", previous.display())
-            })?;
-        }
-        return Err(e.into());
-    }
-    Ok(())
 }
 
 /// Build an index document from a directory tree of skills, one SKILL.md per skill

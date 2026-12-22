@@ -30,18 +30,19 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use clite_core::{Config, Paths};
 use serde_json::{Map, Value, json};
 
-use super::manager::{plugins_dir, set_plugin_enabled};
+use super::manager::{changing, plugins_dir, set_plugin_enabled, unload};
 use super::manifest::{PluginManifest, RESERVED_DIRS, parse_manifest, validate_plugin_name};
-use crate::skills::hub::{now, read_json, replace_directory, write_json};
+use crate::skills::hub::{change_records, now, read_records};
 use crate::skills::scanner::{ScanReport, scan_bundle};
 use crate::skills::sources::{
     self, Bundle, Files, GitHub, SOURCE_GIT, SOURCE_GITHUB, SOURCE_LOCAL, bundle_digest, count_by_status,
     diff, dir_files, directory_digest,
 };
+use crate::whole::replace_directory;
 
 pub const PROVENANCE_FILENAME: &str = "provenance.json";
 pub const INDEX_FILENAME: &str = "plugins-index.json";
@@ -58,7 +59,7 @@ pub fn provenance_path(paths: &Paths) -> PathBuf {
 
 /// Where each installed plugin came from, as recorded at install time.
 pub fn installed_plugins(paths: &Paths) -> Map<String, Value> {
-    read_json(&provenance_path(paths))
+    read_records(&provenance_path(paths))
 }
 
 /// The manifest inside a bundle's `plugin.yaml`.
@@ -108,6 +109,8 @@ pub struct UpdatePlan {
     /// path -> added | removed | changed
     pub changed: BTreeMap<String, String>,
     pub edited_locally: bool,
+    /// The digest of the installed files the plan was made for.
+    pub on_disk: String,
 }
 
 impl UpdatePlan {
@@ -214,22 +217,22 @@ impl<'a> PluginHub<'a> {
     }
 
     fn record(&self, staged: &Staged) -> anyhow::Result<()> {
-        let mut lock = installed_plugins(self.paths);
         let b = &staged.bundle;
-        lock.insert(
-            staged.manifest.name.clone(),
-            json!({
-                "name": staged.manifest.name,
-                "source": b.source,
-                "identifier": b.identifier,
-                "ref": b.git_ref,
-                "commit": b.commit,
-                "version": staged.manifest.version,
-                "installed_at": now(),
-                "hash": bundle_digest(&b.files),
-            }),
-        );
-        write_json(&provenance_path(self.paths), &Value::Object(lock))
+        let record = json!({
+            "name": staged.manifest.name,
+            "source": b.source,
+            "identifier": b.identifier,
+            "ref": b.git_ref,
+            "commit": b.commit,
+            "version": staged.manifest.version,
+            "installed_at": now(),
+            "hash": bundle_digest(&b.files),
+        });
+        change_records(&provenance_path(self.paths), |installed| {
+            installed.insert(staged.manifest.name.clone(), record);
+            true
+        })?;
+        Ok(())
     }
 
     /// Install into `<home>/plugins/<name>`, disabled. `on_report` sees the scan first and
@@ -254,6 +257,7 @@ impl<'a> PluginHub<'a> {
         if !on_report(&staged) {
             bail!("{name} was not approved after the scan");
         }
+        let _one = changing(self.paths)?;
         let target = plugins_dir(self.paths).join(&name);
         if target.exists() && !force {
             bail!("plugin {name:?} is already installed; use --force to replace it");
@@ -261,7 +265,7 @@ impl<'a> PluginHub<'a> {
         if target.is_symlink() {
             bail!("{} is a symlink; remove it first", target.display());
         }
-        clite_core::hooks::bus_for(&self.paths.home).unregister_plugin(&name);
+        unload(self.paths, &name);
         replace_directory(&target, &staged.bundle.files)?;
         self.record(&staged)?;
         Ok((staged, target))
@@ -269,12 +273,7 @@ impl<'a> PluginHub<'a> {
 
     /// Forget where a removed plugin came from.
     pub fn forget(&self, name: &str) -> anyhow::Result<bool> {
-        let mut lock = installed_plugins(self.paths);
-        if lock.remove(name).is_none() {
-            return Ok(false);
-        }
-        write_json(&provenance_path(self.paths), &Value::Object(lock))?;
-        Ok(true)
+        change_records(&provenance_path(self.paths), |installed| installed.remove(name).is_some())
     }
 
     /// Fetch the current version of an installed plugin and compare it with what is on disk.
@@ -301,11 +300,13 @@ impl<'a> PluginHub<'a> {
             bail!("the source now calls itself {:?}; expected {name:?}", staged.manifest.name);
         }
         let recorded = text("hash");
+        let on_disk = directory_digest(&directory);
         Ok(UpdatePlan {
             name: name.to_string(),
             changed: diff(&dir_files(&directory)?, &staged.bundle.files),
-            edited_locally: !recorded.is_empty() && directory_digest(&directory) != recorded,
+            edited_locally: !recorded.is_empty() && on_disk != recorded,
             staged,
+            on_disk,
         })
     }
 
@@ -329,11 +330,18 @@ impl<'a> PluginHub<'a> {
                 plan.name
             );
         }
-        clite_core::hooks::bus_for(&self.paths.home).unregister_plugin(&plan.name);
-        replace_directory(&plugins_dir(self.paths).join(&plan.name), &plan.staged.bundle.files)?;
-        self.record(&plan.staged)?;
+        let _one = changing(self.paths)?;
+        let directory = plugins_dir(self.paths).join(&plan.name);
+        if directory_digest(&directory) != plan.on_disk {
+            bail!("{} was changed since the update was worked out; run the update again", plan.name);
+        }
         // An updated plugin never comes back on by itself: the new files have not been read yet.
+        // Off first, so that it is off whatever happens next.
         set_plugin_enabled(self.paths, &plan.name, false)?;
+        unload(self.paths, &plan.name);
+        replace_directory(&directory, &plan.staged.bundle.files)
+            .with_context(|| format!("{} is as it was, but disabled now", plan.name))?;
+        self.record(&plan.staged)?;
         Ok(true)
     }
 

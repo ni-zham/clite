@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use clite_core::{Config, Paths, Tool, ToolContext};
+use clite_core::{Config, FileLock, Paths, Tool, ToolContext};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -244,7 +244,14 @@ pub fn bundled_skills_dir(paths: &Paths) -> PathBuf {
     paths.home.join("bundled").join("skills")
 }
 
-fn skill_files(root: &Path) -> Vec<PathBuf> {
+/// Held while the local skills (`<home>/skills`) are changed: the agent, the hub, the curator
+/// and the bench do so, in several processes. Whoever holds it must not ask for it again.
+pub fn changing(paths: &Paths) -> std::io::Result<FileLock> {
+    FileLock::acquire(&paths.skills_dir().join(".hub").join(".lock"))
+}
+
+/// The SKILL.md files below `root`: of a skill in it, or in one of its categories.
+pub fn skill_files(root: &Path) -> Vec<PathBuf> {
     fn walk(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();

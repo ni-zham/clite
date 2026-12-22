@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use anyhow::bail;
 use clite_core::{Config, Paths};
 use clite_tools::tools::skill_usage::load_usage;
-use clite_tools::tools::skills::discover_skills;
+use clite_tools::tools::skills::{changing, discover_skills};
 use serde_json::{Map, Value, json};
 
 pub const DEFAULT_STALE_DAYS: i64 = 30;
@@ -152,6 +152,7 @@ pub fn install_for_loop() {
 /// Move a local skill into `.archive/<name>-<YYYYmmdd-HHMMSS>`. Any local skill can be
 /// archived by hand; the automatic pass only picks agent-created ones.
 pub fn archive_skill(paths: &Paths, config: &Config, cwd: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    let _one = changing(paths)?;
     let Some(skill) = discover_skills(cwd, paths, config, true, true).into_iter().find(|s| s.name == name)
     else {
         bail!("{name:?} is not a local skill");
@@ -203,6 +204,7 @@ pub fn restore_skill(paths: &Paths, archived: &str) -> anyhow::Result<PathBuf> {
         bail!("no archived skill named {archived:?}");
     }
     let name = archived_skill_name(archived);
+    let _one = changing(paths)?;
     let destination = paths.skills_dir().join(&name);
     if destination.exists() {
         bail!("a skill named {name:?} already exists");
@@ -272,23 +274,21 @@ pub fn run_maintenance(paths: &Paths, config: &Config, cwd: &Path, at: Option<f6
         return None;
     }
     let moment = at.unwrap_or_else(now);
-    let state = state_path(paths);
-    let last = std::fs::read_to_string(&state)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.get("last_run").and_then(Value::as_f64))
-        .unwrap_or(0.0);
-    if moment - last < interval {
-        return None;
-    }
     // Claimed first, so a second process starting at the same moment skips.
-    if let Some(dir) = state.parent()
-        && std::fs::create_dir_all(dir).is_err()
-    {
-        return None;
-    }
-    if clite_core::io::atomic_write(&state, json!({"last_run": moment}).to_string().as_bytes()).is_err() {
-        return None;
+    let claimed = super::hub::change_records(&state_path(paths), |state| {
+        let due = moment - number(state, "last_run") >= interval;
+        if due {
+            state.insert("last_run".into(), json!(moment));
+        }
+        due
+    });
+    match claimed {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(e) => {
+            tracing::warn!("the curator did not run: {e}");
+            return None;
+        }
     }
     let days = config.get_json("curator.stale_days").and_then(|v| v.as_i64()).unwrap_or(DEFAULT_STALE_DAYS);
     let report = run_curator(paths, config, cwd, days, false, Some(moment));

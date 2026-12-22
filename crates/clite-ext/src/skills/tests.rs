@@ -252,6 +252,11 @@ async fn updates_compare_refuse_local_edits_and_replace_with_force() {
     assert!(plan.summary().ends_with("(edited locally)"));
     assert!(hub.apply_update(&plan, false).unwrap_err().to_string().contains("was edited"));
     assert!(installed.join("mine.md").exists());
+    // With force only what the plan has seen is written over.
+    std::fs::write(installed.join("mine.md"), "more notes").unwrap();
+    assert!(hub.apply_update(&plan, true).unwrap_err().to_string().contains("was changed since"));
+    assert_eq!(std::fs::read_to_string(installed.join("mine.md")).unwrap(), "more notes");
+    let plan = hub.plan_update("demo").await.unwrap();
     assert!(hub.apply_update(&plan, true).unwrap());
     assert!(!installed.join("mine.md").exists());
 
@@ -639,7 +644,16 @@ fn the_automatic_curator_runs_once_per_interval() {
     let report = curator::run_maintenance(&h.paths, &cfg, &h.cwd(), Some(now)).unwrap();
     assert_eq!(report.archived.len(), 1);
     assert!(curator::run_maintenance(&h.paths, &cfg, &h.cwd(), Some(now + 3600.0)).is_none());
-    assert!(curator::run_maintenance(&h.paths, &cfg, &h.cwd(), Some(now + 2.0 * 86_400.0)).is_some());
+
+    // Of several sessions that start at the same moment, one does it.
+    let later = Some(now + 2.0 * 86_400.0);
+    let ran = std::thread::scope(|threads| {
+        let starts: Vec<_> = (0..6)
+            .map(|_| threads.spawn(|| curator::run_maintenance(&h.paths, &cfg, &h.cwd(), later).is_some()))
+            .collect();
+        starts.into_iter().map(|s| s.join().unwrap()).filter(|ran| *ran).count()
+    });
+    assert_eq!(ran, 1);
 }
 
 // ── skill_manage ─────────────────────────────────────────────────────────────────────────
@@ -793,6 +807,96 @@ async fn skill_manage_copies_a_read_only_skill_before_changing_it() {
     write_skill(&other, "fixed", "Also shipped", "Keep.");
     let r = manage(json!({"action": "delete", "name": "fixed"}), &ctx).await;
     assert!(r["error"].as_str().unwrap().contains("cannot be deleted"), "{r}");
+
+    // A change that does not happen leaves no copy, which would hide later versions.
+    for refused in [
+        json!({"action": "patch", "name": "fixed", "old_string": "Not there.", "new_string": "x"}),
+        json!({"action": "edit", "name": "fixed", "content": "no front matter"}),
+        json!({"action": "remove_file", "name": "fixed", "file_path": "assets/none.txt"}),
+        json!({"action": "write_file", "name": "fixed", "file_path": "notes.md", "file_content": "x"}),
+    ] {
+        let r = manage(refused.clone(), &ctx).await;
+        assert!(r.get("error").is_some(), "{refused}: {r}");
+        assert!(!h.paths.skills_dir().join("fixed").exists(), "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_skill_never_takes_the_place_of_another() {
+    let h = home();
+    let ctx = manage_ctx(&h);
+    // Known by the name in its front matter, not by its directory's.
+    let mine = h.paths.skills_dir().join("deploy");
+    write_skill(&mine, "deploy-by-hand", "Mine", "Keep this.");
+    let content = skill_md("deploy", "Deploy", "Something else.");
+    let r = manage(json!({"action": "create", "name": "deploy", "content": content}), &ctx).await;
+    assert!(r["error"].as_str().unwrap().contains("already exists; pick another name"), "{r}");
+    assert!(std::fs::read_to_string(mine.join("SKILL.md")).unwrap().contains("Keep this."));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_to_one_skill_at_the_same_time_are_all_kept() {
+    let h = home();
+    let ctx = Arc::new(manage_ctx(&h));
+    let steps: Vec<String> = (0..12).map(|n| format!("Step {n} is open.")).collect();
+    let content = skill_md("release", "How to release", &steps.join("\n"));
+    manage(json!({"action": "create", "name": "release", "content": content}), &ctx).await;
+    let patches = (0..12).map(|n| {
+        let ctx = ctx.clone();
+        let (old, new) = (format!("Step {n} is open."), format!("Step {n} is done."));
+        tokio::spawn(async move {
+            manage(json!({"action": "patch", "name": "release", "old_string": old, "new_string": new}), &ctx)
+                .await
+        })
+    });
+    for patch in patches.collect::<Vec<_>>() {
+        let r = patch.await.unwrap();
+        assert_eq!(r["replacements"], 1, "{r}");
+    }
+    let text = std::fs::read_to_string(h.paths.skills_dir().join("release/SKILL.md")).unwrap();
+    assert_eq!((text.matches("is done.").count(), text.matches("is open.").count()), (12, 0));
+}
+
+#[test]
+fn taps_added_at_the_same_time_are_all_kept() {
+    let h = home();
+    let cfg = config("{}");
+    std::thread::scope(|threads| {
+        for n in 0..8 {
+            let (h, cfg) = (&h, &cfg);
+            threads.spawn(move || {
+                let hub = SkillHub::new(&h.paths, cfg, &h.cwd());
+                hub.add_tap(&format!("https://example.invalid/tap-{n}.git")).unwrap();
+            });
+        }
+    });
+    let hub = SkillHub::new(&h.paths, &cfg, &h.cwd());
+    assert_eq!(hub.taps().len(), 8);
+    assert!(hub.remove_tap("tap-3").unwrap() && !hub.remove_tap("tap-3").unwrap());
+    assert_eq!(hub.taps().len(), 7);
+}
+
+#[test]
+fn processes_that_start_together_write_the_bundled_skills_once() {
+    let h = home();
+    let written = |h: &Home| {
+        std::thread::scope(|threads| {
+            let starts: Vec<_> = (0..6).map(|_| threads.spawn(|| bundled::sync(&h.paths).unwrap())).collect();
+            starts.into_iter().map(|s| s.join().unwrap()).filter(|wrote| *wrote).count()
+        })
+    };
+    assert_eq!(written(&h), 1);
+    // A new version: the old skills are there until the new ones are.
+    std::fs::write(h.paths.home.join("bundled/.skills-stamp"), "an older version").unwrap();
+    let stale = bundled::bundled_dir(&h.paths).join("stale/SKILL.md");
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    std::fs::write(&stale, "old").unwrap();
+    assert_eq!(written(&h), 1);
+    assert!(!stale.exists());
+    let left = std::fs::read_dir(h.paths.home.join("bundled")).unwrap().flatten();
+    let mut left: Vec<_> = left.map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, [".skills-lock", ".skills-stamp", "skills"]);
 }
 
 #[tokio::test]
