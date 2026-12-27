@@ -536,6 +536,30 @@ async fn drafts_are_for_private_chats_and_carry_a_stop_button() {
 }
 
 #[tokio::test]
+async fn a_read_receipt_is_a_reaction_and_a_chat_that_refuses_is_left_alone() {
+    let b = bot("").await;
+    let adapter = b.adapter(json!({}));
+    assert!(adapter.react("42", "10", Some("👀")).await);
+    assert!(adapter.react("42", "10", None).await);
+    let calls = b.fake.calls("setMessageReaction");
+    assert_eq!(
+        calls[0],
+        json!({"chat_id": 42, "message_id": 10, "reaction": [{"type": "emoji", "emoji": "👀"}]})
+    );
+    assert_eq!(calls[1]["reaction"], json!([]), "no emoji takes the mark off");
+    assert!(!adapter.react("42", "not-a-number", Some("👀")).await);
+
+    b.fake.queue_reply(
+        "setMessageReaction",
+        json!({"ok": false, "error_code": 400, "description": "Bad Request: REACTION_INVALID"}),
+    );
+    assert!(!adapter.react("-100123", "11", Some("✍")).await);
+    assert!(!adapter.react("-100123", "12", Some("✍")).await, "not asked again");
+    assert_eq!(b.fake.calls("setMessageReaction").len(), 3);
+    assert!(adapter.react("42", "13", Some("👌")).await, "other chats still get them");
+}
+
+#[tokio::test]
 async fn a_drafted_answer_lands_as_one_message_and_a_refused_draft_falls_back_to_edits() {
     use crate::live::Stream;
     let b = bot("").await;

@@ -345,3 +345,49 @@ async fn without_buttons_a_clarify_question_is_numbered() {
     let done = h.local.outbox().into_iter().find(|m| m.text.contains("The clarify tool returned")).unwrap();
     assert!(done.text.contains("answer: dev"), "{}", done.text);
 }
+
+// ── read receipts ────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_queued_message_is_marked_read_then_worked_on_then_answered_and_replied_to() {
+    let h = harness_with("display:\n  busy_input_mode: queue\n", LocalAdapter::new(&["alice"])).await;
+    let first = h.local.inject("alice", "!sleep 2");
+    assert_eq!(h.local.wait_reaction(&first, "✍", WAIT).await, [Some("✍".to_string())]);
+    let second = h.local.inject("alice", "bikin laporan penjualan");
+    assert_eq!(h.local.wait_reaction(&second, "👀", WAIT).await, [Some("👀".to_string())]);
+    h.local.wait_for("You said: bikin laporan penjualan", WAIT).await.expect("the queued one runs");
+    let marks = |id: &str| h.local.reactions_on(id).into_iter().flatten().collect::<Vec<_>>();
+    assert_eq!(h.local.wait_reaction(&second, "👌", WAIT).await.last(), Some(&Some("👌".to_string())));
+    assert_eq!(marks(&first), ["✍", "👌"]);
+    assert_eq!(marks(&second), ["👀", "✍", "👌"]);
+
+    // The queued message is replied to twice: at once, and with its answer.
+    let replies: Vec<Sent> =
+        h.local.outbox().into_iter().filter(|m| m.reply_to.as_deref() == Some(second.as_str())).collect();
+    assert_eq!(replies.len(), 2, "{:?}", h.local.outbox());
+    assert!(replies[0].text.contains("“bikin laporan penjualan”"), "{replies:?}");
+    assert_eq!(replies[1].text, "You said: bikin laporan penjualan");
+}
+
+#[tokio::test]
+async fn a_failed_turn_is_marked_and_receipts_can_be_turned_off() {
+    let h = harness().await;
+    let failing = h.local.inject("alice", "!error 401");
+    let marks = h.local.wait_reaction(&failing, "😢", WAIT).await;
+    assert_eq!(marks.last(), Some(&Some("😢".to_string())), "{marks:?} {:?}", h.local.texts());
+
+    let h = harness_with("display:\n  read_receipts: false\n", LocalAdapter::new(&["alice"])).await;
+    let quiet = h.local.inject("alice", "hi");
+    h.local.wait_for("You said: hi", WAIT).await.unwrap();
+    assert!(h.local.reactions_on(&quiet).is_empty());
+}
+
+#[tokio::test]
+async fn a_stopped_turn_loses_its_mark() {
+    let h = harness().await;
+    let long = h.local.inject("alice", "!sleep 5");
+    h.local.wait_reaction(&long, "✍", WAIT).await;
+    h.local.inject("alice", "/stop");
+    let marks = h.local.wait_reaction(&long, "none", Duration::from_secs(3)).await;
+    assert_eq!(marks.last(), Some(&None), "{marks:?}");
+}

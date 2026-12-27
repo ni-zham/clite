@@ -92,6 +92,12 @@ pub trait Platform: Send + Sync {
     async fn set_buttons(&self, _chat_id: &str, _message_id: &str, _keyboard: Keyboard) -> bool {
         false
     }
+    /// Mark an inbound message with one emoji, the way a person reacts to it (`None` takes the
+    /// mark off): how the gateway shows that a message was read and what became of it. `false`
+    /// when the platform has no reactions or refused this one; nothing else depends on it.
+    async fn react(&self, _chat_id: &str, _message_id: &str, _emoji: Option<&str>) -> bool {
+        false
+    }
     /// Acknowledge a button press, where the platform wants that.
     async fn answer_callback(&self, _callback_id: &str, _text: &str) {}
 

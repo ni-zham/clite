@@ -46,6 +46,24 @@ impl Turn {
     }
 }
 
+/// The lines a turn was handed and did not read, as turns of their own. One that came as a
+/// steered message keeps its message, so it is answered as a reply to it and marked like any
+/// other. Also returns the steered turns that were read.
+pub(crate) fn unread_turns(
+    unread: Vec<String>,
+    mut steered: Vec<Turn>,
+    source: &SessionSource,
+) -> (Vec<Turn>, Vec<Turn>) {
+    let turns = unread
+        .into_iter()
+        .map(|text| match steered.iter().position(|turn| turn.text == text) {
+            Some(at) => steered.remove(at),
+            None => Turn::line(text, source.clone()),
+        })
+        .collect();
+    (turns, steered)
+}
+
 impl Line for Turn {
     fn text(&self) -> &str {
         &self.text
@@ -60,6 +78,8 @@ pub struct GatewaySession {
     runtime: Arc<Runtime>,
     pub(crate) queue: TurnQueue<Turn>,
     pub(crate) questions: Questions,
+    /// Messages the running turn was handed to read (steered), for their read receipts.
+    pub(crate) steered: Mutex<Vec<Turn>>,
     /// Where the turn that runs (or ran last) came from.
     source: Mutex<SessionSource>,
     last_message: Mutex<Instant>,
@@ -73,6 +93,7 @@ impl GatewaySession {
             queue: TurnQueue::new(runtime.clone()),
             runtime,
             questions: Questions::default(),
+            steered: Mutex::default(),
             source: Mutex::new(source),
             last_message: Mutex::new(Instant::now()),
             closed: CancellationToken::new(),
@@ -144,5 +165,28 @@ mod tests {
         assert_eq!((joined.text.as_str(), joined.reply_to.as_deref()), ("one\n\ntwo", Some("m1")));
         assert_eq!((joined.source, joined.images.len(), joined.voice), (at("c"), 1, true));
         assert_eq!(joined.events.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["one", "two"]);
+    }
+
+    #[test]
+    fn an_unread_steered_message_stays_itself_and_the_read_ones_come_back() {
+        let message = |text: &str, id: &str| {
+            let event = MessageEvent { text: text.into(), message_id: id.into(), ..MessageEvent::default() };
+            Turn {
+                reply_to: Some(id.into()),
+                events: vec![event],
+                ..Turn::line(text.into(), SessionSource::default())
+            }
+        };
+        let steered = vec![message("read", "1"), message("late", "2")];
+        let (unread, read) =
+            unread_turns(vec!["late".into(), "other".into()], steered, &SessionSource::default());
+        assert_eq!(unread.len(), 2);
+        assert_eq!(
+            (unread[0].reply_to.as_deref(), unread[0].events[0].message_id.as_str()),
+            (Some("2"), "2")
+        );
+        assert_eq!((unread[1].text.as_str(), unread[1].reply_to.as_deref()), ("other", None));
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].events[0].message_id, "1");
     }
 }

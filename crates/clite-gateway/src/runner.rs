@@ -39,8 +39,9 @@ use crate::live::{TurnView, Typing};
 use crate::media::Files;
 use crate::platform::{Inbox, Platform};
 use crate::questions::{Answer, GatewayApprover, Prompt};
+use crate::read_marks::Mark;
 use crate::service::Service;
-use crate::session::{GatewaySession, Turn};
+use crate::session::{GatewaySession, Turn, unread_turns};
 use crate::store::{HeldMessages, HomeChannels, PairingStore, SessionMap, build_session_key};
 
 /// What a chat is told whose message has to wait for the next start.
@@ -103,6 +104,8 @@ pub struct Runner {
     stopped: CancellationToken,
     /// Everything that goes on beside the caller, for [`Runner::stop`] to wait for.
     pub(crate) tasks: TaskTracker,
+    /// The read receipts on messages (see [`crate::read_marks`]).
+    pub(crate) marks: crate::read_marks::Marks,
 }
 
 pub(crate) fn now_seconds() -> f64 {
@@ -154,6 +157,7 @@ impl Runner {
             service: OnceLock::new(),
             stopped: CancellationToken::new(),
             tasks: TaskTracker::new(),
+            marks: crate::read_marks::Marks::default(),
         })
     }
 
@@ -798,10 +802,23 @@ impl Runner {
     /// answer when it has to wait (else the usual acknowledgement).
     async fn submit(&self, session: &Arc<GatewaySession>, turn: Turn, mode: BusyMode, ack: Option<String>) {
         let (text, source, reply_to) = (turn.text.clone(), turn.source.clone(), turn.reply_to.clone());
+        let events = turn.events.clone();
         let submitted = {
             // A drain that begins now finds the turn in the queue, or it does not get there.
             let live = self.live();
-            if live.draining { Err(turn) } else { Ok(session.queue.submit(turn, mode)) }
+            if live.draining {
+                Err(turn)
+            } else {
+                // A line the running turn reads is noted before it can be read, so the end of
+                // that turn finds it.
+                let mut steered = session.steered.lock().unwrap_or_else(|p| p.into_inner());
+                let copy = (mode == BusyMode::Steer).then(|| turn.clone());
+                let submitted = session.queue.submit(turn, mode);
+                if let (Submitted::Steered, Some(copy)) = (&submitted, copy) {
+                    steered.push(copy);
+                }
+                Ok(submitted)
+            }
         };
         match submitted {
             Err(turn) => self.keep(turn.events).await,
@@ -810,15 +827,18 @@ impl Runner {
                     self.tasks.spawn(me.work(session.clone(), next));
                 }
             }
-            Ok(Submitted::Queued { running, ahead }) if mode != BusyMode::Interrupt => {
-                // Say at once that it landed and will be done after the current work.
-                let settings = AckSettings::from_config(&self.config());
-                let ack = ack.or_else(|| compose(&settings, &running, &text, ahead, seed()));
-                if let Some(ack) = ack {
-                    self.reply(&source, &ack, reply_to, None).await;
+            Ok(Submitted::Queued { running, ahead }) => {
+                self.mark(&events, Mark::Seen).await;
+                if mode != BusyMode::Interrupt {
+                    // Say at once that it landed and will be done after the current work.
+                    let settings = AckSettings::from_config(&self.config());
+                    let ack = ack.or_else(|| compose(&settings, &running, &text, ahead, seed()));
+                    if let Some(ack) = ack {
+                        self.reply(&source, &ack, reply_to, None).await;
+                    }
                 }
             }
-            Ok(Submitted::Queued { .. } | Submitted::Steered) => {}
+            Ok(Submitted::Steered) => self.mark(&events, Mark::Working).await,
             Ok(Submitted::Rejected(_)) => {
                 let text = "I am still working on the last message. Send /stop to interrupt.";
                 self.reply(&source, text, reply_to, None).await;
@@ -831,9 +851,14 @@ impl Runner {
         loop {
             let Next { line, turn } = next;
             let source = line.source.clone();
-            let unread = self.run_turn(&session, line, turn).await;
+            let events = line.events.clone();
+            self.mark(&events, Mark::Working).await;
+            let (unread, outcome) = self.run_turn(&session, line, turn).await;
             self.session_map.touch(&session.key, None);
-            let unread = unread.into_iter().map(|text| Turn::line(text, source.clone())).collect();
+            let steered = std::mem::take(&mut *session.steered.lock().unwrap_or_else(|p| p.into_inner()));
+            let (unread, read) = unread_turns(unread, steered, &source);
+            let read: Vec<MessageEvent> = read.into_iter().flat_map(|turn| turn.events).collect();
+            self.mark(&[events, read].concat(), outcome).await;
             match self.following(&session, unread) {
                 Some(following) => next = following,
                 None => return,
@@ -860,14 +885,15 @@ impl Runner {
         None
     }
 
-    /// Run one turn and show it in its chat. Returns what the user added and it did not read.
-    async fn run_turn(&self, session: &GatewaySession, line: Turn, turn: Begun) -> Vec<String> {
+    /// Run one turn and show it in its chat. Returns what the user added and it did not read,
+    /// and how the turn ended.
+    async fn run_turn(&self, session: &GatewaySession, line: Turn, turn: Begun) -> (Vec<String>, Mark) {
         let source = line.source;
         if session.move_to(&source) {
             self.register_origin(session);
         }
         let (Some(adapter), Some(me)) = (self.adapter(&source.platform), self.me.upgrade()) else {
-            return Vec::new();
+            return (Vec::new(), Mark::Cleared);
         };
         let runtime = session.runtime();
         for image in &line.images {
@@ -891,15 +917,17 @@ impl Runner {
             Ok(report) => report,
             Err(e) => {
                 self.reply(&source, &format!("Something went wrong: {e:#}"), line.reply_to, None).await;
-                return Vec::new();
+                return (Vec::new(), Mark::Failed);
             }
         };
         if report.interrupted {
             if let Some(mut stream) = stream {
                 stream.finish(None).await;
             }
-            return Vec::new(); // the user moved on; whatever interrupted this turn runs next
+            return (Vec::new(), Mark::Cleared); // the user moved on; whatever interrupted this turn runs next
         }
+        // A model call that failed still leaves a text to show (what was written, or the error).
+        let outcome = if report.error.is_some() && !report.completed { Mark::Failed } else { Mark::Done };
         let answer = match (&report.error, report.final_text.trim().is_empty()) {
             (Some(error), true) => format!("Something went wrong: {error}"),
             (_, true) => "(no response)".to_string(),
@@ -929,7 +957,7 @@ impl Runner {
             )
             .await;
         }
-        std::mem::take(&mut report.unread)
+        (std::mem::take(&mut report.unread), outcome)
     }
 }
 
