@@ -796,19 +796,36 @@ impl Runtime {
     pub fn recent_sessions(&self, limit: usize) -> Vec<SessionInfo> {
         self.store.as_ref().and_then(|s| s.list_sessions(limit, false).ok()).unwrap_or_default()
     }
-    /// Models offered by the `/model` picker: the current provider's, then those of every other
-    /// provider that is ready to use, as `provider:model` (what `/model provider:model` takes).
+    /// Models of the current provider, as the `/model` picker offers them.
     pub fn available_models(&self) -> Vec<String> {
         let route = self.agent().route();
-        let config = self.config();
-        let mut models = crate::deps::list_models(&self.options.paths, &config, &route.provider);
+        let mut models = crate::deps::list_models(&self.options.paths, &self.config(), &route.provider);
         if !route.model.is_empty() && !models.contains(&route.model) {
             models.insert(0, route.model.clone());
         }
-        for (provider, list) in other_ready_providers(&self.options.paths, &config, &route.provider) {
-            models.extend(list.into_iter().map(|m| format!("{provider}:{m}")));
-        }
         models
+    }
+
+    /// What the `/model` picker offers, provider by provider: the current one first, then every
+    /// other provider that is ready to use (added in config.yaml with its key, or bundled with
+    /// its key set). A model of another provider is switched to with `/model provider:model`.
+    pub fn model_groups(&self) -> Vec<ModelGroup> {
+        let route = self.agent().route();
+        let config = self.config();
+        let display = |name: &str| {
+            clite_providers::get_profile(name, &config)
+                .map(|p| p.display_name)
+                .unwrap_or_else(|| name.to_string())
+        };
+        let mut groups = vec![ModelGroup {
+            display_name: display(&route.provider),
+            name: route.provider.clone(),
+            models: self.available_models(),
+        }];
+        for (name, models) in other_ready_providers(&self.options.paths, &config, &route.provider) {
+            groups.push(ModelGroup { display_name: display(&name), name, models });
+        }
+        groups
     }
     pub fn config(&self) -> Config {
         self.refresh_providers();
@@ -1007,4 +1024,12 @@ pub(crate) fn other_ready_providers(
         })
         .filter(|(_, models)| !models.is_empty())
         .collect()
+}
+
+/// One provider's models in the `/model` picker ([`Runtime::model_groups`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelGroup {
+    pub name: String,
+    pub display_name: String,
+    pub models: Vec<String>,
 }

@@ -254,10 +254,11 @@ fn model_picker_renders_and_filters() {
     let mut a = app();
     send(
         &mut a,
-        AppInput::Models {
-            current: "gpt-4o".into(),
-            models: vec!["gpt-4o".into(), "gpt-4o-mini".into(), "o3".into()],
-        },
+        AppInput::Models(crate::app::ModelChoices::single(
+            "openai",
+            "gpt-4o",
+            vec!["gpt-4o".into(), "gpt-4o-mini".into(), "o3".into()],
+        )),
     );
     let s = joined(&screen(&mut a, 80, 24));
     assert!(s.contains("Switch model"));
@@ -265,6 +266,40 @@ fn model_picker_renders_and_filters() {
     typ(&mut a, "mini");
     let s = joined(&screen(&mut a, 80, 24));
     assert!(s.contains("gpt-4o-mini") && !s.contains(" o3"), "{s}");
+}
+
+#[test]
+fn the_provider_step_shows_counts_and_the_model_step_its_provider() {
+    use crate::app::{ModelChoices, ModelGroup};
+    let mut a = app();
+    send(
+        &mut a,
+        AppInput::Models(ModelChoices {
+            provider: "openai".into(),
+            current: "gpt-4o".into(),
+            groups: vec![
+                ModelGroup {
+                    provider: "openai".into(),
+                    label: "OpenAI".into(),
+                    models: vec!["gpt-4o".into()],
+                },
+                ModelGroup {
+                    provider: "acme".into(),
+                    label: "Acme".into(),
+                    models: vec!["acme-large".into(), "acme-small".into()],
+                },
+            ],
+        }),
+    );
+    let s = joined(&screen(&mut a, 90, 24));
+    assert!(s.contains("Switch model") && s.contains("❯ OpenAI"), "{s}");
+    assert!(s.contains("1 model · gpt-4o in use") && s.contains("2 models"), "{s}");
+    assert!(s.contains("enter or → open"), "{s}");
+    key(&mut a, Key::plain(KeyCode::Down));
+    key(&mut a, Key::plain(KeyCode::Enter));
+    let s = joined(&screen(&mut a, 90, 24));
+    assert!(s.contains("Switch model › Acme") && s.contains("acme-small"), "{s}");
+    assert!(s.contains("← or esc back"), "{s}");
 }
 
 #[test]

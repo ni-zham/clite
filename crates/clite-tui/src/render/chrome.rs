@@ -7,7 +7,7 @@ use ratatui::style::{Modifier, Style};
 use crate::app::App;
 use crate::app::completion::CommandEntry;
 use crate::app::dialogs::{ApprovalCard, ClarifyCard, Dialog, asks_every_time, choice_key, choice_label};
-use crate::app::pickers::Picker;
+use crate::app::pickers::{Picker, PickerKind};
 use crate::app::status::{Tone, format_elapsed, status_lines};
 use crate::app::transcript::Level;
 use crate::glyphs;
@@ -554,6 +554,10 @@ fn picker_panel(picker: &Picker, w: usize, height: usize, theme: &Theme) -> Bott
             Seg::new(pointer, theme.accent),
             Seg::new(label, if sel { theme.selected } else { theme.text }),
         ];
+        // A provider row opens its models.
+        if picker.kind == PickerKind::Provider {
+            segs.push(Seg::new(" ›", if sel { theme.accent } else { theme.faint }));
+        }
         if item.current {
             segs.push(Seg::new(format!(" {}", glyphs::CHECK), theme.success));
         }
@@ -568,7 +572,7 @@ fn picker_panel(picker: &Picker, w: usize, height: usize, theme: &Theme) -> Bott
             inner,
         ));
     }
-    rows.push(clip(vec![Seg::new("↑↓ move · enter pick · esc close", theme.faint)], inner));
+    rows.push(clip(vec![Seg::new(picker.hint(), theme.faint)], inner));
     let title = vec![Seg::new(picker.title.clone(), theme.accent.add_modifier(Modifier::BOLD))];
     let cursor = Some((1 + filter_row, 2 + 7 + width(&picker.filter)));
     Bottom { rows: boxed(rows, w, title, theme.accent_dim), cursor, hits: Vec::new() }

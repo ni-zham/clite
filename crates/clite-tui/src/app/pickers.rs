@@ -1,11 +1,94 @@
 //! The list pickers (`/model`, `/sessions`): type to filter, arrows to move, Enter to pick.
+//!
+//! `/model` has two steps when more than one provider is ready: the providers first, then the
+//! models of the one picked. The model list keeps the provider list it came from, so ← (or Esc,
+//! or Backspace on an empty filter) goes back to it as it was left.
 
 use crate::input::{Key, KeyCode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerKind {
+    /// The first step of `/model`: picking it opens that provider's models.
+    Provider,
     Model,
     Session,
+}
+
+/// What `/model` can switch to: the provider and model in use, and every ready provider's
+/// models (the one in use first).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModelChoices {
+    pub provider: String,
+    pub current: String,
+    pub groups: Vec<ModelGroup>,
+}
+
+impl ModelChoices {
+    /// One provider's list, the old shape of `/model`'s answer.
+    pub fn single(provider: &str, current: &str, models: Vec<String>) -> Self {
+        ModelChoices {
+            provider: provider.into(),
+            current: current.into(),
+            groups: vec![ModelGroup { provider: provider.into(), label: provider.into(), models }],
+        }
+    }
+
+    /// The first step: one row per provider with models. The one in use is marked.
+    pub fn provider_picker(&self) -> Picker {
+        let items = self
+            .groups
+            .iter()
+            .filter(|g| !g.models.is_empty())
+            .map(|g| {
+                let n = g.models.len();
+                let count = format!("{n} model{}", if n == 1 { "" } else { "s" });
+                let in_use = g.provider == self.provider;
+                PickItem {
+                    label: if g.label.is_empty() { g.provider.clone() } else { g.label.clone() },
+                    detail: if in_use { format!("{count} · {} in use", self.current) } else { count },
+                    value: g.provider.clone(),
+                    current: in_use,
+                }
+            })
+            .collect();
+        Picker::new(PickerKind::Provider, "Switch model", items)
+    }
+
+    /// The second step: `provider`'s models. Picking one sends `/model <value>`: the bare id for
+    /// the provider in use, `provider:model` for another.
+    pub fn model_picker(&self, provider: &str) -> Option<Picker> {
+        let group = self.groups.iter().find(|g| g.provider == provider)?;
+        let in_use = group.provider == self.provider;
+        let items = group
+            .models
+            .iter()
+            .map(|m| PickItem {
+                label: m.clone(),
+                detail: String::new(),
+                value: if in_use { m.clone() } else { format!("{provider}:{m}") },
+                current: in_use && *m == self.current,
+            })
+            .collect();
+        let name = if group.label.is_empty() { &group.provider } else { &group.label };
+        let title =
+            if self.ready_groups() > 1 { format!("Switch model › {name}") } else { "Switch model".into() };
+        Some(Picker::new(PickerKind::Model, title, items))
+    }
+
+    /// How many providers have models to pick.
+    pub fn ready_groups(&self) -> usize {
+        self.groups.iter().filter(|g| !g.models.is_empty()).count()
+    }
+}
+
+/// One provider's models, as `/model` lists them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModelGroup {
+    /// The provider's id (`/model <provider>:<model>`).
+    pub provider: String,
+    /// Its name as shown.
+    pub label: String,
+    pub models: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,17 +107,36 @@ pub struct Picker {
     pub items: Vec<PickItem>,
     pub filter: String,
     pub selected: usize,
+    /// The step this one was opened from (the provider list of a model list).
+    pub parent: Option<Box<Picker>>,
 }
 
 pub enum PickerOutcome {
     Pick(String),
+    /// Back to [`Picker::parent`].
+    Back,
     Close,
 }
 
 impl Picker {
     pub fn new(kind: PickerKind, title: impl Into<String>, items: Vec<PickItem>) -> Self {
         let selected = items.iter().position(|i| i.current).unwrap_or(0);
-        Picker { kind, title: title.into(), items, filter: String::new(), selected }
+        Picker { kind, title: title.into(), items, filter: String::new(), selected, parent: None }
+    }
+
+    /// This picker as a step under `parent`.
+    pub fn under(mut self, parent: Picker) -> Self {
+        self.parent = Some(Box::new(parent));
+        self
+    }
+
+    /// The keys line under the list.
+    pub fn hint(&self) -> &'static str {
+        match (self.kind, self.parent.is_some()) {
+            (PickerKind::Provider, _) => "↑↓ move · enter or → open · esc close",
+            (_, true) => "↑↓ move · enter pick · ← or esc back · ctrl+c close",
+            _ => "↑↓ move · enter pick · esc close",
+        }
     }
 
     /// Indices of the items the filter keeps (every word must appear, any case).
@@ -70,9 +172,14 @@ impl Picker {
     }
 
     pub fn key(&mut self, key: Key) -> Option<PickerOutcome> {
+        let back = self.parent.is_some();
         match key.code {
+            KeyCode::Esc if back => return Some(PickerOutcome::Back),
             KeyCode::Esc => return Some(PickerOutcome::Close),
             _ if key.is_ctrl('c') => return Some(PickerOutcome::Close),
+            KeyCode::Left if back => return Some(PickerOutcome::Back),
+            KeyCode::Backspace if back && self.filter.is_empty() => return Some(PickerOutcome::Back),
+            KeyCode::Right if self.kind == PickerKind::Provider => return self.pick(),
             KeyCode::Up => {
                 let n = self.visible().len();
                 self.selected = if self.selected == 0 { n.saturating_sub(1) } else { self.selected - 1 };
@@ -85,10 +192,7 @@ impl Picker {
             KeyCode::PageDown => self.move_by(10),
             KeyCode::Home => self.selected = 0,
             KeyCode::End => self.selected = self.visible().len().saturating_sub(1),
-            KeyCode::Enter => {
-                let vis = self.visible();
-                return vis.get(self.selected).map(|i| PickerOutcome::Pick(self.items[*i].value.clone()));
-            }
+            KeyCode::Enter => return self.pick(),
             KeyCode::Backspace => {
                 self.filter.pop();
                 self.clamp();
@@ -100,6 +204,11 @@ impl Picker {
             _ => {}
         }
         None
+    }
+
+    fn pick(&self) -> Option<PickerOutcome> {
+        let vis = self.visible();
+        vis.get(self.selected).map(|i| PickerOutcome::Pick(self.items[*i].value.clone()))
     }
 
     pub fn paste(&mut self, text: &str) {

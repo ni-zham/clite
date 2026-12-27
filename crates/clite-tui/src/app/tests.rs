@@ -219,7 +219,7 @@ fn slash_commands_while_busy_go_to_the_runtime_unless_client_side() {
 fn idle_model_and_sessions_open_pickers() {
     let mut h = Harness::new();
     assert_eq!(h.submit("/model"), vec![Effect::LoadModels]);
-    h.send(AppInput::Models { current: "b".into(), models: vec!["a".into(), "b".into(), "c".into()] });
+    h.send(AppInput::Models(ModelChoices::single("p", "b", vec!["a".into(), "b".into(), "c".into()])));
     let picker = h.app.picker.as_ref().unwrap();
     assert_eq!(picker.selected, 1);
     h.code(KeyCode::Down);
@@ -229,6 +229,92 @@ fn idle_model_and_sessions_open_pickers() {
     h.slash_done("/model c", SlashResult::default(), None);
     assert_eq!(h.submit("/resume"), vec![Effect::LoadSessions]);
     assert_eq!(h.submit("/sessions"), vec![Effect::LoadSessions]);
+}
+
+fn two_providers() -> ModelChoices {
+    ModelChoices {
+        provider: "deepseek".into(),
+        current: "deepseek-chat".into(),
+        groups: vec![
+            ModelGroup {
+                provider: "deepseek".into(),
+                label: "DeepSeek".into(),
+                models: vec!["deepseek-chat".into(), "deepseek-reasoner".into()],
+            },
+            ModelGroup {
+                provider: "acme".into(),
+                label: "Acme".into(),
+                models: vec!["large".into(), "small".into()],
+            },
+            ModelGroup { provider: "empty".into(), label: "Empty".into(), models: vec![] },
+        ],
+    }
+}
+
+#[test]
+fn the_model_picker_goes_provider_first_then_model() {
+    let mut h = Harness::new();
+    h.submit("/model");
+    h.send(AppInput::Models(two_providers()));
+    // Providers first, the one in use selected; one with no models is left out.
+    let picker = h.app.picker.as_ref().unwrap();
+    assert_eq!(picker.kind, PickerKind::Provider);
+    assert_eq!(picker.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), vec!["DeepSeek", "Acme"]);
+    assert_eq!(picker.selected, 0);
+    assert_eq!(picker.items[1].detail, "2 models");
+    // Down, Enter: Acme's models, under the provider list.
+    h.code(KeyCode::Down);
+    assert!(h.code(KeyCode::Enter).is_empty());
+    let picker = h.app.picker.as_ref().unwrap();
+    assert_eq!(picker.kind, PickerKind::Model);
+    assert_eq!(picker.title, "Switch model › Acme");
+    assert!(picker.parent.is_some());
+    // ← goes back to the providers as they were left.
+    h.code(KeyCode::Left);
+    let picker = h.app.picker.as_ref().unwrap();
+    assert_eq!((picker.kind, picker.selected), (PickerKind::Provider, 1));
+    // → opens it again; a model of another provider is sent with its provider.
+    h.code(KeyCode::Right);
+    h.code(KeyCode::Down);
+    assert_eq!(h.code(KeyCode::Enter), vec![Effect::Slash("/model acme:small".into())]);
+    assert!(h.app.picker.is_none() && h.app.model_choices.is_none());
+}
+
+#[test]
+fn a_model_of_the_provider_in_use_is_sent_bare_and_esc_steps_back() {
+    let mut h = Harness::new();
+    h.submit("/model");
+    h.send(AppInput::Models(two_providers()));
+    h.code(KeyCode::Enter);
+    let picker = h.app.picker.as_ref().unwrap();
+    assert_eq!(picker.selected, 0, "opens on the model in use");
+    assert!(picker.items[0].current);
+    // Esc in the model list is a step back; Esc in the provider list closes.
+    h.code(KeyCode::Esc);
+    assert_eq!(h.app.picker.as_ref().unwrap().kind, PickerKind::Provider);
+    h.code(KeyCode::Enter);
+    h.code(KeyCode::Down);
+    assert_eq!(h.code(KeyCode::Enter), vec![Effect::Slash("/model deepseek-reasoner".into())]);
+    h.slash_done("/model deepseek-reasoner", SlashResult::default(), None);
+    h.submit("/model");
+    h.send(AppInput::Models(two_providers()));
+    h.code(KeyCode::Esc);
+    assert!(h.app.picker.is_none());
+}
+
+#[test]
+fn one_ready_provider_opens_its_models_at_once() {
+    let mut h = Harness::new();
+    h.submit("/model");
+    let mut one = two_providers();
+    one.groups.truncate(1);
+    h.send(AppInput::Models(one));
+    let picker = h.app.picker.as_ref().unwrap();
+    assert_eq!((picker.kind, picker.title.as_str()), (PickerKind::Model, "Switch model"));
+    assert!(picker.parent.is_none());
+    // With no step to go back to, Esc closes.
+    h.code(KeyCode::Esc);
+    assert!(h.app.picker.is_none());
 }
 
 #[test]

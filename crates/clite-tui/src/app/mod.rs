@@ -25,6 +25,7 @@ use crate::input::{Key, KeyCode, Mouse, MouseKind};
 use completion::{CommandEntry, candidates, common_prefix, completion_text, parse_command};
 use composer::{Composer, InputHistory};
 use dialogs::{ApprovalCard, ClarifyCard, Dialog};
+pub use pickers::{ModelChoices, ModelGroup};
 use pickers::{PickItem, Picker, PickerKind, PickerOutcome, relative_time};
 use status::StatusState;
 use transcript::{ItemKind, Level, TodoLine, ToolProgress, Transcript};
@@ -135,10 +136,7 @@ pub enum AppInput {
     Withdrawn {
         id: u64,
     },
-    Models {
-        current: String,
-        models: Vec<String>,
-    },
+    Models(ModelChoices),
     Sessions(Vec<SessionInfo>),
     Todos(Vec<TodoItem>),
 }
@@ -224,6 +222,8 @@ pub struct App {
     pub current_text: String,
     pub dialogs: VecDeque<Dialog>,
     pub picker: Option<Picker>,
+    /// What the open `/model` picker offers, for its second step.
+    pub model_choices: Option<ModelChoices>,
     pub show_help: bool,
     /// Slash popup: the selected row, and whether Esc closed it for this draft.
     pub popup_selected: usize,
@@ -270,6 +270,7 @@ impl App {
             current_text: String::new(),
             dialogs: VecDeque::new(),
             picker: None,
+            model_choices: None,
             show_help: false,
             popup_selected: 0,
             popup_dismissed: false,
@@ -405,7 +406,7 @@ impl App {
                 self.push_dialog(Dialog::Clarify(card));
             }
             AppInput::Withdrawn { id } => self.withdraw(id),
-            AppInput::Models { current, models } => self.open_model_picker(current, models),
+            AppInput::Models(choices) => self.open_model_picker(choices),
             AppInput::Sessions(sessions) => self.open_session_picker(sessions),
             AppInput::Todos(todos) => {
                 let lines: Vec<TodoLine> = todos
@@ -483,13 +484,24 @@ impl App {
         }
         if let Some(picker) = &mut self.picker {
             match picker.key(key) {
-                Some(PickerOutcome::Close) => self.picker = None,
+                Some(PickerOutcome::Close) => {
+                    self.picker = None;
+                    self.model_choices = None;
+                }
+                Some(PickerOutcome::Back) => self.picker = picker.parent.take().map(|p| *p),
+                Some(PickerOutcome::Pick(value)) if picker.kind == PickerKind::Provider => {
+                    let models = self.model_choices.as_ref().and_then(|c| c.model_picker(&value));
+                    if let (Some(models), Some(providers)) = (models, self.picker.take()) {
+                        self.picker = Some(models.under(providers));
+                    }
+                }
                 Some(PickerOutcome::Pick(value)) => {
                     let kind = picker.kind;
                     self.picker = None;
+                    self.model_choices = None;
                     let line = match kind {
-                        PickerKind::Model => format!("/model {value}"),
                         PickerKind::Session => format!("/resume {value}"),
+                        _ => format!("/model {value}"),
                     };
                     self.run_slash(line, fx);
                 }
@@ -1196,20 +1208,25 @@ impl App {
         self.last_ttft = None;
     }
 
-    fn open_model_picker(&mut self, current: String, models: Vec<String>) {
-        if models.is_empty() {
-            self.transcript.push_system(
-                "/model",
-                "No models are listed for this provider. Switch with /model <name>.",
-                Level::Warn,
-            );
-            return;
-        }
-        let items = models
-            .into_iter()
-            .map(|m| PickItem { current: m == current, label: m.clone(), detail: String::new(), value: m })
-            .collect();
-        self.picker = Some(Picker::new(PickerKind::Model, "Switch model", items));
+    /// `/model`: the providers first when more than one is ready, else the models at once.
+    fn open_model_picker(&mut self, choices: ModelChoices) {
+        let picker = match choices.ready_groups() {
+            0 => {
+                self.transcript.push_system(
+                    "/model",
+                    "No models are listed for this provider. Switch with /model <name>.",
+                    Level::Warn,
+                );
+                return;
+            }
+            1 => {
+                let only = choices.groups.iter().find(|g| !g.models.is_empty()).map(|g| g.provider.clone());
+                only.and_then(|p| choices.model_picker(&p))
+            }
+            _ => Some(choices.provider_picker()),
+        };
+        self.picker = picker;
+        self.model_choices = Some(choices);
     }
 
     fn open_session_picker(&mut self, sessions: Vec<SessionInfo>) {

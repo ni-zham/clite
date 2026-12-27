@@ -784,6 +784,9 @@ fn handle_model(rt: &Runtime, args: &str) -> SlashResult {
     let route = agent.route();
     let models = rt.available_models();
     if args.trim().is_empty() {
+        let groups = rt.model_groups();
+        let others: Vec<String> =
+            groups.iter().skip(1).map(|g| format!("{} ({})", g.name, g.models.len())).collect();
         let mut lines = vec![
             format!("Model: {}", route.model),
             format!(
@@ -801,13 +804,21 @@ fn handle_model(rt: &Runtime, args: &str) -> SlashResult {
             };
             lines.push(format!("Available: {}{more}", shown.join(", ")));
         }
+        if !others.is_empty() {
+            lines.push(format!("Other providers: {}", others.join(", ")));
+        }
         lines.push(
             "Switch with /model <name> or /model <provider>:<name>. Add --global to save it as the default."
                 .into(),
         );
         return SlashResult {
             text: lines.join("\n"),
-            data: json!({"models": models, "current": route.model, "provider": route.provider}),
+            data: json!({
+                "models": models, "current": route.model, "provider": route.provider,
+                "providers": groups.iter().map(|g| json!({
+                    "name": g.name, "display_name": g.display_name, "models": g.models,
+                })).collect::<Vec<_>>(),
+            }),
             ..Default::default()
         };
     }

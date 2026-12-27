@@ -376,17 +376,43 @@ fn spawn_slash(rt: Arc<Runtime>, tx: Tx, line: String) {
 }
 
 fn models_input(rt: &Runtime, data: &serde_json::Value) -> AppInput {
-    let mut models: Vec<String> = data
-        .get("models")
-        .and_then(|m| m.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+    AppInput::Models(model_choices(rt, data))
+}
+
+/// `/model`'s answer as the picker's choices: `providers` (one entry per ready provider), else
+/// the one provider's `models`.
+fn model_choices(rt: &Runtime, data: &serde_json::Value) -> crate::app::ModelChoices {
+    let strings = |v: Option<&serde_json::Value>| -> Vec<String> {
+        v.and_then(|m| m.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
+    };
+    let text = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let current = Some(text(data.get("current"))).filter(|c| !c.is_empty()).unwrap_or_else(|| rt.model());
+    let provider =
+        Some(text(data.get("provider"))).filter(|p| !p.is_empty()).unwrap_or_else(|| rt.provider());
+    let groups: Vec<crate::app::ModelGroup> = data
+        .get("providers")
+        .and_then(|p| p.as_array())
+        .map(|list| {
+            list.iter()
+                .map(|g| crate::app::ModelGroup {
+                    provider: text(g.get("name")),
+                    label: text(g.get("display_name")),
+                    models: strings(g.get("models")),
+                })
+                .filter(|g| !g.provider.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
+    if !groups.is_empty() {
+        return crate::app::ModelChoices { provider, current, groups };
+    }
+    let mut models = strings(data.get("models"));
     if models.is_empty() {
         models = rt.available_models();
     }
-    let current =
-        data.get("current").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| rt.model());
-    AppInput::Models { current, models }
+    crate::app::ModelChoices::single(&provider, &current, models)
 }
 
 // ---------------------------------------------------------------- the loop

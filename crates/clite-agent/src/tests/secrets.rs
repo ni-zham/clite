@@ -78,7 +78,7 @@ async fn a_secret_argument_reaches_the_tool_and_is_kept_out_of_everything_else()
 async fn the_picker_lists_a_provider_a_tool_just_added() {
     let h = harness();
     let rt = h.runtime(QUIET, Scripted::new(vec![]));
-    assert!(!rt.available_models().iter().any(|m| m.starts_with("acme:")));
+    assert_eq!(rt.model_groups().len(), 1);
     std::fs::write(
         h.paths.config_file(),
         "providers:\n  acme:\n    base_url: https://api.acme.example/v1\n    api_key_env: ACME_TEST_KEY\n    \
@@ -91,10 +91,15 @@ async fn the_picker_lists_a_provider_a_tool_just_added() {
     // ... until a tool says the providers changed.
     clite_core::config::note_providers_changed();
     assert!(rt.config().get("providers.acme").is_some());
-    let models = rt.available_models();
-    assert!(
-        models.contains(&"acme:acme-large".to_string()) && models.contains(&"acme:acme-small".to_string())
-    );
-    // The current provider's models come first.
-    assert_eq!(models[0], "test-model");
+    // The picker groups them by provider, the one in use first.
+    let groups = rt.model_groups();
+    assert_eq!(groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), vec!["test", "acme"]);
+    assert_eq!(groups[0].models[0], "test-model");
+    assert_eq!(groups[1].models, vec!["acme-large", "acme-small"]);
+    // `/model` hands them to the picker and names them in its text.
+    let result = rt.slash("/model").await;
+    assert_eq!(result.data["providers"][1]["name"], "acme");
+    assert!(result.text.contains("Other providers: acme (2)"), "{}", result.text);
+    // The current provider's own list stays as it was.
+    assert!(!rt.available_models().iter().any(|m| m.contains("acme")));
 }
