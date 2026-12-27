@@ -491,6 +491,18 @@ fn approval_cards_answer_in_order() {
 }
 
 #[test]
+fn shift_tab_on_a_card_switches_the_mode_and_keeps_the_card() {
+    let mut h = Harness::new();
+    h.submit("go");
+    h.send(AppInput::Approval { id: 3, request: request(ApprovalChoice::ALL.to_vec()) });
+    h.advance(600);
+    assert_eq!(h.code(KeyCode::BackTab), vec![Effect::CycleMode]);
+    assert_eq!(h.app.dialogs.len(), 1, "the card still waits for its answer");
+    // The selection did not move: Enter still answers with the first choice.
+    assert_eq!(h.code(KeyCode::Enter), vec![Effect::AnswerApproval { id: 3, choice: ApprovalChoice::Once }]);
+}
+
+#[test]
 fn esc_and_ctrl_c_deny_a_card_without_exiting() {
     let mut h = Harness::new();
     h.submit("go");

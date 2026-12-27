@@ -193,8 +193,10 @@ async fn decide(command: &str, cwd: &Path, python: bool, ctx: &ToolContext, scop
 
     let matches = dangerous_matches(command, &cwd_text, program.as_ref(), scope);
     if matches.is_empty() {
-        // Auto mode never waves a protected path through unreviewed.
+        // Auto mode never waves a change to a protected path through unreviewed. A command
+        // that only reads (`cat ~/.bashrc`, `git log`) changes nothing there and runs.
         if mode == PermissionMode::Auto
+            && !(!python && plan_allows_command(command))
             && let Some(reason) = command_touches_protected(command)
         {
             let matches = vec![DangerMatch { key: PROTECTED_KEY.into(), description: reason }];
