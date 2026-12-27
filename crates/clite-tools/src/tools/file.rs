@@ -343,8 +343,7 @@ async fn check_windows_self_access(
         Place::Remote { env, .. } => env.as_windows(),
         Place::Here => None,
     };
-    let found =
-        windows.and_then(|w| crate::gate::windows_path_self_access(&path.to_string_lossy()).map(|m| (w, m)));
+    let found = windows.zip(crate::gate::windows_path_self_access(&path.to_string_lossy()));
     let Some((machine, found)) = found else {
         return GateDecision {
             approved: true,
