@@ -25,6 +25,7 @@
 //! files), router removals and the strict router actions. Everything else ([`OPTIONAL_KEYS`]: an
 //! edit outside the workspace, a click or keystroke on the screen or in a browser, an ordinary
 //! router change such as adding an address, an ARTEX task, an MCP server's sampling request,
+//! an MCP tool call that nothing marks as destructive,
 //! input on a PC taken over through RelayDesk)
 //! runs without a prompt. Typing into a password prompt stays refused, and a messaging session
 //! still may not touch the screen without `computer.allow_remote`: those are not prompts. Each
@@ -113,7 +114,8 @@ pub fn offered_choices<S: AsRef<str>>(keys: &[S]) -> Vec<ApprovalChoice> {
 }
 
 /// Changes that destroy nothing: with `approvals.ask: destructive` (the default) they run
-/// without asking a person. `mcp_sampling_<server>` counts too ([`is_optional_key`]).
+/// without asking a person. `mcp_sampling_<server>` and an ordinary MCP call
+/// (`mcp_call_<server>_<tool>`) count too ([`is_optional_key`]).
 pub const OPTIONAL_KEYS: &[&str] = &[
     "file_edit_outside",
     "computer_input",
@@ -129,9 +131,16 @@ pub const OPTIONAL_KEYS: &[&str] = &[
     "relaydesk_file_write",
 ];
 
+/// Prefix of the key of an ordinary MCP tool call (`mcp_call_<server>_<tool>`). The MCP tool
+/// gives a call this key alone only when nothing about it is destructive: its name, the
+/// server's hints and its arguments say nothing of deleting, root or overwriting, and the
+/// owner did not list it under `always_ask`. Any of those makes the call strict, and a strict
+/// call is asked every time whatever the keys.
+pub const MCP_CALL_PREFIX: &str = "mcp_call_";
+
 /// Whether `key` names a change that destroys nothing.
 pub fn is_optional_key(key: &str) -> bool {
-    OPTIONAL_KEYS.contains(&key) || key.starts_with("mcp_sampling_")
+    OPTIONAL_KEYS.contains(&key) || key.starts_with("mcp_sampling_") || key.starts_with(MCP_CALL_PREFIX)
 }
 
 /// `approvals.ask`: `destructive` (the default) asks only about what can destroy something;

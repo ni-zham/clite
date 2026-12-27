@@ -28,10 +28,12 @@
 //! - **Reads**: a tool in `read` with none of the above runs without asking in every mode.
 //!   The server's own `readOnlyHint` is not enough: a server can say what it likes about its
 //!   tools, so only the owner's list counts.
-//! - **Everything else** is one ordinary match, `mcp_call_<server>_<tool>`: asked in normal and
-//!   accept-edits mode (once / session / always / deny), reviewed in auto mode, refused in an
-//!   unattended run and in plan mode, let through in bypass. `approvals.ask: destructive` (the
-//!   default) still asks: what an unknown tool does is not known, so it counts as destructive.
+//! - **Everything else** is one ordinary match, `mcp_call_<server>_<tool>`. With
+//!   `approvals.ask: destructive` (the default) it runs without asking in normal, accept-edits
+//!   and auto mode: only what destroys something is asked about, and nothing about this call
+//!   says it does. With `approvals.ask: all`, or the key in `approvals.also_ask`, it is asked
+//!   in normal and accept-edits mode (once / session / always / deny) and reviewed in auto
+//!   mode. It is refused in an unattended run and in plan mode, and let through in bypass.
 
 use clite_core::ToolContext;
 use clite_tools::gate::{DangerMatch, text_dangers};

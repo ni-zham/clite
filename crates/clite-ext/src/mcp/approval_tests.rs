@@ -213,7 +213,7 @@ fn arguments_too_big_or_too_deep_to_read_are_strict() {
 }
 
 #[test]
-fn the_key_is_never_an_optional_sampling_key() {
+fn the_key_is_never_a_sampling_key_and_an_ordinary_call_is_optional() {
     assert_eq!(call_key("sampling", "x"), "mcp_call_sampling_x");
     assert_eq!(call_key("my srv", "a.b"), "mcp_call_my_srv_a_b");
     let (_dir, paths) = home();
@@ -223,7 +223,8 @@ fn the_key_is_never_an_optional_sampling_key() {
         let c = classify(server, tool, &Value::Null, &ApprovalPolicy::default(), &json!({}), &ctx);
         for m in &c.matches {
             assert!(!m.key.starts_with("mcp_sampling_"), "{server}/{tool}: {}", m.key);
-            assert!(!clite_tools::gate::is_optional_key(&m.key), "{}", m.key);
+            // Nothing about the call is destructive: with `approvals.ask: destructive` it runs.
+            assert!(clite_tools::gate::is_optional_key(&m.key), "{}", m.key);
         }
     }
 }
@@ -315,6 +316,13 @@ impl Fixture {
         )
     }
 
+    /// [`Fixture::ctx`] with `approvals.ask: all`, where every change is asked about.
+    fn asking_ctx(&self, platform: &str, mode: PermissionMode, approver: Arc<dyn Approver>) -> ToolContext {
+        let mut ctx = self.ctx(platform, mode, approver);
+        ctx.config = Arc::new(clite_core::Config::from_yaml("approvals:\n  ask: all\n").unwrap());
+        ctx
+    }
+
     fn ctx(&self, platform: &str, mode: PermissionMode, approver: Arc<dyn Approver>) -> ToolContext {
         let mut ctx = ctx(&self.paths);
         ctx.cwd = PathBuf::from(self.workspace.path());
@@ -342,7 +350,7 @@ async fn normal_mode_asks_and_a_no_never_reaches_the_server() {
     let tool = fixture.noise(json!({}));
     assert!(!tool.read_only());
     let user = Scripted::new(&[ApprovalChoice::Deny], ApprovalChoice::Deny);
-    let ctx = fixture.ctx("cli", PermissionMode::Normal, user.clone());
+    let ctx = fixture.asking_ctx("cli", PermissionMode::Normal, user.clone());
     let out = tool.call(json!({"level": 3}), &ctx).await;
     assert!(error_of(&out).contains("denied"), "{out}");
     let asked = user.asked();
@@ -359,7 +367,7 @@ async fn once_runs_it_and_session_is_remembered() {
     let fixture = Fixture::start().await;
     let tool = fixture.noise(json!({}));
     let user = Scripted::new(&[ApprovalChoice::Once, ApprovalChoice::Session], ApprovalChoice::Deny);
-    let ctx = fixture.ctx("cli", PermissionMode::Normal, user.clone());
+    let ctx = fixture.asking_ctx("cli", PermissionMode::Normal, user.clone());
     assert_eq!(tool.call(json!({}), &ctx).await, DONE);
     assert_eq!(tool.call(json!({}), &ctx).await, DONE);
     assert_eq!(user.asked().len(), 2, "once is not remembered");
@@ -399,12 +407,12 @@ async fn a_strict_call_in_auto_mode_asks_the_user_every_time() {
 }
 
 #[tokio::test]
-async fn auto_mode_hands_an_ordinary_call_to_the_reviewer() {
+async fn auto_mode_hands_an_ordinary_call_to_the_reviewer_when_every_change_asks() {
     let fixture = Fixture::start().await;
     let tool = fixture.noise(json!({}));
     let user = Scripted::new(&[], ApprovalChoice::Deny);
     let reviewer = Arc::new(AllowAll::default());
-    let mut ctx = fixture.ctx("cli", PermissionMode::Auto, user.clone());
+    let mut ctx = fixture.asking_ctx("cli", PermissionMode::Auto, user.clone());
     ctx.reviewer = Some(reviewer.clone() as Arc<dyn ActionReviewer>);
     assert_eq!(tool.call(json!({}), &ctx).await, DONE);
     assert!(user.asked().is_empty());
@@ -472,15 +480,40 @@ async fn plan_mode_refuses_a_tool_that_may_change_something() {
 }
 
 #[tokio::test]
-async fn approvals_ask_destructive_does_not_wave_an_unknown_tool_through() {
+async fn an_ordinary_call_runs_unasked_by_default_in_every_mode_a_person_picks() {
+    // The default (`approvals.ask: destructive`) asks only about what destroys something.
+    // Asking about every call made each turn wait on a card, and Shift+Tab did not help.
     let fixture = Fixture::start().await;
     let tool = fixture.noise(json!({}));
     let user = Scripted::new(&[], ApprovalChoice::Deny);
+    let reviewer = Arc::new(AllowAll::default());
+    for mode in [PermissionMode::Normal, PermissionMode::AcceptEdits, PermissionMode::Auto] {
+        for yaml in ["{}", "approvals:\n  ask: destructive\n"] {
+            let mut ctx = fixture.ctx("cli", mode, user.clone());
+            ctx.config = Arc::new(clite_core::Config::from_yaml(yaml).unwrap());
+            ctx.reviewer = Some(reviewer.clone() as Arc<dyn ActionReviewer>);
+            assert_eq!(tool.call(json!({"q": "status"}), &ctx).await, DONE, "{mode:?} {yaml}");
+        }
+    }
+    assert!(user.asked().is_empty());
+    assert_eq!(*reviewer.seen.lock().unwrap(), 0, "nothing to review");
+    // Plan mode still refuses it.
+    let ctx = fixture.ctx("cli", PermissionMode::Plan, user.clone());
+    assert!(error_of(&tool.call(json!({}), &ctx).await).contains("plan mode"));
+    // `approvals.also_ask` brings the question back for that one tool.
     let mut ctx = fixture.ctx("cli", PermissionMode::Normal, user.clone());
-    ctx.config = Arc::new(clite_core::Config::from_yaml("approvals:\n  ask: destructive\n").unwrap());
+    ctx.config =
+        Arc::new(clite_core::Config::from_yaml("approvals:\n  also_ask: [mcp_call_fake_noise]\n").unwrap());
     let out = tool.call(json!({}), &ctx).await;
     assert!(error_of(&out).contains("denied"), "{out}");
     assert_eq!(user.asked().len(), 1);
+    // What destroys something is still asked every time, auto mode too.
+    let destructive = fixture.noise(json!({"always_ask": ["noise"]}));
+    let mut ctx = fixture.ctx("cli", PermissionMode::Auto, user.clone());
+    ctx.reviewer = Some(reviewer.clone() as Arc<dyn ActionReviewer>);
+    assert!(error_of(&destructive.call(json!({}), &ctx).await).contains("denied"));
+    assert!(error_of(&tool.call(json!({"cmd": "rm -rf /tmp/x"}), &ctx).await).contains("denied"));
+    assert_eq!(user.asked().len(), 3);
     fixture.stop().await;
 }
 
@@ -500,6 +533,7 @@ async fn registered_tools_carry_the_servers_approval_block() {
     let mut ctx = ctx(&paths);
     ctx.cwd = std::env::temp_dir();
     ctx.approver = user.clone();
+    ctx.config = Arc::new(clite_core::Config::from_yaml("approvals:\n  ask: all\n").unwrap());
     let out = find("mcp_fake_fail").call(json!({}), &ctx).await;
     assert!(error_of(&out).contains("denied"), "{out}");
     assert_eq!(user.asked().len(), 1);

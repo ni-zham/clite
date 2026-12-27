@@ -120,7 +120,7 @@ Tool `vision_analyze` tetap ada untuk pertanyaan tentang gambar yang muncul di t
 | `disabled_toolsets` | `[]` | Toolset yang selalu dimatikan, menang atas `toolsets` |
 | `approvals.mode` | `manual` | Mode izin saat start: `normal` (sama dengan `manual`), `accept-edits`, `plan`, `auto` |
 | `approvals.ask` | `destructive` | `destructive`: hanya aksi yang bisa merusak yang minta izin; `all`: setiap perubahan minta izin seperti dulu |
-| `approvals.also_ask` | `[]` | Jenis aksi tidak destruktif yang tetap mau ditanyakan: `file_edit_outside`, `computer_input`, `browser_interactive`, `mikrotik_change`, `artex`, `artex_create_task`, `artex_retest`, `mcp_sampling_<server>` |
+| `approvals.also_ask` | `[]` | Jenis aksi tidak destruktif yang tetap mau ditanyakan: `file_edit_outside`, `computer_input`, `browser_interactive`, `mikrotik_change`, `artex`, `artex_create_task`, `artex_retest`, `mcp_sampling_<server>`, `mcp_call_<server>_<tool>` |
 | `approvals.edits` | tidak diisi | `all`: setiap edit file ditanyakan, kecuali di mode `accept-edits` |
 | `approvals.timeout` | `300` | Detik menunggu jawaban persetujuan |
 | `approvals.deny` | `[]` | Glob perintah yang selalu diblokir, juga dalam mode bypass |
@@ -163,8 +163,8 @@ yang menjalankan `crates/clite-computer/tests/real_screen.rs` (butuh Xvfb, openb
 xsetroot dan xdotool).
 
 Yang jalan tanpa ditanya: edit file di luar workspace, klik dan ketikan di layar atau browser,
-perubahan router biasa (misalnya tambah alamat), tugas ARTEX, dan permintaan sampling dari
-server MCP. Mengetik ke kotak password tetap ditolak, dan sesi dari aplikasi chat tetap tidak
+perubahan router biasa (misalnya tambah alamat), tugas ARTEX, permintaan sampling dari
+server MCP, dan panggilan tool MCP yang tidak bertanda merusak. Mengetik ke kotak password tetap ditolak, dan sesi dari aplikasi chat tetap tidak
 boleh menyentuh layar tanpa `computer.allow_remote`.
 
 `approvals.mode: off` tidak mematikan persetujuan; ia jatuh ke `normal`. Bypass hanya lewat flag
@@ -365,12 +365,12 @@ Tool sebuah server muncul sebagai `mcp_<server>_<tool>`. Tambah dan uji lewat
 Setiap panggilan tool MCP lewat gerbang izin yang sama dengan tool bawaan, sebelum apa pun
 dikirim ke server:
 
-- Mode normal dan accept-edits: ditanya (sekali / sesi / selalu / tolak). Kuncinya
-  `mcp_call_<server>_<tool>`, jadi jawaban "sesi" atau `command_allowlist` berlaku per tool.
-- Mode auto: reviewer memutuskan, lalu pengguna bila reviewer ragu.
+- Panggilan biasa (tidak ada tanda merusak, lihat poin terakhir) jalan tanpa ditanya di mode
+  normal, accept-edits dan auto, dengan `approvals.ask: destructive` (bawaan).
+- Dengan `approvals.ask: all`, atau kunci `mcp_call_<server>_<tool>` di `approvals.also_ask`:
+  mode normal dan accept-edits menanyakannya (sekali / sesi / selalu / tolak, berlaku per tool),
+  mode auto menyerahkannya ke reviewer, lalu ke pengguna bila reviewer ragu.
 - Plan mode dan giliran tanpa pengawas (`batch`, `cron`, `api`, `webhook`): ditolak.
-- `approvals.ask: destructive` (bawaan) tetap menanyakannya, karena isi tool yang belum
-  dikenal tidak bisa dibaca.
 - **Selalu ditanya, juga di mode auto, tidak pernah diingat**: argumen yang memuat perintah
   perusak data, root, menimpa, atau pengaturan dan kredensial C-lite sendiri; nama tool yang
   berbunyi root atau menghapus (`system_exec_root`, `delete_file`, `dropTable`); tool yang
