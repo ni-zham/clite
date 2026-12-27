@@ -156,18 +156,35 @@ Yang dikerjakan pembungkus di luar meneruskan panggilan:
 
 ### Izin per tool
 
+**Keputusan (Bos, 27 Des): tanya sekali di awal.** Pengguna ditanya satu kali saat C-lite
+mengambil alih sebuah PC (`session_acquire`). Selama lease itu dipegang, klik, ketikan, scroll,
+buka browser, dan tulis file baru jalan tanpa ditanya, sama seperti tool `computer`. Takeover
+berikutnya (PC lain, atau PC yang sama setelah lease dilepas atau dibatalkan operator) ditanya
+lagi, kecuali pengguna menjawab "sesi" pada pertanyaan pertama.
+
+Persetujuan takeover tidak membuka semuanya. Yang tetap ditanya di dalam takeover yang sudah
+disetujui:
+
+- **Pengaturan dan kredensial C-lite sendiri: setiap kali**, juga di mode auto, tidak pernah
+  diingat. Pendeteksi `self_access` di gerbang membaca teks `system_exec` dan path `files_write`
+  ke PC tujuan seperti perintah lokal, karena PC tujuan bisa saja menjalankan C-lite juga
+  (misalnya `~/.clite-rust/config.yaml`, `.env`, binary `clite-rust`). Klik dan ketikan di
+  layar tidak bisa dibaca isinya, jadi batas ini hanya berlaku untuk perintah dan file.
+- Perintah yang merusak data (pola destruktif yang sama dengan tool `terminal`), `system_exec_root`,
+  dan menimpa file, sesuai aturan `approvals.ask: destructive` yang sudah berlaku di C-lite.
+
 Kunci izin baru mengikuti cara `computer_input` dan `artex` di `OPTIONAL_KEYS`.
 
 | Tool | Gerbang | Kunci | Dengan `approvals.ask: destructive` |
 | --- | --- | --- | --- |
 | `devices_list`, `system_info`, `desktop_screenshot`, `files_list`, `files_read` | baca | - | jalan |
-| `session_acquire` | `check_tool_action` | `relaydesk_takeover` | **ditanya**, boleh diingat untuk sesi |
+| `session_acquire` | `check_tool_action`; di mode auto tetap ke pengguna, bukan reviewer | `relaydesk_takeover` | **ditanya sekali per takeover**, boleh diingat untuk sesi |
 | `session_release` | - | - | jalan |
 | `desktop_move/click/scroll/type/key` | `check_input_action` | `relaydesk_input` | jalan setelah lease disetujui; mode auto tidak pernah menyerahkan ke reviewer |
 | `browser_open` | `check_tool_action` | `relaydesk_browser` | jalan |
-| `system_exec` | `check_command` pada teks perintah | kunci pola shell yang cocok | sama dengan tool `terminal`. Untuk PC Windows (PowerShell) yang tidak bisa dibaca pembaca shell: ditanya |
+| `system_exec` | `check_command` pada teks perintah | kunci pola shell yang cocok | jalan, kecuali pola destruktif atau pengaturan C-lite (sama dengan tool `terminal`). Untuk PC Windows (PowerShell) yang tidak bisa dibaca pembaca shell: ditanya |
 | `system_exec_root` | `check_tool_action`, strict | `relaydesk_root` | **selalu ditanya**, juga di mode auto, tidak pernah diingat |
-| `files_write` | `check_tool_action` | `relaydesk_file_write`, atau `relaydesk_file_overwrite` bila menimpa | tulis baru jalan; menimpa ditanya |
+| `files_write` | `check_tool_action` dan cek path `self_access` | `relaydesk_file_write`, atau `relaydesk_file_overwrite` bila menimpa | tulis baru jalan; menimpa ditanya; file pengaturan C-lite selalu ditanya |
 | tool lain yang belum dikenal | `check_tool_action` | `relaydesk_unknown` | **ditanya** |
 
 Aturan yang sudah ada tetap berlaku tanpa ubahan:
@@ -238,8 +255,8 @@ walaupun RelayDesk tidak pernah disambung.
 1. **Lisensi dan merek.** RelayDesk proprietary, C-lite MIT dan publik. Rancangan ini tidak
    memasukkan kode RelayDesk, tapi panduan C-lite akan menyebut nama RelayDesk dan nama
    tool-nya. Boleh?
-2. **Kapan ditanya.** Usulan: sekali saat `session_acquire` (bisa diingat untuk sesi), lalu klik
-   dan ketikan jalan tanpa ditanya seperti `computer`. Atau setiap input juga ditanya?
+2. ~~**Kapan ditanya.**~~ Diputuskan 27 Des: tanya sekali di awal takeover. Lihat
+   [Izin per tool](#izin-per-tool).
 3. **Dari Telegram.** Apakah sesi dari aplikasi chat boleh mengambil alih PC? Usulan bawaan:
    tidak (`allow_remote: false`).
 4. **Tool MCP lain.** Setelah fase 1, apakah tool MCP yang tidak diberi kebijakan tetap jalan
