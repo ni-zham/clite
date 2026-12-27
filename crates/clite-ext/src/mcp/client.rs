@@ -335,6 +335,13 @@ impl McpServer {
         self.call_tool_for(None, tool, arguments).await
     }
 
+    /// Call a tool for the session of `ctx`, with no approval asked here: for a wrapper that put
+    /// the call to the gate itself (`clite-relaydesk`). Pictures in the result reach that
+    /// session's model, as from [`McpTool`](super::McpTool).
+    pub async fn call_tool_in(&self, ctx: &ToolContext, tool: &str, arguments: Value) -> String {
+        self.call_tool_for(Some(Arc::new(ctx.clone())), tool, arguments).await
+    }
+
     /// The most one picture from this server may weigh once decoded: the spec's
     /// `max_image_bytes` (a positive number), or [`DEFAULT_MAX_IMAGE_BYTES`].
     fn max_image_bytes(&self) -> usize {

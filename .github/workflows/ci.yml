@@ -33,5 +33,9 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # The relaydesk feature is off by default; make sure the code behind it still builds.
+      - name: Run clippy with the relaydesk feature
+        run: cargo clippy -p clite-cli -p clite-agent --all-targets --features clite-cli/relaydesk,clite-agent/relaydesk -- -D warnings
+
       - name: Run tests
         run: cargo test --workspace

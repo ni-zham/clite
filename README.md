@@ -107,6 +107,7 @@ Workspace Cargo dengan 17 crate di `crates/`:
 | `clite-cron` | Tugas terjadwal, goal jangka panjang, loop tugas otonom, inisiatif dan model kebiasaan user |
 | `clite-mcp-server` | clite-rust sebagai MCP server (stdio, dan Streamable HTTP dengan autentikasi) |
 | `clite-a2a` | Konektor antar-agen: klien dan server A2A |
+| `clite-relaydesk` | Opsional (feature `relaydesk`): tool `relaydesk_*` untuk mengendalikan PC lain lewat gateway RelayDesk (MCP) |
 | `clite-computer` | Tangkapan layar, input mouse/keyboard, dan perekam contoh (belajar dari user) untuk tool `computer` |
 | `clite-desktop` | Aplikasi desktop: jendela native yang menjalankan `clite-rust serve` dan membuka dashboard |
 
@@ -160,6 +161,7 @@ Hasil build dashboard ikut di-commit. Sebuah tes Rust mencocokkan hash sumber da
 - [Arsitektur](docs/arsitektur.md): peta crate dan alur satu giliran
 - [Konfigurasi](docs/konfigurasi.md): kunci utama `config.yaml`
 - [Konektor ARTEX](docs/konektor-artex.md): contoh menyambungkan MCP server
+- [Konektor RelayDesk](docs/konektor-relaydesk.md): mengendalikan PC lain lewat gateway RelayDesk (feature `relaydesk`, mati bawaan)
 - [Konektor antar-agen](docs/konektor-antar-agen.md): C-lite bicara dengan Hermes dan agen lain lewat A2A (opsional)
 - [Rancangan konektor antar-agen](docs/rancangan-konektor-antar-agen.md): alasan dan keputusan di baliknya
 - [Roadmap](ROADMAP.md): pekerjaan yang masih terbuka

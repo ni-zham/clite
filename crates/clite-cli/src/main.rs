@@ -67,6 +67,9 @@ fn main() {
     // Background tool processes (terminal sessions) die with us.
     clite_tools::shutdown();
     runtime.block_on(clite_ext::mcp::shutdown_mcp_servers());
+    // PCs still taken over through RelayDesk are given back.
+    #[cfg(feature = "relaydesk")]
+    runtime.block_on(clite_relaydesk::shutdown());
     runtime.shutdown_timeout(std::time::Duration::from_millis(200));
     if runs_gateway
         && code == clite_gateway::service::RESTART_EXIT_CODE
@@ -187,6 +190,8 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             serve(paths, config, &global, options, !no_open).await
         }
         Some(Command::Mikrotik { action }) => Ok(mikrotik(&paths, &config, action).await),
+        #[cfg(feature = "relaydesk")]
+        Some(Command::Relaydesk { action }) => Ok(relaydesk(&paths, &config, action).await),
         None => {
             let args = ChatArgs { query: cli.query, ..ChatArgs::default() };
             chat(paths, config, &global, args, true).await
@@ -207,6 +212,27 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
 }
 
 /// `clite-rust mikrotik list|test`.
+#[cfg(feature = "relaydesk")]
+async fn relaydesk(paths: &Paths, config: &Config, action: Option<cli::RelaydeskAction>) -> i32 {
+    match action.unwrap_or(cli::RelaydeskAction::Doctor) {
+        cli::RelaydeskAction::Doctor => {
+            let (ok, report) = clite_relaydesk::doctor(paths, config).await;
+            println!("{report}");
+            if ok { 0 } else { 1 }
+        }
+        cli::RelaydeskAction::Devices => match clite_relaydesk::devices(paths, config).await {
+            Ok(text) => {
+                println!("{text}");
+                0
+            }
+            Err(e) => {
+                eprintln!("clite-rust: {e}");
+                1
+            }
+        },
+    }
+}
+
 async fn mikrotik(paths: &Paths, config: &Config, action: Option<cli::MikrotikAction>) -> i32 {
     match action.unwrap_or(cli::MikrotikAction::List) {
         cli::MikrotikAction::List => {

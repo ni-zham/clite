@@ -8,7 +8,13 @@ rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# The relaydesk_* tools: drive other PCs through a RelayDesk gateway (crates/clite-relaydesk).
+relaydesk = ["dep:clite-relaydesk"]
+
 [dependencies]
+clite-relaydesk = { workspace = true, optional = true }
 clite-core.workspace = true
 clite-providers.workspace = true
 clite-tools.workspace = true

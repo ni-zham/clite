@@ -112,6 +112,13 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<MikrotikAction>,
     },
+    /// Check the RelayDesk gateway and list the PCs it lets the agent reach (built with the
+    /// `relaydesk` feature).
+    #[cfg(feature = "relaydesk")]
+    Relaydesk {
+        #[command(subcommand)]
+        action: Option<RelaydeskAction>,
+    },
     /// Machines the agent may run commands on over SSH (the `hosts:` inventory).
     Hosts {
         #[command(subcommand)]
@@ -293,6 +300,16 @@ pub enum GatewayAction {
         #[command(subcommand)]
         action: Option<PairAction>,
     },
+}
+
+#[cfg(feature = "relaydesk")]
+#[derive(Debug, Clone, Subcommand)]
+pub enum RelaydeskAction {
+    /// Check the config, the token, the gateway, its tools and the PCs (the default; changes
+    /// nothing).
+    Doctor,
+    /// List the PCs, without taking any over.
+    Devices,
 }
 
 #[derive(Debug, Clone, Subcommand)]

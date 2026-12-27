@@ -1535,6 +1535,9 @@ impl Agent {
         // A picture from work that outlived its call (a task left running in the background)
         // has no message to go on any more.
         self.session_state.drop_attached_images();
+        // PCs taken over through RelayDesk are given back when the turn ends.
+        #[cfg(feature = "relaydesk")]
+        clite_relaydesk::end_of_turn(&self.session_id, &self.setup.config).await;
         let final_text = match st.final_response.clone() {
             Some(t) => t,
             None if st.error.is_some() && !st.interrupted => {

@@ -399,6 +399,26 @@ diterima: png, jpeg, gif, webp; paling banyak 8 gambar per hasil, masing-masing 
 Untuk provider Chat Completions, gambarnya dikirim dalam satu pesan user tepat setelah hasil
 tool, karena API itu tidak menerima gambar di pesan tool.
 
+## RelayDesk (PC lain)
+
+Hanya ada di binary yang dibangun dengan `--features relaydesk`, dan hanya dipakai model bila
+toolset `relaydesk` ada di `toolsets`. Panduan lengkap: [konektor-relaydesk.md](konektor-relaydesk.md).
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `relaydesk.gateway` | kosong | Alamat gateway; `http://` hanya untuk alamat privat atau loopback |
+| `relaydesk.transport` | `http` | `http` (POST ke `<gateway>/mcp`) atau `stdio` (bridge) |
+| `relaydesk.bridge_command` | kosong | Binary `relaydesk` untuk transport `stdio` |
+| `relaydesk.token_env` | `RELAYDESK_AGENT_TOKEN` | Variabel di `.env` yang memuat token agent; `relaydesk.token` ditolak |
+| `relaydesk.devices` | `[]` | Kosong: semua PC yang diizinkan gateway; atau daftar ID PC |
+| `relaydesk.timeout` | `60` | Detik per aksi (paling lama 300) |
+| `relaydesk.release_on_idle` | `true` | Lepas lease saat giliran selesai atau dibatalkan |
+| `relaydesk.allow_remote` | `false` | Sesi dari aplikasi chat boleh mengambil alih PC |
+
+Kunci izin baru: `relaydesk_takeover` (ditanya), `relaydesk_input`, `relaydesk_browser`,
+`relaydesk_file_write` (jalan tanpa ditanya dengan `approvals.ask: destructive`; bisa ditambahkan
+ke `approvals.also_ask`), dan `relaydesk_root`, `relaydesk_file_overwrite` (selalu ditanya).
+
 ## Konektor antar-agen
 
 Mati secara bawaan. Panduan lengkap: [konektor-antar-agen.md](konektor-antar-agen.md).

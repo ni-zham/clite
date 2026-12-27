@@ -181,7 +181,12 @@ pub(crate) async fn prepare(paths: &Paths, config: &mut Config, cwd: &Path) -> V
     if !clite_ext::mcp::configured_servers(config).is_empty() {
         clite_ext::mcp::connect_mcp_servers(paths, config).await;
     }
-    clite_ext::mcp::mcp_tools(paths, config)
+    #[allow(unused_mut)]
+    let mut tools = clite_ext::mcp::mcp_tools(paths, config);
+    // Offered only with `toolsets: [..., relaydesk]`; available only with `relaydesk.gateway`.
+    #[cfg(feature = "relaydesk")]
+    tools.extend(clite_relaydesk::tools(paths));
+    tools
 }
 
 // ── slash commands ───────────────────────────────────────────────────────────────────────

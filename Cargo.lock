@@ -663,6 +663,7 @@ dependencies = [
  "clite-ext",
  "clite-memory",
  "clite-providers",
+ "clite-relaydesk",
  "clite-state",
  "clite-tools",
  "futures",
@@ -699,6 +700,7 @@ dependencies = [
  "clite-mcp-server",
  "clite-memory",
  "clite-providers",
+ "clite-relaydesk",
  "clite-rpc",
  "clite-server",
  "clite-state",
@@ -931,6 +933,23 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "clite-relaydesk"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "clite-core",
+ "clite-ext",
+ "clite-tools",
+ "once_cell",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

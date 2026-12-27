@@ -60,6 +60,7 @@ pub mod sampling;
 mod stdio;
 mod tool;
 
+pub use approval::argument_dangers;
 pub use client::{McpError, McpServer, render_prompt_messages};
 pub use http::{build_headers, resolve_header_value};
 pub use manager::{

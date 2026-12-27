@@ -24,7 +24,8 @@
 //! commands too obscure to read, C-lite's own settings, protected paths (`.git`, shell startup
 //! files), router removals and the strict router actions. Everything else ([`OPTIONAL_KEYS`]: an
 //! edit outside the workspace, a click or keystroke on the screen or in a browser, an ordinary
-//! router change such as adding an address, an ARTEX task, an MCP server's sampling request)
+//! router change such as adding an address, an ARTEX task, an MCP server's sampling request,
+//! input on a PC taken over through RelayDesk)
 //! runs without a prompt. Typing into a password prompt stays refused, and a messaging session
 //! still may not touch the screen without `computer.allow_remote`: those are not prompts. Each
 //! comes back with `approvals.also_ask: [key, ...]`, all of them with `approvals.ask: all`.
@@ -120,6 +121,11 @@ pub const OPTIONAL_KEYS: &[&str] = &[
     "artex",
     "artex_create_task",
     "artex_retest",
+    // clite-relaydesk: input, a browser page and a new file on a PC whose takeover the user
+    // approved. Taking it over (`relaydesk_takeover`) is asked.
+    "relaydesk_input",
+    "relaydesk_browser",
+    "relaydesk_file_write",
 ];
 
 /// Whether `key` names a change that destroys nothing.

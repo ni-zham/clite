@@ -17,6 +17,8 @@ default = []
 # The computer tool's screen backend (see crates/clite-computer).
 computer = ["clite-tools/computer"]
 computer-wayland = ["clite-tools/computer-wayland"]
+# The relaydesk_* tools and `clite-rust relaydesk` (see crates/clite-relaydesk). Off by default.
+relaydesk = ["clite-agent/relaydesk", "dep:clite-relaydesk"]
 
 [dependencies]
 clite-core.workspace = true
@@ -33,6 +35,7 @@ clite-ext.workspace = true
 clite-mcp-server.workspace = true
 clite-cron.workspace = true
 clite-a2a.workspace = true
+clite-relaydesk = { workspace = true, optional = true }
 dirs.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

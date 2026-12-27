@@ -225,7 +225,7 @@ pub(crate) fn classify(
 /// What is dangerous in the strings of `args` (keys and values), each key once. Arguments too
 /// big or too deeply nested to read in full are a danger of their own: what cannot be read is
 /// asked about rather than waved through.
-pub(crate) fn argument_dangers(args: &Value, ctx: &ToolContext) -> Vec<DangerMatch> {
+pub fn argument_dangers(args: &Value, ctx: &ToolContext) -> Vec<DangerMatch> {
     let mut pieces = Pieces::default();
     let read_whole = pieces.collect(args, 0);
     let mut found: Vec<DangerMatch> = Vec::new();

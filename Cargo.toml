@@ -26,6 +26,7 @@ clite-cron = { path = "crates/clite-cron" }
 clite-memory = { path = "crates/clite-memory" }
 clite-computer = { path = "crates/clite-computer" }
 clite-a2a = { path = "crates/clite-a2a" }
+clite-relaydesk = { path = "crates/clite-relaydesk" }
 
 anyhow = "1"
 thiserror = "2"
