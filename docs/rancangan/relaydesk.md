@@ -19,6 +19,9 @@ RelayDesk ke inti C-lite.
    adalah lapisan kedua, bukan pengganti.
 4. **Dua rilis tidak saling mengunci.** Kontraknya hanya nama tool, skema, dan versi protokol
    MCP. Tool baru dari RelayDesk yang belum dikenal C-lite selalu ditanyakan (gagal tertutup).
+5. **C-lite bisa memasang RelayDesk sendiri** ke host-nya sendiri atau ke host lain lewat SSH
+   (Linux) atau kredensial Windows. Kredensial tidak lewat chat dan tidak disimpan sebagai teks
+   biasa. Lihat [Memasang RelayDesk ke host tujuan](#memasang-relaydesk-ke-host-tujuan).
 
 ## Yang ditemukan saat meninjau kedua repo
 
@@ -222,6 +225,116 @@ Aturan yang sudah ada tetap berlaku tanpa ubahan:
   izin (tool baru dan tool hilang disebut), PC yang online.
 - `clite-rust relaydesk devices`: daftar PC dan kemampuannya, tanpa mengambil lease.
 
+## Memasang RelayDesk ke host tujuan
+
+Permintaan Bos (27 Des): saat disuruh "pasang RelayDesk", C-lite memasang RelayDesk dan computer
+use di host tujuan, baik host yang menjalankan C-lite sendiri maupun host lain. Untuk host lain,
+Bos memberi kredensial SSH atau kredensial Windows.
+
+### Batas yang datang dari RelayDesk
+
+Ini bukan pilihan C-lite, tapi cara RelayDesk bekerja hari ini (preview 3):
+
+- **Platform:** connector hanya untuk Linux amd64 (DEB untuk Debian/Ubuntu, binary portable
+  untuk distro lain) dan Windows x64. **macOS dan ARM belum didukung RelayDesk**, jadi C-lite
+  menolaknya dengan pesan jelas, bukan mencoba.
+- **Butuh sesi desktop.** Connector berjalan sebagai user desktop yang sedang login, bukan
+  service. Host tanpa desktop (misalnya server Debian tanpa GUI) tidak bisa dikendalikan layarnya;
+  untuk host seperti itu cukup `hosts` + tool `terminal` lewat SSH yang sudah ada di C-lite.
+- **Mulai dalam keadaan Pause.** Resume dilakukan dari window lokal atau menu terminal di PC itu.
+  Di GNOME Wayland, dialog persetujuan portal juga harus diklik orang di depan PC. Jadi pemasangan
+  dari jauh bisa sampai "terpasang, sudah pairing, autostart menyala", tapi **langkah terakhir
+  selalu butuh orang di PC tujuan**. Ini batas keamanan RelayDesk dan dibiarkan apa adanya.
+- **Pairing** memakai kode sekali pakai (10 menit) yang dibuat lewat admin API gateway, sehingga
+  C-lite butuh admin token gateway untuk memasang tanpa membuka dashboard.
+
+### Dua sasaran
+
+| Sasaran | Computer use | RelayDesk |
+| --- | --- | --- |
+| Host C-lite sendiri | Tool `computer` bawaan C-lite (`tools.computer.enabled: true`, butuh build dengan feature `computer`). Bila binary yang terpasang tidak punya feature itu, C-lite mengatakannya, tidak membangun ulang diam-diam | Opsional. Berguna bila tool `computer` tidak mendukung layar itu (GNOME Wayland, yang hanya bisa lewat portal) atau bila agen lain juga perlu menjangkau host ini |
+| Host lain | Connector RelayDesk itulah computer use di host itu. C-lite sendiri tidak dipasang di sana | Connector dipasang lewat SSH (Linux) atau lewat SSH/WinRM (Windows) |
+
+### Alur `relaydesk_install`
+
+Satu tool untuk model (`relaydesk_install`, argumen: nama host atau `local`) dan satu perintah
+yang sama untuk Bos (`clite-rust relaydesk install <host|local>`).
+
+1. **Rencana dulu.** C-lite mendeteksi OS dan arsitektur (`uname -sm` lewat SSH, atau PowerShell
+   di Windows), mengecek gateway, lalu menampilkan rencana: host, OS, apa yang dipasang, perlu
+   sudo atau tidak, preset izin token agent. Persetujuan `relaydesk_install` ditanya di sini,
+   sekali per pemasangan.
+2. **Gateway.** Bila `relaydesk.gateway` belum ada, C-lite menanyakan host mana yang menjalankan
+   gateway (Docker Compose atau unit systemd, sesuai README RelayDesk). Admin token dibuat di
+   host gateway dan disimpan di `.env` C-lite sebagai `RELAYDESK_ADMIN_TOKEN`.
+3. **Unduh dan cek.** C-lite mengunduh aset rilis RelayDesk versi yang dipin di config, mencocokkan
+   SHA-256 dengan `SHA256SUMS` rilis yang sama, lalu **mengirim file yang sudah dicek** ke host
+   tujuan (scp/sftp). Tidak ada `curl | sh` di host tujuan. Checksum dari rilis yang sama hanya
+   membuktikan unduhan utuh, bukan penerbitnya; ini dicatat di panduan.
+4. **Pasang.**
+   - Linux Debian/Ubuntu: `apt install ./relaydesk_<versi>_amd64.deb` (butuh sudo), atau binary
+     portable di `~/.local/bin` tanpa sudo bila Bos memilihnya.
+   - Linux lain: binary portable; dependensi GUI harus sudah ada, dan C-lite melaporkan yang kurang
+     dari `relaydesk doctor --json` di host itu.
+   - Windows: binary ke `%LocalAppData%\RelayDesk` tanpa hak admin, lalu `install-windows.ps1
+     -Persistent` untuk shortcut startup.
+5. **Pairing.** C-lite membuat kode lewat `admin --op pair --name <host>` dan menjalankan
+   `relaydesk pair` di host tujuan dengan kode di environment `RELAYDESK_PAIR_CODE`, bukan di
+   argumen (supaya tidak masuk riwayat shell atau daftar proses).
+6. **Autostart dan start.** Linux: `autostart-linux.sh enable`, lalu connector dijalankan di sesi
+   desktop user yang sedang login bila ada. Windows: connector jalan saat logon berikutnya (shortcut
+   startup), atau lewat scheduled task interaktif bila user sedang login. Cara menyalakan connector
+   di sesi desktop dari koneksi SSH belum diuji di kedua OS; lihat pertanyaan terbuka.
+7. **Token agent dan daftar.** C-lite membuat token agent untuk dirinya (`admin --op agent`,
+   dibatasi ke PC ini, preset dipilih Bos di langkah 1; `system_exec_root` tidak pernah ikut
+   kecuali diminta), menyimpannya di `.env`, menulis blok `relaydesk` dan toolset ke
+   `config.yaml`, lalu menjalankan `relaydesk doctor`.
+8. **Lapor.** "Terpasang di pc-kantor, menunggu Resume di PC itu." Takeover pertama nanti tetap
+   ditanya sekali, seperti di bagian izin.
+
+### Izin selama pemasangan
+
+| Langkah | Gerbang |
+| --- | --- |
+| Rencana pemasangan (langkah 1) | Kunci baru `relaydesk_install`, ditanya sekali per host, tidak diingat |
+| `sudo apt install`, `--root`, aturan sudoers | Kelas root: **selalu ditanya** |
+| Menimpa file atau config yang sudah ada di host tujuan | Kelas menimpa: **selalu ditanya** |
+| Menulis `config.yaml` dan `.env` C-lite (langkah 2 dan 7) | Pengaturan C-lite sendiri: **selalu ditanya**, juga di mode auto |
+| Perintah lain lewat SSH | Gerbang tool `terminal` yang sama, termasuk pola destruktif |
+
+Aturan yang sudah diputuskan tetap berlaku di host lain setelah terpasang: takeover ditanya sekali
+di awal; perintah merusak, root, dan menimpa file tetap ditanya.
+
+### Kredensial
+
+Kredensial di sini milik infrastruktur Bos sendiri: kunci atau password SSH, user dan password
+Windows, password sudo, admin token gateway, token agent, kode pairing.
+
+- **Tidak lewat chat.** Password tidak pernah diketik ke pesan untuk model, karena pesan masuk
+  riwayat sesi dan dikirim ke penyedia model. C-lite memintanya lewat kolom rahasia di permukaan
+  itu sendiri: input tersembunyi di TUI dan CLI, kolom password di dashboard dan aplikasi desktop.
+  Gateway chat (Telegram, Discord, ...) tidak punya kolom seperti itu, jadi dari sana C-lite hanya
+  bisa memakai kunci SSH yang sudah ada, atau meminta Bos melanjutkan dari TUI.
+- **Kalau tetap terketik di chat:** nilainya langsung didaftarkan ke redaksi
+  (`register_credential_value`), tidak diulang di jawaban, dan C-lite menyarankan untuk
+  menggantinya.
+- **Disimpan di mana.** Kunci SSH disebut lewat path (`key: ~/.ssh/id_ed25519`), seperti `hosts`
+  sekarang; isinya tidak pernah dibaca ke config. Password hanya di memori proses selama satu
+  pemasangan, lalu dihapus. Menyimpannya di keyring OS (Secret Service, Windows Credential
+  Manager, Keychain) hanya bila Bos memilihnya. Token gateway dan agent di `.env` (mode 0600),
+  seperti ARTEX dan A2A.
+- **Tidak pernah masuk:** `config.yaml`, memori dan vault, database sesi, jurnal, log, pesan A2A,
+  screenshot, repo. Redaksi yang sudah ada menutup nilainya di semua yang dibaca model.
+- **SSH dengan password.** SSH C-lite hari ini memakai `BatchMode=yes` (kunci saja). Untuk
+  password, C-lite memberi password lewat helper askpass dari proses C-lite sendiri untuk satu
+  koneksi, bukan lewat `sshpass` atau argumen. Setelah itu C-lite bisa menawarkan memasang kunci
+  publiknya di host itu supaya lain kali tanpa password; itu perubahan di host tujuan, jadi
+  ditanya.
+- **Windows.** Jalur utama OpenSSH Server bawaan Windows 10/11, supaya kodenya sama dengan Linux.
+  WinRM hanya bila OpenSSH tidak tersedia; lihat pertanyaan terbuka.
+- **Setelah terpasang,** connector memakai token perangkatnya sendiri ke gateway. Kredensial SSH
+  atau Windows tidak dibutuhkan lagi untuk mengendalikan PC itu.
+
 ## Rilis dan versi
 
 - **Tidak ada dependensi build di antara keduanya.** Tidak ada `Cargo.toml` yang menunjuk ke
@@ -245,6 +358,7 @@ Aturan yang sudah ada tetap berlaku tanpa ubahan:
 | 0 | Hari ini, tanpa kode: daftarkan gateway di `mcp_servers`, tapi beri C-lite token agent dengan preset **"Lihat layar dan info PC"** saja di dashboard RelayDesk, karena tool MCP belum lewat gerbang izin dan screenshot belum sampai ke model | Tidak ada |
 | 1 | Dua perbaikan umum di MCP client `clite-ext`: blok gambar diteruskan ke model; kebijakan izin per server di `mcp_servers.<nama>` sehingga tool MCP bisa lewat gerbang. Berguna juga untuk server MCP lain | `clite-ext`, `clite-tools` |
 | 2 | Crate `clite-relaydesk`, feature `relaydesk`, toolset `relaydesk`, config, tabel izin, siklus lease, `relaydesk doctor` dan `relaydesk devices` | Crate baru |
+| 2b | `relaydesk_install` dan `clite-rust relaydesk install`: rencana, unduh dan cek, pairing, autostart, token agent, kolom rahasia di TUI/CLI/dashboard, askpass SSH | `clite-relaydesk`, permukaan |
 | 3 | MCP server tiruan untuk tes, panduan `docs/panduan/relaydesk.md`, kunci baru di referensi konfigurasi | Tes dan dokumen |
 | 4 | Uji manual: gateway asli + PC Ubuntu X11, lalu GNOME Wayland, lalu Windows | Tidak ada |
 | 5 | Nanti: penanda lease di status bar TUI, tombol persetujuan takeover di Telegram (jalur operator sudah ada) | Kecil |
@@ -268,6 +382,14 @@ walaupun RelayDesk tidak pernah disambung.
    `main`. Ada juga `terminal-menu-takeover-wayland` (22 Des). Mana yang akan jadi `main`?
 6. **Daftar PC di C-lite.** Gateway sudah membatasi PC per token agent. Perlu daftar kedua di
    config C-lite (`relaydesk.devices`), atau cukup di gateway?
+7. **Daftar host.** Simpan daftar host (nama, alamat, user, OS, path kunci, tanpa rahasia) di
+   `hosts` supaya bisa disambung lagi nanti, atau setel dari awal setiap kali?
+8. **Menyalakan connector dari jauh.** Cukup "terpasang, jalan saat login berikutnya", atau C-lite
+   perlu menyalakannya di sesi desktop yang sedang aktif (lebih rumit, belum diuji di Linux maupun
+   Windows)?
+9. **Windows: OpenSSH atau WinRM.** Boleh mewajibkan OpenSSH Server di PC Windows tujuan?
+10. **Host C-lite sendiri.** Bila tool `computer` sudah bisa, apakah RelayDesk tetap dipasang di
+    host itu juga?
 
 ## Yang tidak diperiksa
 
@@ -276,4 +398,6 @@ walaupun RelayDesk tidak pernah disambung.
 - Isi cabang `terminal-menu-takeover-wayland` tidak ditinjau rinci.
 - Format config MCP di Hermes dan perilaku RelayDesk di Windows asli tidak diperiksa (RelayDesk
   sendiri mencatat keduanya belum diuji).
+- Script `install.sh`, `install.ps1`, dan `install-windows.ps1` RelayDesk tidak dijalankan; alur
+  pemasangan di atas disusun dari README-nya.
 - Letak persis pendaftaran toolset `relaydesk` di kode C-lite ditentukan saat membangun fase 2.
