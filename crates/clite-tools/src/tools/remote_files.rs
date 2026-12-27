@@ -1,9 +1,17 @@
-//! `read_file` and `search_files` over an SSH environment (the remote half of
-//! `builtin/file_tools.py`); what changes files there is `crate::edits`, as on this machine.
+//! The file tools on another machine: `read_file` and `search_files` over SSH (the remote
+//! half of `builtin/file_tools.py`), and the few operations `write_file` and `patch` need
+//! there; what a change does to the files is `crate::edits`, as on this machine.
 //!
-//! The tools decide what to read and pass it through the same gate as on this machine; the
-//! environment only transports the bytes. `search_files` runs as one remote program when the
-//! host has `python3`, and walks file by file otherwise.
+//! The files are remote when the call's `host` argument names a machine of the `hosts`
+//! inventory, or when the task runs on the SSH backend ([`files_for`]). The tools decide what
+//! to read and pass it through the same gate as on this machine; the environment only
+//! transports the bytes. `search_files` runs as one remote program when the host has
+//! `python3`, and walks file by file otherwise.
+//!
+//! Every entry point takes a [`Remote`] and picks the machine's file view, [`Fs`]: SSH to a
+//! POSIX machine (`sh` scripts, with the whole search on its `python3` when it has one) or a
+//! Windows machine (PowerShell scripts over WinRM or SSH, the tree listed in one call and
+//! searched here). Reading and searching are the same code for both.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -14,7 +22,11 @@ use clite_core::ToolContext;
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
-use crate::environments::ssh::{SearchRequest, SshEnvironment, posix_join, posix_parent};
+use crate::edits;
+use crate::environments::ssh::{
+    DirEntry, FileInfo, SearchReply, SearchRequest, SshEnvironment, posix_join, posix_parent,
+};
+use crate::environments::windows::{self, WindowsEnvironment};
 use crate::environments::{FileAccess, Remote};
 use crate::guard;
 use crate::tools::file::{MAX_LINE_CHARS, MAX_READ_BYTES, render_read};
@@ -32,28 +44,177 @@ pub(crate) fn ssh_files(ctx: &ToolContext) -> Result<Option<Arc<Remote>>, String
     }
 }
 
-pub(crate) fn ssh(env: &Remote) -> &SshEnvironment {
-    env.as_ssh().expect("an SSH environment")
+/// Where a file tool's call works: the machine its `host` argument names (an unknown name is
+/// the error listing the known ones), else the task's own environment as [`ssh_files`] sees
+/// it. `Ok(None)`: this machine.
+pub(crate) fn files_for(ctx: &ToolContext, args: &Value) -> Result<Option<Arc<Remote>>, String> {
+    match named_host(args) {
+        Some(name) => crate::environments::host_environment(ctx, &name).map(Some),
+        None => ssh_files(ctx),
+    }
 }
+
+/// The inventory machine the call's `host` argument names, if any.
+pub(crate) fn named_host(args: &Value) -> Option<String> {
+    arg_nonempty(args, "host")
+}
+
+fn unsupported(env: &Remote) -> String {
+    format!("the file tools cannot work in the {} environment", env.name())
+}
+
+// ── dispatch ─────────────────────────────────────────────────────────────────────────────
+
+/// A remote machine's files, as the read and search code sees them.
+#[derive(Clone, Copy)]
+pub(crate) enum Fs<'a> {
+    Ssh(&'a SshEnvironment),
+    Windows(&'a WindowsEnvironment),
+}
+
+impl<'a> Fs<'a> {
+    pub(crate) fn of(env: &'a Remote) -> Result<Fs<'a>, String> {
+        match env {
+            Remote::Ssh(ssh) => Ok(Fs::Ssh(ssh)),
+            Remote::Windows(w) => Ok(Fs::Windows(w)),
+            Remote::Docker(_) => Err(unsupported(env)),
+        }
+    }
+
+    fn resolve_path(self, raw: &str) -> String {
+        match self {
+            Fs::Ssh(e) => e.resolve_path(raw),
+            Fs::Windows(e) => e.resolve_path(raw),
+        }
+    }
+
+    async fn stat(self, path: &str) -> Result<FileInfo, String> {
+        match self {
+            Fs::Ssh(e) => e.stat(path).await,
+            Fs::Windows(e) => e.stat(path).await,
+        }
+    }
+
+    async fn read_file(self, path: &str, max: u64) -> Result<crate::tools::file::FileRead, String> {
+        match self {
+            Fs::Ssh(e) => e.read_file(path, max).await,
+            Fs::Windows(e) => e.read_file(path, max).await,
+        }
+    }
+
+    async fn list_dir(self, path: &str) -> Result<Vec<DirEntry>, String> {
+        match self {
+            Fs::Ssh(e) => e.list_dir(path).await,
+            Fs::Windows(e) => e.list_dir(path).await,
+        }
+    }
+
+    /// The whole search in one remote call; `None`: walk and search here.
+    async fn search(
+        self,
+        request: &SearchRequest,
+        cancel: &clite_core::CancellationToken,
+    ) -> Option<SearchReply> {
+        match self {
+            Fs::Ssh(e) => e.search(request, cancel).await,
+            Fs::Windows(_) => None,
+        }
+    }
+
+    fn join(self, base: &str, name: &str) -> String {
+        match self {
+            Fs::Ssh(_) => posix_join(base, name),
+            Fs::Windows(_) => windows::join(base, name),
+        }
+    }
+
+    fn parent(self, path: &str) -> String {
+        match self {
+            Fs::Ssh(_) => posix_parent(path),
+            Fs::Windows(_) => windows::parent(path),
+        }
+    }
+
+    fn file_name(self, path: &str) -> String {
+        match self {
+            Fs::Ssh(_) => file_name(path),
+            Fs::Windows(_) => windows::file_name(path),
+        }
+    }
+
+    /// The prefix a path under `base` starts with.
+    fn under(self, base: &str) -> String {
+        match self {
+            Fs::Ssh(_) => format!("{}/", base.trim_end_matches('/')),
+            Fs::Windows(_) => format!("{}\\", base.trim_end_matches(['\\', '/'])),
+        }
+    }
+}
+
+/// What `raw` names on that machine (relative paths against its working directory).
+pub(crate) fn resolve(env: &Remote, raw: &str) -> Result<String, String> {
+    Fs::of(env).map(|fs| fs.resolve_path(raw))
+}
+
+/// What `path` is on that machine.
+pub(crate) async fn stat(env: &Remote, path: &str) -> Result<FileInfo, String> {
+    Fs::of(env)?.stat(path).await
+}
+
+/// Change files on that machine (see [`edits::edit`]).
+pub(crate) async fn edit(
+    env: &Remote,
+    ctx: &ToolContext,
+    change: impl FnOnce(&dyn edits::Files, &ToolContext) -> String + Send + 'static,
+) -> String {
+    match env {
+        Remote::Ssh(ssh) => edits::edit(ssh.clone(), ctx, change).await,
+        Remote::Windows(w) => edits::edit(w.clone(), ctx, change).await,
+        Remote::Docker(_) => error(unsupported(env)),
+    }
+}
+
+/// `read_file` on that machine.
+pub(crate) async fn read_file(env: &Remote, raw: &str, args: &Value, ctx: &ToolContext) -> String {
+    match Fs::of(env) {
+        Ok(fs) => read_on(fs, raw, args, ctx).await,
+        Err(message) => error(message),
+    }
+}
+
+/// `search_files` on that machine.
+pub(crate) async fn search(
+    env: &Remote,
+    args: &Value,
+    pattern: &str,
+    target: &str,
+    ctx: &ToolContext,
+) -> String {
+    match Fs::of(env) {
+        Ok(fs) => search_on(fs, args, pattern, target, ctx).await,
+        Err(message) => error(message),
+    }
+}
+
+// ── reading and searching ────────────────────────────────────────────────────────────────
 
 fn file_name(path: &str) -> String {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string()
 }
 
-async fn similar_names(env: &SshEnvironment, path: &str) -> Vec<String> {
-    let parent = posix_parent(path);
+async fn similar_names(env: Fs<'_>, path: &str) -> Vec<String> {
+    let parent = env.parent(path);
     let Ok(entries) = env.list_dir(&parent).await else { return Vec::new() };
     let siblings: Vec<String> = entries.into_iter().map(|e| e.name).collect();
-    util::close_matches(&file_name(path), &siblings, 3, 0.6)
+    util::close_matches(&env.file_name(path), &siblings, 3, 0.6)
         .into_iter()
-        .map(|m| posix_join(&parent, &m))
+        .map(|m| env.join(&parent, &m))
         .collect()
 }
 
 // ── read_file ────────────────────────────────────────────────────────────────────────────
 
-pub(crate) async fn read_file(env: &Remote, raw: &str, args: &Value, ctx: &ToolContext) -> String {
-    let env = ssh(env);
+async fn read_on(env: Fs<'_>, raw: &str, args: &Value, ctx: &ToolContext) -> String {
     let path = env.resolve_path(raw);
     let info = match env.stat(&path).await {
         Ok(info) => info,
@@ -102,9 +263,13 @@ fn sorted_skip_dirs() -> Vec<String> {
 
 /// The walk of the remote tree, file by file (when the host cannot run the search itself):
 /// a directory's files by name, then its subdirectories.
-async fn walk(env: &SshEnvironment, root: &str, is_file: bool, deadline: Instant) -> Vec<String> {
+async fn walk(env: Fs<'_>, root: &str, is_file: bool, deadline: Instant) -> Vec<String> {
     if is_file {
         return vec![root.to_string()];
+    }
+    if let Fs::Windows(w) = env {
+        // One call lists the whole tree; a listing that fails finds nothing, as below.
+        return w.walk(root, &sorted_skip_dirs(), WALK_MAX_DEPTH, SEARCH_MAX_FILES).await.unwrap_or_default();
     }
     let mut files = Vec::new();
     let mut stack: Vec<(String, usize)> = vec![(root.to_string(), 0)];
@@ -121,9 +286,9 @@ async fn walk(env: &SshEnvironment, root: &str, is_file: bool, deadline: Instant
                     continue;
                 }
                 // The depth bound also ends a symlink loop.
-                subdirs.push(posix_join(&directory, &entry.name));
+                subdirs.push(env.join(&directory, &entry.name));
             } else if entry.is_file {
-                files.push(posix_join(&directory, &entry.name));
+                files.push(env.join(&directory, &entry.name));
             }
         }
         stack.extend(subdirs.into_iter().rev().map(|c| (c, depth + 1)));
@@ -131,20 +296,13 @@ async fn walk(env: &SshEnvironment, root: &str, is_file: bool, deadline: Instant
     files
 }
 
-async fn searchable_text(env: &SshEnvironment, path: &str, ctx: &ToolContext) -> Option<String> {
+async fn searchable_text(env: Fs<'_>, path: &str, ctx: &ToolContext) -> Option<String> {
     guard::check_file_read(Path::new(path), ctx).ok()?;
     let read = env.read_file(path, MAX_SEARCH_FILE_BYTES).await.ok()?;
     (!read.binary && read.size <= MAX_SEARCH_FILE_BYTES).then_some(read.content)
 }
 
-pub(crate) async fn search(
-    env: &Remote,
-    args: &Value,
-    pattern: &str,
-    target: &str,
-    ctx: &ToolContext,
-) -> String {
-    let env = ssh(env);
+async fn search_on(env: Fs<'_>, args: &Value, pattern: &str, target: &str, ctx: &ToolContext) -> String {
     let root = env.resolve_path(&arg_nonempty(args, "path").unwrap_or_else(|| ".".into()));
     let info = match env.stat(&root).await {
         Ok(info) if !info.exists => return error(format!("Path not found: {root}")),
@@ -155,8 +313,8 @@ pub(crate) async fn search(
         Ok(v) => v.unwrap_or(50).clamp(1, 500) as usize,
         Err(()) => return error("limit must be an integer"),
     };
-    let base = if info.is_dir { root.clone() } else { posix_parent(&root) };
-    let prefix = format!("{}/", base.trim_end_matches('/'));
+    let base = if info.is_dir { root.clone() } else { env.parent(&root) };
+    let prefix = env.under(&base);
     let display = |path: &str| path.strip_prefix(&prefix).unwrap_or(path).to_string();
     let ignore_case = arg_bool(args, "ignore_case");
     let file_glob = arg_nonempty(args, "file_glob");
@@ -187,7 +345,7 @@ pub(crate) async fn search(
                 let mut out = Vec::new();
                 for path in walk(env, &root, info.is_file, deadline).await {
                     let shown = display(&path);
-                    if matches(&file_name(&path)) || matches(&shown) {
+                    if matches(&env.file_name(&path)) || matches(&shown) {
                         out.push(shown);
                         if out.len() >= limit {
                             break;
@@ -232,7 +390,7 @@ pub(crate) async fn search(
                 if ctx.cancel.is_cancelled() || Instant::now() > deadline {
                     break;
                 }
-                if glob.as_ref().is_some_and(|g| !g(&file_name(&path))) {
+                if glob.as_ref().is_some_and(|g| !g(&env.file_name(&path))) {
                     continue;
                 }
                 let Some(text) = searchable_text(env, &path, ctx).await else { continue };

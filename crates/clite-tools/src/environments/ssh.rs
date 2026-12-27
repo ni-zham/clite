@@ -231,11 +231,17 @@ impl SshEnvironment {
 
     /// Open the shared connection once (blocking).
     pub fn start(&self, stop: &CancellationToken) -> Result<(), String> {
+        self.start_with("true", stop)
+    }
+
+    /// [`SshEnvironment::start`] with another first command: `exit 0` for a Windows host,
+    /// whose shell has no `true`.
+    pub fn start_with(&self, probe: &str, stop: &CancellationToken) -> Result<(), String> {
         let mut connected = self.connected.lock().unwrap();
         if *connected {
             return Ok(());
         }
-        let argv = self.command_argv("true");
+        let argv = self.command_argv(probe);
         let timeout = Duration::from_secs(30);
         let probe = client::run_blocking(ClientRun {
             label: "ssh",

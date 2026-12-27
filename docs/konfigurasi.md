@@ -128,7 +128,7 @@ Tool `vision_analyze` tetap ada untuk pertanyaan tentang gambar yang muncul di t
 | `terminal.backend` | `local` | `local`, `docker`, atau `ssh` (blok `terminal.docker` dan `terminal.ssh`) |
 | `terminal.timeout` | `180` | Detik per perintah |
 | `terminal.env_passthrough` | `[]` | Variabel environment yang diteruskan ke perintah |
-| `hosts` | `{}` | Mesin yang boleh dijangkau tool terminal lewat SSH, per nama |
+| `hosts` | `{}` | Mesin yang boleh dijangkau tool terminal dan tool file (argumen `host`) lewat SSH, atau WinRM untuk Windows, per nama. Lihat [Host jarak jauh](host-jarak-jauh.md) |
 | `tools.computer.enabled` | `false` | Tool `computer` (butuh build dengan fitur `computer`) |
 | `web.timeout` | `30` | Detik untuk `web_fetch` |
 

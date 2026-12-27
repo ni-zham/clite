@@ -4,18 +4,26 @@
 //! Relative paths resolve against the task's working directory, so they follow `cd` in the
 //! terminal. Reads go through `gate::check_file_read`, writes through `gate::check_file_write`.
 //! What a change does to the files, here or on a remote host, is in `crate::edits`.
+//!
+//! With a `hosts` inventory every file tool takes a `host` argument naming one of its machines:
+//! the call then works there, over the SSH connection the terminal uses for that machine, and
+//! relative paths resolve against that machine's working directory (`tools::remote_files`).
+//! On such a machine, replacing a file that exists (`write_file`, a V4A `*** Add File` over
+//! one) and deleting one (V4A `*** Delete File`) are destructive actions the user is always
+//! asked about ([`HOST_FILE_OVERWRITE`], [`HOST_FILE_DELETE`]), before any byte is written.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use clite_core::{Tool, ToolContext};
+use clite_core::{Config, Tool, ToolContext};
 use serde_json::{Value, json};
 
 use crate::edits;
 use crate::env::resolve_path;
-use crate::environments::Remote;
+use crate::environments::{Remote, hosts};
+use crate::gate::{DangerMatch, GateDecision};
 use crate::guard;
 use crate::patching::parse_v4a_patch;
 use crate::tools::remote_files;
@@ -25,6 +33,11 @@ pub const DEFAULT_READ_LIMIT: i64 = 500;
 pub const MAX_LINE_CHARS: usize = 2000;
 /// A bigger file is read from its first slice only.
 pub const MAX_READ_BYTES: u64 = 8_000_000;
+/// The approval key of replacing a file that exists on a machine named by `host`. Not an
+/// optional key: it is asked about with the default `approvals.ask: destructive`.
+pub const HOST_FILE_OVERWRITE: &str = "host_file_overwrite";
+/// The approval key of deleting a file on a machine named by `host`.
+pub const HOST_FILE_DELETE: &str = "host_file_delete";
 const REDACTION_NOTE: &str =
     "Credentials in this text were replaced with [REDACTED]. Do not copy that marker into a patch or a file.";
 
@@ -64,6 +77,19 @@ pub(crate) fn read_start(path: &Path, max_bytes: u64) -> std::io::Result<(Vec<u8
 pub(crate) fn read_text(path: &Path, max_bytes: u64) -> std::io::Result<FileRead> {
     let (raw, size) = read_start(path, max_bytes)?;
     Ok(FileRead::of(&raw, size))
+}
+
+/// `schema` with the file tools' `host` argument when the `hosts` inventory has machines;
+/// `what` starts the sentence ("Read the file").
+pub(crate) fn with_host(schema: Value, config: &Config, what: &str) -> Value {
+    hosts::with_host_argument(
+        schema,
+        config,
+        &format!(
+            "{what} on this machine (over SSH or WinRM) instead of here; relative paths resolve against that \
+             machine's working directory."
+        ),
+    )
 }
 
 pub(crate) fn display(path: &Path) -> String {
@@ -108,12 +134,15 @@ impl Tool for ReadFileTool {
             "required": ["path"],
         })
     }
+    fn parameters_for(&self, config: &Config) -> Value {
+        with_host(self.parameters(), config, "Read the file")
+    }
     fn read_only(&self) -> bool {
         true
     }
     async fn call(&self, args: Value, ctx: &ToolContext) -> String {
         let Some(raw) = arg_nonempty(&args, "path") else { return error("path is required") };
-        match remote_files::ssh_files(ctx) {
+        match remote_files::files_for(ctx, &args) {
             Err(message) => return error(message),
             Ok(Some(environment)) => return remote_files::read_file(&environment, &raw, &args, ctx).await,
             Ok(None) => {}
@@ -206,15 +235,23 @@ pub(crate) fn render_read(shown: &str, text: &str, offset: usize, limit: usize, 
 
 // ── write_file ───────────────────────────────────────────────────────────────────────────
 
-/// Where the task's files are.
+/// Where a call's files are.
 enum Place {
     Here,
-    Host(Arc<Remote>),
+    /// Another machine; `named` is the inventory machine the `host` argument chose (`None`:
+    /// the task's SSH backend).
+    Remote {
+        env: Arc<Remote>,
+        named: Option<String>,
+    },
 }
 
 impl Place {
-    fn of(ctx: &ToolContext) -> Result<Place, String> {
-        Ok(remote_files::ssh_files(ctx)?.map_or(Place::Here, Place::Host))
+    fn of(ctx: &ToolContext, args: &Value) -> Result<Place, String> {
+        Ok(match remote_files::files_for(ctx, args)? {
+            None => Place::Here,
+            Some(env) => Place::Remote { env, named: remote_files::named_host(args) },
+        })
     }
 
     /// What `raw` names there.
@@ -225,7 +262,7 @@ impl Place {
                 crate::environments::confine(ctx, &path)?;
                 Ok(path)
             }
-            Place::Host(env) => Ok(PathBuf::from(remote_files::ssh(env).resolve_path(raw))),
+            Place::Remote { env, .. } => remote_files::resolve(env, raw).map(PathBuf::from),
         }
     }
 
@@ -237,16 +274,103 @@ impl Place {
     ) -> String {
         match self {
             Place::Here => edits::edit(edits::Here, ctx, change).await,
-            Place::Host(env) => edits::edit(remote_files::ssh(env).clone(), ctx, change).await,
+            Place::Remote { env, .. } => remote_files::edit(env, ctx, change).await,
+        }
+    }
+
+    /// The machine and its environment when the `host` argument chose one.
+    fn named(&self) -> Option<(&str, &Remote)> {
+        match self {
+            Place::Remote { env, named: Some(name) } => Some((name.as_str(), env.as_ref())),
+            _ => None,
         }
     }
 }
 
+/// Whether `path` exists on that machine; a machine that cannot say is an error, so nothing is
+/// replaced unasked.
+async fn exists_there(env: &Remote, path: &Path) -> Result<bool, String> {
+    let shown = display(path);
+    remote_files::stat(env, &shown)
+        .await
+        .map(|info| info.exists)
+        .map_err(|e| format!("could not check {shown}: {e}"))
+}
+
+/// Ask about replacing `replaced` and deleting `deleted` on machine `host`, as destructive
+/// actions ([`HOST_FILE_OVERWRITE`], [`HOST_FILE_DELETE`]); `Err` holds the gate's reason.
+async fn check_host_change(
+    host: &str,
+    replaced: &[PathBuf],
+    deleted: &[PathBuf],
+    tool_name: &str,
+    ctx: &ToolContext,
+) -> Result<(), String> {
+    let list = |paths: &[PathBuf]| paths.iter().map(|p| display(p)).collect::<Vec<_>>().join(", ");
+    let mut matches = Vec::new();
+    let mut parts = Vec::new();
+    if !replaced.is_empty() {
+        matches.push(DangerMatch {
+            key: HOST_FILE_OVERWRITE.into(),
+            description: format!("replace a file on {host}"),
+        });
+        parts.push(format!("replace {}", list(replaced)));
+    }
+    if !deleted.is_empty() {
+        matches.push(DangerMatch {
+            key: HOST_FILE_DELETE.into(),
+            description: format!("delete a file on {host}"),
+        });
+        parts.push(format!("delete {}", list(deleted)));
+    }
+    if matches.is_empty() {
+        return Ok(());
+    }
+    let action = format!("{} on {host}", parts.join("; "));
+    let decision = guard::check_action(&action, tool_name, matches, false, ctx).await;
+    if decision.approved { Ok(()) } else { Err(decision.reason) }
+}
+
+/// On a Windows machine the gate cannot match a path against C-lite's own home, so a write
+/// into `.clite-rust` or `.clite` there is asked about here, every time.
+async fn check_windows_self_access(
+    place: &Place,
+    path: &Path,
+    tool_name: &str,
+    ctx: &ToolContext,
+) -> GateDecision {
+    let windows = match place {
+        Place::Remote { env, .. } => env.as_windows(),
+        Place::Here => None,
+    };
+    let found =
+        windows.and_then(|w| crate::gate::windows_path_self_access(&path.to_string_lossy()).map(|m| (w, m)));
+    let Some((machine, found)) = found else {
+        return GateDecision {
+            approved: true,
+            reason: String::new(),
+            choice: "auto".into(),
+            matches: Vec::new(),
+        };
+    };
+    let action = format!("write {} on {}", display(path), machine.name);
+    guard::check_action(&action, tool_name, vec![found], true, ctx).await
+}
+
 /// Where a tool's `path` is, once the gate lets it be changed; else the tool's error.
-async fn writable(raw: &str, action: &str, ctx: &ToolContext) -> Result<(Place, PathBuf), String> {
-    let place = Place::of(ctx).map_err(error)?;
+async fn writable(
+    raw: &str,
+    action: &str,
+    args: &Value,
+    ctx: &ToolContext,
+) -> Result<(Place, PathBuf), String> {
+    let place = Place::of(ctx, args).map_err(error)?;
     let path = place.path(raw, ctx).map_err(error)?;
     let decision = guard::check_file_write(&path, ctx).await;
+    if !decision.approved {
+        return Err(error(guard::refusal(action, &path, &decision.reason)));
+    }
+    let decision = check_windows_self_access(&place, &path, action, ctx).await;
     if !decision.approved {
         return Err(error(guard::refusal(action, &path, &decision.reason)));
     }
@@ -277,18 +401,37 @@ impl Tool for WriteFileTool {
             "required": ["path", "content"],
         })
     }
+    fn parameters_for(&self, config: &Config) -> Value {
+        with_host(self.parameters(), config, "Write the file")
+    }
     async fn call(&self, args: Value, ctx: &ToolContext) -> String {
         let Some(raw) = arg_nonempty(&args, "path") else { return error("path is required") };
         let Some(Value::String(content)) = args.get("content") else {
             return error("content is required and must be a string");
         };
         let content = content.clone();
-        match writable(&raw, "write", ctx).await {
-            Ok((place, path)) => {
-                place.edit(ctx, move |files, ctx| edits::write_file(files, &path, &content, ctx)).await
+        let (place, path) = match writable(&raw, "write", &args, ctx).await {
+            Ok(found) => found,
+            Err(refused) => return refused,
+        };
+        // Replacing a file on a named machine is always asked about.
+        if let Some((host, env)) = place.named() {
+            match exists_there(env, &path).await {
+                Err(message) => return error(message),
+                Ok(true) => {
+                    if let Err(reason) =
+                        check_host_change(host, std::slice::from_ref(&path), &[], self.name(), ctx).await
+                    {
+                        return error_with(
+                            guard::refusal("write", &path, &reason),
+                            json!({"status": "blocked"}),
+                        );
+                    }
+                }
+                Ok(false) => {}
             }
-            Err(refused) => refused,
         }
+        place.edit(ctx, move |files, ctx| edits::write_file(files, &path, &content, ctx)).await
     }
 }
 
@@ -335,6 +478,9 @@ impl Tool for PatchTool {
             "required": ["path", "old_string", "new_string"],
         })
     }
+    fn parameters_for(&self, config: &Config) -> Value {
+        with_host(self.parameters(), config, "Edit the files")
+    }
     async fn call(&self, args: Value, ctx: &ToolContext) -> String {
         let mode = arg_nonempty(&args, "mode").unwrap_or_else(|| "replace".into());
         if mode == "patch" {
@@ -356,7 +502,7 @@ impl Tool for PatchTool {
             return error("old_string and new_string are identical; nothing to change");
         }
         let (new, replace_all) = (new.clone(), arg_bool(&args, "replace_all"));
-        match writable(&raw, "edit", ctx).await {
+        match writable(&raw, "edit", &args, ctx).await {
             Ok((place, path)) => {
                 place
                     .edit(ctx, move |files, ctx| edits::replace(files, &path, &old, &new, replace_all, ctx))
@@ -377,7 +523,7 @@ async fn patch_mode(args: &Value, ctx: &ToolContext) -> String {
         Ok(h) => h,
         Err(e) => return error(e),
     };
-    let place = match Place::of(ctx) {
+    let place = match Place::of(ctx, args) {
         Ok(place) => place,
         Err(message) => return error(message),
     };
@@ -387,7 +533,10 @@ async fn patch_mode(args: &Value, ctx: &ToolContext) -> String {
             Ok(path) => path,
             Err(message) => return error(message),
         };
-        let decision = guard::check_file_write(&path, ctx).await;
+        let mut decision = guard::check_file_write(&path, ctx).await;
+        if decision.approved {
+            decision = check_windows_self_access(&place, &path, "patch", ctx).await;
+        }
         if !decision.approved {
             return error_with(
                 guard::refusal("write", &path, &decision.reason),
@@ -395,6 +544,29 @@ async fn patch_mode(args: &Value, ctx: &ToolContext) -> String {
             );
         }
         planned.push((hunk, path));
+    }
+    // On a named machine, a deleted file and an added one over a file that exists are asked
+    // about, once for the whole patch, before anything is written.
+    if let Some((host, env)) = place.named() {
+        let (mut replaced, mut deleted) = (Vec::new(), Vec::new());
+        for (hunk, path) in &planned {
+            match hunk.op.as_str() {
+                "delete" => deleted.push(path.clone()),
+                "add" => match exists_there(env, path).await {
+                    Err(message) => return error(message),
+                    Ok(true) => replaced.push(path.clone()),
+                    Ok(false) => {}
+                },
+                _ => {}
+            }
+        }
+        if let Err(reason) = check_host_change(host, &replaced, &deleted, "patch", ctx).await {
+            let shown: Vec<String> = replaced.iter().chain(&deleted).map(|p| display(p)).collect();
+            return error_with(
+                format!("Refused to change files on {host}: {}", reason.trim()),
+                json!({"status": "blocked", "denied_paths": shown}),
+            );
+        }
     }
     place.edit(ctx, move |files, ctx| edits::patch(files, &planned, ctx)).await
 }

@@ -44,6 +44,7 @@ mod env;
 pub(crate) mod file_safety;
 mod modes;
 mod patterns;
+pub mod powershell;
 mod python;
 mod redact;
 mod self_access;
@@ -147,8 +148,18 @@ fn runs_unasked(keys: &BTreeSet<String>, ctx: &ToolContext) -> bool {
 /// Keys a yes is never remembered for: C-lite's own settings and the protected paths.
 const PROTECTED_KEY: &str = "protected_path";
 
+/// A switch to root (`sudo`, `su`, `doas`, ...) on another machine: asked every time, never
+/// remembered, and never left to the auto-mode reviewer. On Windows that is `ps_elevate`.
+pub const REMOTE_ROOT_KEY: &str = "remote_root";
+
+/// Keys only the user may answer, in auto mode too: C-lite's own settings and root or
+/// administrator rights on another machine.
+fn user_only(key: &str) -> bool {
+    NEVER_REMEMBERED.contains(&key) || key == REMOTE_ROOT_KEY || powershell::ASK_EVERY_TIME.contains(&key)
+}
+
 fn asked_each_time(key: &str) -> bool {
-    NEVER_REMEMBERED.contains(&key) || key == PROTECTED_KEY
+    user_only(key) || key == PROTECTED_KEY
 }
 
 /// What plan mode tells the model when it reaches for something that changes anything.
@@ -170,10 +181,120 @@ fn effective_mode(ctx: &ToolContext) -> PermissionMode {
 /// `ctx.approver`. `python` = the text is a Python program (`execute_code`).
 pub async fn check_command(command: &str, cwd: &Path, python: bool, ctx: &ToolContext) -> GateDecision {
     let scope = Scope::from_ctx(ctx);
-    decide(command, cwd, python, ctx, &scope).await
+    decide(command, cwd, python, Vec::new(), ctx, &scope).await
 }
 
-async fn decide(command: &str, cwd: &Path, python: bool, ctx: &ToolContext, scope: &Scope) -> GateDecision {
+/// The shell a command for another machine is written for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteShell {
+    /// `sh` and friends: read like a local command.
+    Posix,
+    PowerShell,
+    Cmd,
+}
+
+/// Decide whether `command` may run on another machine (a `hosts` machine or the SSH
+/// backend) in `cwd` there. A POSIX command is read like a local one, and a switch to root
+/// (`sudo`, `su`, `doas`, `pkexec`, `run0`) is asked about every time as well: on someone
+/// else's machine root is not the user's habit to wave through. PowerShell and cmd commands
+/// are read by [`powershell`]: deletes, overwrites, disk wipes, elevation and anything it
+/// cannot read are asked about; a command too long to read is refused.
+pub async fn check_remote_command(
+    command: &str,
+    cwd: &str,
+    shell: RemoteShell,
+    ctx: &ToolContext,
+) -> GateDecision {
+    let dialect = match shell {
+        RemoteShell::Posix => {
+            let scope = Scope::from_ctx(ctx);
+            let extra = remote_root_matches(command);
+            return decide(command, Path::new(cwd), false, extra, ctx, &scope).await;
+        }
+        RemoteShell::PowerShell => powershell::Dialect::PowerShell,
+        RemoteShell::Cmd => powershell::Dialect::Cmd,
+    };
+    if command.chars().count() > powershell::MAX_LENGTH {
+        return GateDecision::new(
+            false,
+            format!(
+                "Refused: the command is longer than {} characters, so it cannot be read safely. Split it \
+                 into smaller commands, or explain to the user what needs to be run and why.",
+                powershell::MAX_LENGTH
+            ),
+            "too_complex",
+            Vec::new(),
+        );
+    }
+    let deny = ctx.config.get_list("approvals.deny");
+    if let Some(glob) = deny.iter().find(|g| fnmatchcase(command, g)) {
+        return GateDecision::new(
+            false,
+            format!("Refused by the approvals.deny rule {}.", python_repr(glob)),
+            "denylist",
+            Vec::new(),
+        );
+    }
+    let mode = effective_mode(ctx);
+    if mode == PermissionMode::Bypass {
+        return GateDecision::new(true, "approvals are off", "auto", Vec::new());
+    }
+    if mode == PermissionMode::Plan && !powershell::read_only(command, dialect) {
+        return GateDecision::new(false, PLAN_REFUSAL, "plan", Vec::new());
+    }
+    let matches = powershell::detect(command, dialect);
+    conclude(command, "terminal", matches, mode, false, ctx).await
+}
+
+/// Commands that switch to root, at a command position in any reading of `command`.
+pub fn remote_root_matches(command: &str) -> Vec<DangerMatch> {
+    const ROOT: &[&str] = &["sudo", "su", "doas", "pkexec", "run0"];
+    const PASS_THROUGH: &[&str] =
+        &["env", "exec", "nohup", "setsid", "time", "command", "builtin", "nice", "stdbuf"];
+    let found = readings(command).iter().any(|text| {
+        shell::simple_commands(text, true).iter().any(|words| {
+            words
+                .iter()
+                .map(|w| w.trim_matches(|c| c == '\'' || c == '"'))
+                .map(|w| w.rsplit('/').next().unwrap_or(w).to_string())
+                .find(|w| !PASS_THROUGH.contains(&w.as_str()) && !w.starts_with('-') && !is_assignment(w))
+                .is_some_and(|w| ROOT.contains(&w.as_str()))
+        })
+    });
+    if found {
+        vec![DangerMatch {
+            key: REMOTE_ROOT_KEY.into(),
+            description: "runs as root on another machine".into(),
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
+/// `NAME=value`, as `env` takes it.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Whether a path on a Windows machine reaches C-lite's own home there (`.clite-rust`,
+/// `.clite`): the file tools ask about writing it every time, as a command would be.
+pub fn windows_path_self_access(path: &str) -> Option<DangerMatch> {
+    let hit = path
+        .split(['\\', '/'])
+        .any(|segment| matches!(segment.to_ascii_lowercase().as_str(), ".clite-rust" | ".clite"));
+    hit.then(self_access::self_access_match)
+}
+
+async fn decide(
+    command: &str,
+    cwd: &Path,
+    python: bool,
+    extra: Vec<DangerMatch>,
+    ctx: &ToolContext,
+    scope: &Scope,
+) -> GateDecision {
     let cwd_text = path_text(&cwd.to_string_lossy());
     let program = if python { Some(read_python(command, 0, scope)) } else { None };
     if let Some(refusal) = absolute_refusal(command, ctx, &cwd_text, scope) {
@@ -191,10 +312,30 @@ async fn decide(command: &str, cwd: &Path, python: bool, ctx: &ToolContext, scop
     }
     let tool_name = if python { "execute_code" } else { "terminal" };
 
-    let matches = dangerous_matches(command, &cwd_text, program.as_ref(), scope);
+    let mut matches = dangerous_matches(command, &cwd_text, program.as_ref(), scope);
+    for m in extra {
+        if matches.iter().all(|u| u.key != m.key) {
+            matches.push(m);
+        }
+    }
+    conclude(command, tool_name, matches, mode, true, ctx).await
+}
+
+/// The verdict once the matches are known (shared by every shell the gate reads):
+/// remembered approvals, the auto-mode reviewer, then the user. `posix` lets auto mode send a
+/// protected path to the reviewer, which only the POSIX reader can see.
+async fn conclude(
+    command: &str,
+    tool_name: &str,
+    matches: Vec<DangerMatch>,
+    mode: PermissionMode,
+    posix: bool,
+    ctx: &ToolContext,
+) -> GateDecision {
     if matches.is_empty() {
         // Auto mode never waves a protected path through unreviewed.
         if mode == PermissionMode::Auto
+            && posix
             && let Some(reason) = command_touches_protected(command)
         {
             let matches = vec![DangerMatch { key: PROTECTED_KEY.into(), description: reason }];
@@ -214,7 +355,7 @@ async fn decide(command: &str, cwd: &Path, python: bool, ctx: &ToolContext, scop
             return GateDecision::new(true, "previously approved", "auto", matches);
         }
     }
-    if mode == PermissionMode::Auto && !keys.iter().any(|k| NEVER_REMEMBERED.contains(&k.as_str())) {
+    if mode == PermissionMode::Auto && !keys.iter().any(|k| user_only(k)) {
         return review_then_ask(command, tool_name, matches, ctx).await;
     }
     ask(command, tool_name, matches, keys, ctx).await

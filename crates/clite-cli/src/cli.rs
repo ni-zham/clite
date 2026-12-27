@@ -264,6 +264,17 @@ pub enum HostsAction {
         /// Only these hosts.
         names: Vec<String>,
     },
+    /// Store a Windows host's password in the OS keyring (asked for without echo; never written
+    /// to a file). The host then needs `password_source: keyring`.
+    Login {
+        /// The host's name in `hosts:`.
+        name: String,
+    },
+    /// Remove a host's password from the OS keyring.
+    Logout {
+        /// The host's name in `hosts:`.
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]

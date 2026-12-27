@@ -93,20 +93,11 @@ impl Tool for TerminalTool {
     }
     /// Offer the `host` argument, naming each machine, when the `hosts` inventory has any.
     fn parameters_for(&self, config: &Config) -> Value {
-        let mut schema = self.parameters();
-        let hosts = environments::inventory(config);
-        if !hosts.is_empty() {
-            let lines: Vec<String> = hosts.iter().map(|h| h.line()).collect();
-            schema["properties"]["host"] = json!({
-                "type": "string",
-                "enum": environments::hosts::names(config),
-                "description": format!(
-                    "Run the command on this machine over SSH instead of here. The machines you can reach:\n{}",
-                    lines.join("\n")
-                ),
-            });
-        }
-        schema
+        environments::hosts::with_host_argument(
+            self.parameters(),
+            config,
+            "Run the command on this machine instead of here (over SSH, or WinRM for a Windows machine, where commands are PowerShell unless its line says cmd).",
+        )
     }
     async fn call(&self, args: Value, ctx: &ToolContext) -> String {
         let command = match args.get("command") {
@@ -189,8 +180,12 @@ async fn remote_call(
         },
         None => environment.cwd(),
     };
-    // The gate sees the command and where it will run, as it does for a local command.
-    let decision = guard::check_command(command, std::path::Path::new(&cwd), false, ctx).await;
+    // The gate sees the command and where it will run, as it does for a local command; on
+    // another machine it also asks about root, and reads Windows' shells with their own reader.
+    let decision = match environment.as_ref() {
+        Remote::Docker(_) => guard::check_command(command, std::path::Path::new(&cwd), false, ctx).await,
+        _ => guard::check_remote_command(command, &cwd, environment.shell(), ctx).await,
+    };
     if !decision.approved {
         return error_with(decision.reason, json!({"status": "blocked"}));
     }

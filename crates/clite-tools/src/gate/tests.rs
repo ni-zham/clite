@@ -14,6 +14,7 @@ mod files;
 mod modes;
 mod python_reading;
 mod redaction;
+mod remote;
 mod tables;
 
 use std::path::{Path, PathBuf};
@@ -177,7 +178,7 @@ impl World {
     }
 
     pub async fn check_in(&self, command: &str, cwd: &Path, python: bool, ctx: &ToolContext) -> GateDecision {
-        decide(command, cwd, python, ctx, &self.scope()).await
+        decide(command, cwd, python, Vec::new(), ctx, &self.scope()).await
     }
 
     /// The decision for a user who answers every prompt with no (`cli`), or for nobody

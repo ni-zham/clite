@@ -640,7 +640,9 @@ async fn windows_home_is_a_hardline_delete_target() {
             "{command}"
         );
         let ctx = world.ctx("cli", "off", std::sync::Arc::new(clite_core::approval::DenyAll));
-        let decision = crate::gate::decide(command, Path::new(r"C:\Users\tester"), false, &ctx, &scope).await;
+        let decision =
+            crate::gate::decide(command, Path::new(r"C:\Users\tester"), false, Vec::new(), &ctx, &scope)
+                .await;
         assert!(!decision.approved && decision.choice == "hardline", "{command}: {decision:?}");
     }
     for command in WINDOWS_HOME_CHILDREN_AND_SIMILAR_NAMES_ARE_NOT_HARDLINE_TARGETS__COMMAND {
