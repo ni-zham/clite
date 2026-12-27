@@ -258,9 +258,13 @@ impl ModeCell {
     pub fn cycle(&self) -> PermissionMode {
         use std::sync::atomic::Ordering::SeqCst;
         let next = |mode| PermissionMode::from_u8(mode).next(self.bypass_allowed);
-        let step = |mode| Some(next(mode).to_u8());
-        match self.mode.fetch_update(SeqCst, SeqCst, step) {
-            Ok(before) | Err(before) => next(before),
+        let mut before = self.mode.load(SeqCst);
+        loop {
+            let after = next(before);
+            match self.mode.compare_exchange_weak(before, after.to_u8(), SeqCst, SeqCst) {
+                Ok(_) => return after,
+                Err(current) => before = current,
+            }
         }
     }
     pub fn bypass_allowed(&self) -> bool {
