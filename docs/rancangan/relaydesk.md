@@ -170,8 +170,10 @@ disetujui:
   ke PC tujuan seperti perintah lokal, karena PC tujuan bisa saja menjalankan C-lite juga
   (misalnya `~/.clite-rust/config.yaml`, `.env`, binary `clite-rust`). Klik dan ketikan di
   layar tidak bisa dibaca isinya, jadi batas ini hanya berlaku untuk perintah dan file.
-- Perintah yang merusak data (pola destruktif yang sama dengan tool `terminal`), `system_exec_root`,
-  dan menimpa file, sesuai aturan `approvals.ask: destructive` yang sudah berlaku di C-lite.
+- **Perintah yang merusak data, `system_exec_root`, dan menimpa file** (keputusan Bos, 27 Des:
+  tetap ditanya). Persetujuan takeover tidak membebaskan ketiganya. Perintah destruktif memakai
+  pola yang sama dengan tool `terminal` dan aturan `approvals.ask: destructive` yang sudah
+  berlaku; `system_exec_root` ditanya setiap kali dan tidak pernah diingat.
 
 Kunci izin baru mengikuti cara `computer_input` dan `artex` di `OPTIONAL_KEYS`.
 
