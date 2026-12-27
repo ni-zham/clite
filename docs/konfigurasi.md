@@ -360,6 +360,45 @@ Tool sebuah server muncul sebagai `mcp_<server>_<tool>`. Tambah dan uji lewat
 `clite-rust mcp add` dan `clite-rust mcp test <nama>`. Contoh lengkap untuk satu server:
 [konektor-artex.md](konektor-artex.md).
 
+### Izin tool MCP
+
+Setiap panggilan tool MCP lewat gerbang izin yang sama dengan tool bawaan, sebelum apa pun
+dikirim ke server:
+
+- Mode normal dan accept-edits: ditanya (sekali / sesi / selalu / tolak). Kuncinya
+  `mcp_call_<server>_<tool>`, jadi jawaban "sesi" atau `command_allowlist` berlaku per tool.
+- Mode auto: reviewer memutuskan, lalu pengguna bila reviewer ragu.
+- Plan mode dan giliran tanpa pengawas (`batch`, `cron`, `api`, `webhook`): ditolak.
+- `approvals.ask: destructive` (bawaan) tetap menanyakannya, karena isi tool yang belum
+  dikenal tidak bisa dibaca.
+- **Selalu ditanya, juga di mode auto, tidak pernah diingat**: argumen yang memuat perintah
+  perusak data, root, menimpa, atau pengaturan dan kredensial C-lite sendiri; nama tool yang
+  berbunyi root atau menghapus (`system_exec_root`, `delete_file`, `dropTable`); tool yang
+  ditandai server `destructiveHint: true`; dan tool di daftar `always_ask`.
+
+Pemilik bisa menandai tool yang hanya membaca, dan tool yang selalu ditanya:
+
+```yaml
+mcp_servers:
+  files:
+    command: npx
+    approval:
+      read: [read_file, list_directory]   # atau ["*"]: jalan tanpa ditanya, juga di plan mode dan cron
+      always_ask: [move_file]             # atau ["*"]: ditanya tiap kali, juga di mode auto
+```
+
+Tanda `readOnlyHint` dari server sendiri tidak cukup untuk melonggarkan izin; hanya daftar
+`read` milik pemilik yang dihitung. Tool di `read` yang argumennya berbahaya tetap ditanya.
+
+### Gambar dari server MCP
+
+Gambar yang dikembalikan tool MCP (blok `image`, atau `resource` dengan `blob` bertipe gambar)
+sampai ke model sebagai gambar di hasil tool, bukan lagi `[image content omitted]`. Tipe yang
+diterima: png, jpeg, gif, webp; paling banyak 8 gambar per hasil, masing-masing paling besar
+5 MB (ubah per server dengan `max_image_bytes`). Gambar yang ditolak diganti satu baris alasan.
+Untuk provider Chat Completions, gambarnya dikirim dalam satu pesan user tepat setelah hasil
+tool, karena API itu tidak menerima gambar di pesan tool.
+
 ## Konektor antar-agen
 
 Mati secara bawaan. Panduan lengkap: [konektor-antar-agen.md](konektor-antar-agen.md).

@@ -15,6 +15,7 @@ mod modes;
 mod python_reading;
 mod redaction;
 mod tables;
+mod text_dangers;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

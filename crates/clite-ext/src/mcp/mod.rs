@@ -36,7 +36,11 @@
 //!     url: https://mcp.example.com/mcp
 //!     headers: {Authorization: "Bearer ${REMOTE_MCP_TOKEN}"}
 //!     sampling: {enabled: true, require_approval: true, max_tokens: 4096}
+//!     approval: {read: [search], always_ask: [send_mail]}
 //! ```
+//!
+//! Every call of a server's tool is put to the approval gate first; `approval` says which
+//! tools only read and which are asked about every time (see [`approval`]).
 //!
 //! A `${NAME}` (or `$NAME`) reference in a header value or in a stdio server's `env` value is
 //! read from `.env`, so a token reaches the server without being written into the config; the
@@ -46,6 +50,7 @@
 //! So is OAuth for HTTP servers (`clite-rust mcp login <name>`, an optional `oauth:` block);
 //! see [`oauth`].
 
+mod approval;
 mod client;
 mod connection;
 mod http;
@@ -154,6 +159,8 @@ pub(crate) fn py_str(v: &Value) -> String {
     }
 }
 
+#[cfg(test)]
+mod approval_tests;
 #[cfg(test)]
 mod connection_tests;
 #[cfg(test)]

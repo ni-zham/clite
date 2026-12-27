@@ -291,6 +291,32 @@ fn dangerous_matches(
     unique
 }
 
+/// The key of a [`text_dangers`] match for text a terminal would refuse outright.
+pub const HARDLINE_KEY: &str = "hardline";
+
+/// What is dangerous in a piece of text that some other program may run or use: the text a
+/// tool hands on to somewhere the gate cannot see, such as an argument of an MCP server's tool.
+///
+/// The text is read as the terminal reads a command: the dangerous command patterns, a reach
+/// for C-lite's own settings or credentials (a bare path to one counts, as it does in a
+/// command), and what the terminal refuses in every mode, which comes back as a match keyed
+/// [`HARDLINE_KEY`] (the caller decides what to do with it, since the text may never reach a
+/// shell). Each key once.
+pub fn text_dangers(text: &str, ctx: &ToolContext) -> Vec<DangerMatch> {
+    text_dangers_in(text, &path_text(&ctx.cwd.to_string_lossy()), &Scope::from_ctx(ctx))
+}
+
+fn text_dangers_in(text: &str, cwd: &str, scope: &Scope) -> Vec<DangerMatch> {
+    // Each key once already; the hard line has a key of its own.
+    let mut found = dangerous_matches(text, cwd, None, scope);
+    let hardline = detect_hardline(text, cwd, scope)
+        .or_else(|| runs_core_changing_cli(text, scope).then(|| CORE_WRITE.to_string()));
+    if let Some(reason) = hardline {
+        found.push(DangerMatch { key: HARDLINE_KEY.into(), description: format!("it would {reason}") });
+    }
+    found
+}
+
 /// The refusals no mode and no answer can lift: unreadable, hardline, `approvals.deny`.
 fn absolute_refusal(command: &str, ctx: &ToolContext, cwd: &str, scope: &Scope) -> Option<GateDecision> {
     if let Err(too_complex) = guard_parse_limits(command, 0) {

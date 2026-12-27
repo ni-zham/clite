@@ -14,6 +14,11 @@ pub(crate) const FAKE_ENV: &str = "CLITE_FAKE_MCP";
 /// A file the fake stdio server writes down what happens to it in, one line each.
 pub(crate) const FAKE_LOG: &str = "CLITE_FAKE_MCP_LOG";
 pub(crate) const FAKE_TOKEN: &str = "fake-test-token-not-real";
+/// Set for a fake stdio server that also lists its picture tools.
+const FAKE_PICTURES: &str = "CLITE_FAKE_MCP_PICTURES";
+/// A real 1x1 PNG (70 bytes), as a screenshot tool would send it.
+const TINY_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
 /// What the fake server answers to one request (None for a notification).
 pub(crate) fn fake_answer(message: &Value) -> Option<Value> {
@@ -47,6 +52,27 @@ pub(crate) fn fake_answer(message: &Value) -> Option<Value> {
                     "structuredContent": {"echoed": args},
                 }),
                 "fail" => json!({"content": [{"type": "text", "text": "it broke"}], "isError": true}),
+                "screenshot" => json!({"content": [
+                    {"type": "text", "text": "captured"},
+                    {"type": "image", "data": TINY_PNG, "mimeType": "image/png"},
+                ]}),
+                "broken-screenshot" => json!({"content": [
+                    {"type": "text", "text": "screen locked"},
+                    {"type": "image", "data": TINY_PNG, "mimeType": "image/png"},
+                ], "isError": true}),
+                "gallery" => {
+                    let count = args.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
+                    let image = json!({"type": "image", "data": TINY_PNG, "mimeType": "image/png"});
+                    json!({"content": vec![image; count]})
+                }
+                "odd-pictures" => json!({"content": [
+                    {"type": "image", "data": TINY_PNG, "mimeType": "image/svg+xml"},
+                    {"type": "image", "data": "not base64 at all!", "mimeType": "image/png"},
+                    {"type": "image", "data": TINY_PNG.trim_end_matches('='), "mimeType": "image/jpg"},
+                    {"type": "resource", "resource": {"uri": "shot://1", "mimeType": "image/webp", "blob": TINY_PNG}},
+                    {"type": "resource", "resource": {"uri": "note://1", "mimeType": "text/plain", "text": "a note"}},
+                    {"type": "audio", "data": TINY_PNG, "mimeType": "audio/wav"},
+                ]}),
                 "noise" | "helper" | "ask-later" | "take-back" => {
                     json!({"content": [{"type": "text", "text": "done"}]})
                 }
@@ -176,6 +202,20 @@ fn fake_stdio_server_entry() {
                 .unwrap();
             writeln!(out, "not json at all").unwrap();
         }
+        if method == "tools/list"
+            && std::env::var(FAKE_PICTURES).is_ok()
+            && message.pointer("/params/cursor").is_some()
+        {
+            // The second page with the picture tools too.
+            let mut answer = fake_answer(&message).unwrap();
+            let tools = answer.pointer_mut("/result/tools").and_then(Value::as_array_mut).unwrap();
+            for name in ["screenshot", "broken-screenshot", "gallery", "odd-pictures"] {
+                tools.push(json!({"name": name, "description": "Sends pictures"}));
+            }
+            writeln!(out, "{answer}").unwrap();
+            out.flush().unwrap();
+            continue;
+        }
         if message.get("id").and_then(Value::as_str) == Some("srv-1") {
             // the client's answer to our ping: note it on stderr
             eprintln!("ping answered");
@@ -216,8 +256,12 @@ pub(crate) fn config_with(servers: Value) -> Config {
     Config::from_yaml(&yaml).unwrap()
 }
 
+/// A session at the keyboard that says yes to every approval, so these tests are about the
+/// protocol; what the gate asks about is tested in `approval_tests`.
 pub(crate) fn ctx(paths: &Paths) -> ToolContext {
-    ToolContext::for_test(paths.home.clone(), paths.clone())
+    let mut ctx = ToolContext::for_test(paths.home.clone(), paths.clone());
+    ctx.approver = Arc::new(clite_core::approval::ApproveAll);
+    ctx
 }
 
 pub(crate) fn find<'a>(tools: &'a [Arc<dyn Tool>], name: &str) -> &'a Arc<dyn Tool> {
@@ -274,6 +318,11 @@ async fn stdio_server_end_to_end() {
         serde_json::from_str(&echo.call(json!({"text": "hi there"}), &ctx(&paths)).await).unwrap();
     assert_eq!(out["result"], "hi there\n[image content omitted]");
     assert_eq!(out["structured"]["echoed"]["text"], "hi there");
+    // Inside a turn an image with no type is not attached, and the text says why.
+    let turn = turn_ctx(&paths, "call-echo");
+    let out: Value = serde_json::from_str(&echo.call(json!({"text": "again"}), &turn).await).unwrap();
+    assert_eq!(out["result"], "again\n[image 1: not attached, no image type given]");
+    assert!(turn.session_state.take_attached_images("call-echo").is_empty());
     let failed: Value =
         serde_json::from_str(&find(&tools, "mcp_fake_fail").call(json!({}), &ctx(&paths)).await).unwrap();
     assert_eq!(failed["error"], "it broke");
@@ -456,6 +505,151 @@ async fn http_server_end_to_end() {
     let down =
         McpServer::new("down", json!({"url": "http://127.0.0.1:9/mcp", "timeout": 2}), &paths, &config);
     assert!(down.start().await.unwrap_err().0.contains("is unreachable"));
+    manager::stop_servers(&paths);
+}
+
+// ── pictures ─────────────────────────────────────────────────────────────────────────────
+
+/// A context inside a turn: the call has an id to attach pictures to. Everything is approved,
+/// so these tests are about pictures only, not about the approval gate.
+fn turn_ctx(paths: &Paths, call_id: &str) -> ToolContext {
+    let mut ctx = ctx(paths);
+    ctx.tool_call_id = call_id.into();
+    ctx.approver = Arc::new(clite_core::approval::ApproveAll);
+    ctx
+}
+
+/// The tools of a fake server that also lists the picture tools; `extra` goes into its spec.
+async fn picture_tools(paths: &Paths, extra: Value) -> Vec<Arc<dyn Tool>> {
+    let mut spec = fake_stdio_spec(json!({"env": {FAKE_ENV: "1", FAKE_PICTURES: "1"}}));
+    if let (Some(map), Value::Object(extra)) = (spec.as_object_mut(), extra) {
+        map.extend(extra);
+    }
+    let config = config_with(json!({"pics": spec}));
+    let connected = connect_mcp_servers(paths, &config).await;
+    assert!(connected["pics"].contains(&"mcp_pics_screenshot".to_string()), "{connected:?}");
+    mcp_tools(paths, &config)
+}
+
+fn png_part() -> Value {
+    json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{TINY_PNG}")}})
+}
+
+#[tokio::test]
+async fn a_screenshot_reaches_the_model() {
+    let (_dir, paths) = home();
+    let tools = picture_tools(&paths, json!({})).await;
+    let turn = turn_ctx(&paths, "call-1");
+    let out: Value =
+        serde_json::from_str(&find(&tools, "mcp_pics_screenshot").call(json!({}), &turn).await).unwrap();
+    assert_eq!(out["result"], "captured\n[image 1: image/png, 70 bytes, attached]");
+    assert_eq!(turn.session_state.take_attached_images("call-1"), vec![png_part()]);
+    assert!(turn.session_state.take_attached_images("call-1").is_empty(), "taken once");
+
+    // An error result still hands its picture over; the error text is as before.
+    let turn = turn_ctx(&paths, "call-2");
+    let failed: Value =
+        serde_json::from_str(&find(&tools, "mcp_pics_broken_screenshot").call(json!({}), &turn).await)
+            .unwrap();
+    assert_eq!(failed["error"], "screen locked\n[image 1: image/png, 70 bytes, attached]");
+    assert_eq!(turn.session_state.take_attached_images("call-2"), vec![png_part()]);
+    manager::stop_servers(&paths);
+}
+
+#[tokio::test]
+async fn pictures_outside_a_turn_are_left_out_as_before() {
+    let (_dir, paths) = home();
+    let tools = picture_tools(&paths, json!({})).await;
+    // No caller at all.
+    let server = manager::server(&paths, "pics").unwrap();
+    let out: Value = serde_json::from_str(&server.call_tool("screenshot", json!({})).await).unwrap();
+    assert_eq!(out["result"], "captured\n[image content omitted]");
+    let read: Value = serde_json::from_str(&server.read_resource("mem://notes").await).unwrap();
+    assert_eq!(read["contents"][1]["note"], "non-text content omitted");
+    // A caller with no call id has nowhere to put a picture.
+    let mut plain = ctx(&paths);
+    plain.approver = Arc::new(clite_core::approval::ApproveAll);
+    let out: Value =
+        serde_json::from_str(&find(&tools, "mcp_pics_screenshot").call(json!({}), &plain).await).unwrap();
+    assert_eq!(out["result"], "captured\n[image content omitted]");
+    assert!(plain.session_state.take_attached_images("").is_empty());
+    manager::stop_servers(&paths);
+}
+
+#[tokio::test]
+async fn an_image_over_the_limit_is_not_attached() {
+    let (_dir, paths) = home();
+    let tools = picture_tools(&paths, json!({"max_image_bytes": 50})).await;
+    let turn = turn_ctx(&paths, "call-big");
+    let out: Value =
+        serde_json::from_str(&find(&tools, "mcp_pics_screenshot").call(json!({}), &turn).await).unwrap();
+    assert_eq!(out["result"], "captured\n[image 1: not attached, 70 bytes is over the 50 bytes limit]");
+    assert!(turn.session_state.take_attached_images("call-big").is_empty());
+    manager::stop_servers(&paths);
+}
+
+#[tokio::test]
+async fn odd_pictures_get_a_reason_and_resource_images_are_attached() {
+    let (_dir, paths) = home();
+    let tools = picture_tools(&paths, json!({})).await;
+    let turn = turn_ctx(&paths, "call-odd");
+    let out: Value =
+        serde_json::from_str(&find(&tools, "mcp_pics_odd_pictures").call(json!({}), &turn).await).unwrap();
+    let lines: Vec<&str> = out["result"].as_str().unwrap().lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "[image 1: not attached, unsupported type image/svg+xml (png, jpeg, gif and webp are)]",
+            "[image 2: not attached, not valid base64]",
+            "[image 3: image/jpeg, 70 bytes, attached]",
+            "[image 4: image/webp, 70 bytes, attached]",
+            "[resource content omitted]",
+            "[audio content omitted]",
+        ]
+    );
+    // image/jpg is jpeg, and padding the server left out is put back.
+    let attached = turn.session_state.take_attached_images("call-odd");
+    let urls: Vec<&str> = attached.iter().map(|p| p["image_url"]["url"].as_str().unwrap()).collect();
+    assert_eq!(
+        urls,
+        [format!("data:image/jpeg;base64,{TINY_PNG}"), format!("data:image/webp;base64,{TINY_PNG}")]
+    );
+    manager::stop_servers(&paths);
+}
+
+#[tokio::test]
+async fn at_most_eight_images_per_result() {
+    let (_dir, paths) = home();
+    let tools = picture_tools(&paths, json!({})).await;
+    let turn = turn_ctx(&paths, "call-many");
+    let out: Value =
+        serde_json::from_str(&find(&tools, "mcp_pics_gallery").call(json!({"count": 10}), &turn).await)
+            .unwrap();
+    let lines: Vec<&str> = out["result"].as_str().unwrap().lines().collect();
+    assert_eq!(lines.len(), 10);
+    assert_eq!(lines[7], "[image 8: image/png, 70 bytes, attached]");
+    assert_eq!(lines[8], "[image 9: not attached, more than 8 images in one result]");
+    assert_eq!(lines[9], "[image 10: not attached, more than 8 images in one result]");
+    assert_eq!(turn.session_state.take_attached_images("call-many").len(), 8);
+    manager::stop_servers(&paths);
+}
+
+#[tokio::test]
+async fn a_resource_image_is_attached_when_read_in_a_turn() {
+    let (_dir, paths) = home();
+    let tools = picture_tools(&paths, json!({})).await;
+    let turn = turn_ctx(&paths, "call-read");
+    let read = find(&tools, "mcp_pics_read_resource");
+    let content: Value =
+        serde_json::from_str(&read.call(json!({"uri": "mem://notes"}), &turn).await).unwrap();
+    assert_eq!(content["contents"][0]["text"], "hello from notes");
+    assert_eq!(content["contents"][1]["note"], "image attached (image/png, 3 bytes)");
+    assert_eq!(content["contents"][1]["mimeType"], "image/png");
+    let attached = turn.session_state.take_attached_images("call-read");
+    assert_eq!(
+        attached,
+        vec![json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}})]
+    );
     manager::stop_servers(&paths);
 }
 

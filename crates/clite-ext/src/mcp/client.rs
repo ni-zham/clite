@@ -10,9 +10,13 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use clite_core::{Config, Paths, Tool, ToolContext, tool_error, tool_result};
 use serde_json::{Map, Value, json};
 
+use super::approval::ApprovalPolicy;
 use super::connection::Connection;
 use super::http::{DEFAULT_HTTP_TIMEOUT_SECONDS, Failure};
 use super::sampling::{Caller, SamplingSettings};
@@ -25,6 +29,11 @@ pub const DEFAULT_CALL_TIMEOUT_SECONDS: f64 = 60.0;
 /// time it fails again.
 pub const RECONNECT_BASE_DELAY_SECONDS: f64 = 5.0;
 pub const RECONNECT_MAX_DELAY_SECONDS: f64 = 300.0;
+/// The most one picture in a tool result may weigh once decoded, unless the server's spec
+/// says otherwise (`max_image_bytes`).
+pub const DEFAULT_MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// The most pictures one tool result (or one resource read) hands the model.
+pub const MAX_IMAGES_PER_RESULT: usize = 8;
 
 /// Anything that stops an MCP server from answering: bad spec, dead process, HTTP error.
 #[derive(Debug, Clone, PartialEq)]
@@ -326,24 +335,58 @@ impl McpServer {
         self.call_tool_for(None, tool, arguments).await
     }
 
+    /// The most one picture from this server may weigh once decoded: the spec's
+    /// `max_image_bytes` (a positive number), or [`DEFAULT_MAX_IMAGE_BYTES`].
+    fn max_image_bytes(&self) -> usize {
+        self.spec
+            .get("max_image_bytes")
+            .and_then(|n| n.as_f64().or_else(|| n.as_str().and_then(|s| s.trim().parse().ok())))
+            .filter(|n| *n >= 1.0)
+            .map(|n| n as usize)
+            .unwrap_or(DEFAULT_MAX_IMAGE_BYTES)
+    }
+
     /// Call a tool for the session of `caller`: what the server asks our model meanwhile is
     /// that session's to allow and to answer.
+    ///
+    /// Pictures in the result (`image` blocks, and embedded `resource` blocks holding an image
+    /// `blob`) are handed to that session's model with [`ToolContext::attach_image`], and the
+    /// text says so in their place. With no session to hand them to, they are left out as
+    /// before.
     pub(super) async fn call_tool_for(&self, caller: Option<Caller>, tool: &str, arguments: Value) -> String {
         let params = json!({"name": tool, "arguments": arguments});
-        let result = match self.request("tools/call", params, caller).await {
+        let result = match self.request("tools/call", params, caller.clone()).await {
             Ok(r) => r,
             Err(e) => return tool_error(e),
         };
+        let mut images = Images::new(caller.as_deref(), self.max_image_bytes());
         let mut parts = Vec::new();
         for block in result.get("content").and_then(Value::as_array).into_iter().flatten() {
             if !block.is_object() {
                 continue;
             }
-            if block.get("type").and_then(Value::as_str) == Some("text") {
+            let kind = block.get("type").and_then(Value::as_str);
+            if kind == Some("text") {
                 parts.push(block.get("text").map(py_str).unwrap_or_default());
-            } else {
-                let kind = block.get("type").map(py_str).unwrap_or_else(|| "unknown".into());
-                parts.push(format!("[{kind} content omitted]"));
+                continue;
+            }
+            // An image block keeps its bytes in `data`, an embedded resource in `blob`.
+            let picture = match kind {
+                Some("image") => Some((block, "data")),
+                Some("resource") => block.get("resource").filter(|r| is_image_blob(r)).map(|r| (r, "blob")),
+                _ => None,
+            };
+            match picture {
+                Some((picture, field)) if images.can_attach() => {
+                    parts.push(match images.take(picture, field) {
+                        (n, Ok(what)) => format!("[image {n}: {what}, attached]"),
+                        (n, Err(why)) => format!("[image {n}: not attached, {why}]"),
+                    })
+                }
+                _ => {
+                    let kind = block.get("type").map(py_str).unwrap_or_else(|| "unknown".into());
+                    parts.push(format!("[{kind} content omitted]"));
+                }
             }
         }
         let text = parts.join("\n");
@@ -388,16 +431,25 @@ impl McpServer {
 
     /// Read one resource by `uri`; text contents are returned, binary is noted by type.
     pub async fn read_resource(&self, uri: &str) -> String {
+        self.read_resource_for(None, uri).await
+    }
+
+    /// Read one resource for the session of `caller`: an image `blob` is handed to that
+    /// session's model, as pictures in a tool result are, and its entry says so. Other binary
+    /// contents, and every one with no session, are noted by type.
+    pub(super) async fn read_resource_for(&self, caller: Option<Caller>, uri: &str) -> String {
         if uri.is_empty() {
             return tool_error(format!(
                 "uri is required; call {} to see the available URIs",
                 tool_name(&self.name, "list_resources")
             ));
         }
+        // The caller is only for pictures: a read is not a turn the server may ask our model in.
         let result = match self.request("resources/read", json!({"uri": uri}), None).await {
             Ok(r) => r,
             Err(e) => return tool_error(format!("could not read {uri}: {e}")),
         };
+        let mut images = Images::new(caller.as_deref(), self.max_image_bytes());
         let mut contents = Vec::new();
         for block in result.get("contents").and_then(Value::as_array).into_iter().flatten() {
             if !block.is_object() {
@@ -408,6 +460,13 @@ impl McpServer {
             match block.get("text") {
                 Some(Value::String(text)) => {
                     contents.push(json!({"uri": block_uri, "mimeType": mime, "text": text}))
+                }
+                _ if is_image_blob(block) && images.can_attach() => {
+                    let note = match images.take(block, "blob") {
+                        (_, Ok(what)) => format!("image attached ({what})"),
+                        (_, Err(why)) => format!("image not attached: {why}"),
+                    };
+                    contents.push(json!({"uri": block_uri, "mimeType": mime, "note": note}))
                 }
                 _ => contents
                     .push(json!({"uri": block_uri, "mimeType": mime, "note": "non-text content omitted"})),
@@ -432,6 +491,7 @@ impl McpServer {
         };
         let (include, exclude) = (names("include"), names("exclude"));
         let toolset = format!("mcp-{}", self.name);
+        let policy = ApprovalPolicy::from_spec(&self.spec);
         let (tools, has_resources) = {
             let offer = &self.state.lock().unwrap().offer;
             (offer.tools.clone(), offer.capabilities.get("resources").is_some_and(Value::is_object))
@@ -456,6 +516,8 @@ impl McpServer {
                 format!("[{}] {description}", self.name),
                 parameters,
                 ToolKind::Call(name),
+                tool.get("annotations").filter(|a| a.is_object()).cloned().unwrap_or(Value::Null),
+                policy.clone(),
             )));
         }
         if has_resources {
@@ -471,6 +533,8 @@ impl McpServer {
                 ),
                 json!({"type": "object", "properties": {}}),
                 ToolKind::ListResources,
+                Value::Null,
+                ApprovalPolicy::default(),
             )));
             registered.push(Arc::new(McpTool::new(
                 self.clone(),
@@ -483,6 +547,8 @@ impl McpServer {
                     "required": ["uri"],
                 }),
                 ToolKind::ReadResource,
+                Value::Null,
+                ApprovalPolicy::default(),
             )));
         }
         registered
@@ -550,6 +616,105 @@ impl McpServer {
     /// Whether it may be started: it did not fail to a moment ago.
     pub fn ready_for_retry(&self) -> bool {
         self.state.lock().unwrap().retry_after.is_none_or(|at| Instant::now() >= at)
+    }
+}
+
+/// The pictures of one tool result (or resource read) on their way to the calling session's
+/// model. Each is numbered in the order it came, whether it is attached or not.
+struct Images<'a> {
+    caller: Option<&'a ToolContext>,
+    limit: usize,
+    seen: usize,
+    attached: usize,
+}
+
+impl<'a> Images<'a> {
+    fn new(caller: Option<&'a ToolContext>, limit: usize) -> Self {
+        Images { caller, limit, seen: 0, attached: 0 }
+    }
+
+    /// Whether there is a call to attach pictures to. Outside a turn (no caller, or a caller
+    /// with no call id) a picture would be dropped, so the text keeps the old placeholder.
+    fn can_attach(&self) -> bool {
+        self.caller.is_some_and(|c| !c.tool_call_id.is_empty())
+    }
+
+    /// Check one picture (its bytes in `field`, base64) and attach it. Gives its number and
+    /// either what was attached ("image/png, 12 KB") or why it was not.
+    fn take(&mut self, picture: &Value, field: &str) -> (usize, Result<String, String>) {
+        self.seen += 1;
+        (self.seen, self.check(picture, field))
+    }
+
+    fn check(&mut self, picture: &Value, field: &str) -> Result<String, String> {
+        let raw_mime = picture.get("mimeType").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if raw_mime.is_empty() {
+            return Err("no image type given".into());
+        }
+        let Some(mime) = image_mime(raw_mime) else {
+            return Err(format!("unsupported type {raw_mime} (png, jpeg, gif and webp are)"));
+        };
+        if self.attached >= MAX_IMAGES_PER_RESULT {
+            return Err(format!("more than {MAX_IMAGES_PER_RESULT} images in one result"));
+        }
+        let Some(data) = picture.get(field).and_then(Value::as_str) else {
+            return Err("no image data".into());
+        };
+        // Some servers wrap long base64 over lines, or leave out the padding.
+        let data: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let bytes = match LENIENT_BASE64.decode(data.as_bytes()) {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            Ok(_) => return Err("no image data".into()),
+            Err(_) => return Err("not valid base64".into()),
+        };
+        if bytes.len() > self.limit {
+            return Err(format!("{} is over the {} limit", human_size(bytes.len()), human_size(self.limit)));
+        }
+        let url = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
+        if let Some(caller) = self.caller {
+            caller.attach_image(json!({"type": "image_url", "image_url": {"url": url}}));
+        }
+        self.attached += 1;
+        Ok(format!("{mime}, {}", human_size(bytes.len())))
+    }
+}
+
+/// Base64 as servers send it: the standard alphabet, with or without padding.
+const LENIENT_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
+/// The picture types a model takes, by their canonical name; `image/jpg` is jpeg.
+fn image_mime(raw: &str) -> Option<&'static str> {
+    let base = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match base.as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Whether a resource's contents are a picture: an image type with a `blob`.
+fn is_image_blob(resource: &Value) -> bool {
+    let mime = resource.get("mimeType").and_then(Value::as_str).unwrap_or("");
+    resource.get("blob").is_some_and(Value::is_string)
+        && mime.trim().to_ascii_lowercase().starts_with("image/")
+}
+
+/// A size as people read it: "300 bytes", "12 KB", "5 MB", "2.5 MB".
+fn human_size(bytes: usize) -> String {
+    const KB: usize = 1024;
+    const MB: usize = 1024 * 1024;
+    if bytes < KB {
+        format!("{bytes} bytes")
+    } else if bytes < MB {
+        format!("{} KB", (bytes + KB / 2) / KB)
+    } else {
+        let mb = format!("{:.1}", bytes as f64 / MB as f64);
+        format!("{} MB", mb.strip_suffix(".0").unwrap_or(&mb))
     }
 }
 
