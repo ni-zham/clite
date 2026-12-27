@@ -2,7 +2,7 @@
 //! such as Nexa) over A2A v1.0, JSON-RPC 2.0 over HTTP.
 //!
 //! An optional companion, not part of C-lite's core loop: everything is off until
-//! `agents.enabled: true` in config.yaml (see `docs/rancangan-konektor-antar-agen.md`).
+//! `agents.enabled: true` in config.yaml (see `docs/rancangan/konektor-antar-agen.md`).
 //!
 //! - [`types`]: the A2A data model (messages, parts, tasks, the agent card, JSON-RPC).
 //! - [`config`]: the `agents` section (listeners, peers, policies, limits).

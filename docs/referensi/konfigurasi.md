@@ -358,11 +358,11 @@ mcp_servers:
 
 Tool sebuah server muncul sebagai `mcp_<server>_<tool>`. Tambah dan uji lewat
 `clite-rust mcp add` dan `clite-rust mcp test <nama>`. Contoh lengkap untuk satu server:
-[konektor-artex.md](konektor-artex.md).
+[konektor-artex.md](../panduan/konektor-artex.md).
 
 ## Konektor antar-agen
 
-Mati secara bawaan. Panduan lengkap: [konektor-antar-agen.md](konektor-antar-agen.md).
+Mati secara bawaan. Panduan lengkap: [konektor-antar-agen.md](../panduan/konektor-antar-agen.md).
 
 | Kunci | Bawaan | Isi |
 | --- | --- | --- |

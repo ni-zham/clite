@@ -1,7 +1,7 @@
 # Rancangan: konektor antar-agen
 
 Status: **dibangun** sebagai fitur pelengkap, mati secara bawaan (`agents.enabled: false`).
-Panduan pemakaian: [konektor-antar-agen.md](konektor-antar-agen.md). Dokumen ini menjawab satu pertanyaan: bagaimana C-lite
+Panduan pemakaian: [konektor-antar-agen.md](../panduan/konektor-antar-agen.md). Dokumen ini menjawab satu pertanyaan: bagaimana C-lite
 bicara dengan agen lain (Hermes, agen buatan sendiri, hub Nexa nanti) di atas WireGuard maupun
 Tailscale, sehingga jalur langsung dan jalur lewat Nexa sama-sama jalan tanpa ubahan di C-lite.
 
@@ -426,7 +426,7 @@ cadangan alamat ada di fase 3.
 Bos meminta semuanya diputuskan sesuai rekomendasi (2026-12-19), dengan konektor sebagai pelengkap:
 
 1. **Peta host dan subnet:** tidak ditanam di kode; diisi di `agents.listen` dan `agents.peers`.
-   Daftar isiannya ada di [konektor-antar-agen.md](konektor-antar-agen.md).
+   Daftar isiannya ada di [konektor-antar-agen.md](../panduan/konektor-antar-agen.md).
 2. **Port:** C-lite `9910`, Hermes `9900` (bawaannya), Nexa `9920`.
 3. **Kebijakan tugas masuk:** semua tool, aksi destruktif tetap minta izin Bos (`penuh`).
 4. **Pertanyaan balik dari agen lain:** model C-lite boleh menjawab klarifikasi; persetujuan aksi
