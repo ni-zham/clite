@@ -423,7 +423,7 @@ fn approval_rows(card: &ApprovalCard, pending: usize, w: usize, theme: &Theme) -
             WrapMode::Word,
         ));
     }
-    rows.push(clip(vec![Seg::new("←→ choose · enter confirm · esc deny", theme.faint)], inner));
+    rows.push(clip(vec![Seg::new("←→ choose · enter confirm · esc deny · shift+tab mode", theme.faint)], inner));
     let mut title = vec![
         Seg::new(format!("{} ", glyphs::WARN), theme.warning),
         Seg::new("Allow this command?", theme.warning.add_modifier(Modifier::BOLD)),
