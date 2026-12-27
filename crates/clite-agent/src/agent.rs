@@ -995,7 +995,8 @@ impl Agent {
             if m.role == Role::Tool
                 && let Some(c) = &m.content
             {
-                m.content = Some(messages::compact_tool_result(c));
+                let compact = messages::compact_tool_result(c);
+                messages::set_tool_text(&mut m, compact);
             }
             messages.push(m);
         }
@@ -1497,7 +1498,16 @@ impl Agent {
             }
             out
         };
-        parsed.into_iter().zip(results).map(|((c, _), r)| Message::tool_result(c.id, c.name, r)).collect()
+        // Pictures a call attached ride on its own message. Taken for every call, whatever
+        // became of it (refused, skipped, interrupted), so none are left behind for later.
+        parsed
+            .into_iter()
+            .zip(results)
+            .map(|((c, _), r)| {
+                let images = self.session_state.take_attached_images(&c.id);
+                messages::tool_message(c.id, c.name, r, images)
+            })
+            .collect()
     }
 
     // ── finishing ────────────────────────────────────────────────────────────────────────
@@ -1511,6 +1521,9 @@ impl Agent {
         for m in &messages {
             for c in &m.tool_calls {
                 if answered.insert(c.id.clone()) {
+                    // Pictures it attached before it was cut short are dropped: its result
+                    // says it never finished.
+                    drop(self.session_state.take_attached_images(&c.id));
                     self.append_message(Message::tool_result(c.id.clone(), c.name.clone(), result.clone()));
                 }
             }
@@ -1519,6 +1532,9 @@ impl Agent {
 
     async fn finalize_turn(&self, st: TurnState, user_text: &str) -> TurnReport {
         self.close_open_tool_calls(messages::interrupted_result());
+        // A picture from work that outlived its call (a task left running in the background)
+        // has no message to go on any more.
+        self.session_state.drop_attached_images();
         let final_text = match st.final_response.clone() {
             Some(t) => t,
             None if st.error.is_some() && !st.interrupted => {

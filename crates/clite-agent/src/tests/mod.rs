@@ -26,6 +26,7 @@ use crate::turn::TurnControl;
 mod delegation;
 mod goal;
 mod hooks;
+mod images;
 mod ocr;
 mod persistence;
 mod queue;

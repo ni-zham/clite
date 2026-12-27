@@ -76,6 +76,20 @@ impl ToolContext {
     pub fn unattended(&self) -> bool {
         matches!(self.platform.as_str(), "batch" | "cron" | "api" | "webhook")
     }
+    /// Hand the model a picture along with this call's text result: `part` is an OpenAI-style
+    /// content part (`{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}`).
+    /// The agent puts it on the call's tool message once the call returns, so the model sees
+    /// the picture itself rather than a note that one was left out. A call with no id (a
+    /// tool run outside a turn) has nowhere to put it, and the part is dropped.
+    pub fn attach_image(&self, part: Value) {
+        if self.tool_call_id.is_empty() {
+            return;
+        }
+        self.session_state.update(&attached_images_key(&self.tool_call_id), |value| match value {
+            Value::Array(parts) => parts.push(part),
+            other => *other = Value::Array(vec![part]),
+        });
+    }
     /// A plain context for tests and scripts.
     pub fn for_test(cwd: PathBuf, paths: Paths) -> Self {
         ToolContext {
@@ -116,6 +130,26 @@ impl SessionState {
         let v = map.entry(key.to_string()).or_insert(Value::Null);
         f(v)
     }
+    /// Take the pictures the call `tool_call_id` attached ([`ToolContext::attach_image`]),
+    /// oldest first. They are removed, so a second take finds none.
+    pub fn take_attached_images(&self, tool_call_id: &str) -> Vec<Value> {
+        match self.inner.lock().unwrap().remove(&attached_images_key(tool_call_id)) {
+            Some(Value::Array(parts)) => parts,
+            _ => Vec::new(),
+        }
+    }
+    /// Drop every picture still waiting for a call: at the end of a turn no call is left
+    /// for one to go on.
+    pub fn drop_attached_images(&self) {
+        self.inner.lock().unwrap().retain(|key, _| !key.starts_with(ATTACHED_IMAGES_PREFIX));
+    }
+}
+
+const ATTACHED_IMAGES_PREFIX: &str = "tool.attached_images:";
+
+/// Where the pictures of one call wait for the agent, in [`SessionState`].
+fn attached_images_key(tool_call_id: &str) -> String {
+    format!("{ATTACHED_IMAGES_PREFIX}{tool_call_id}")
 }
 
 /// One executable capability the model can call.
@@ -158,4 +192,46 @@ pub fn tool_error(message: impl std::fmt::Display) -> String {
 /// A JSON object as a tool result.
 pub fn tool_result(value: Value) -> String {
     value.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picture(n: u32) -> Value {
+        json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{n}")}})
+    }
+
+    #[test]
+    fn attached_images_wait_under_their_call_and_are_taken_once() {
+        let dir = std::env::temp_dir();
+        let mut ctx = ToolContext::for_test(dir.clone(), Paths::at(dir));
+        ctx.tool_call_id = "c1".into();
+        ctx.attach_image(picture(1));
+        ctx.attach_image(picture(2));
+        let mut other = ctx.clone();
+        other.tool_call_id = "c2".into();
+        other.attach_image(picture(3));
+
+        let state = ctx.session_state.clone();
+        assert_eq!(state.take_attached_images("c1"), vec![picture(1), picture(2)]);
+        assert!(state.take_attached_images("c1").is_empty(), "a second take finds none");
+        assert!(state.take_attached_images("unknown").is_empty());
+
+        // Dropping the rest leaves the other state alone.
+        state.set("todo", json!(["keep"]));
+        state.drop_attached_images();
+        assert!(state.take_attached_images("c2").is_empty());
+        assert_eq!(state.get("todo"), Some(json!(["keep"])));
+    }
+
+    #[test]
+    fn a_call_with_no_id_drops_its_picture() {
+        let dir = std::env::temp_dir();
+        let ctx = ToolContext::for_test(dir.clone(), Paths::at(dir));
+        assert!(ctx.tool_call_id.is_empty());
+        ctx.attach_image(picture(1));
+        assert!(ctx.session_state.take_attached_images("").is_empty());
+        assert!(ctx.session_state.inner.lock().unwrap().is_empty(), "nothing was stored");
+    }
 }

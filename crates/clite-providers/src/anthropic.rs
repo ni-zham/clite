@@ -169,13 +169,19 @@ pub fn convert_messages(messages: &[Value]) -> (Vec<Value>, Vec<Value>) {
                 push("assistant", blocks, &mut converted);
             }
             "tool" => {
+                // A result may hold text and image blocks; one with nothing left in it (only
+                // empty text) is sent as empty text, as a plain empty result is.
+                let result = match &content {
+                    Value::String(s) => Value::String(s.clone()),
+                    other => match content_blocks(other) {
+                        blocks if blocks.is_empty() => Value::String(String::new()),
+                        blocks => Value::Array(blocks),
+                    },
+                };
                 let mut block = json!({
                     "type": "tool_result",
                     "tool_use_id": tool_id(message.get("tool_call_id").unwrap_or(&Value::Null)),
-                    "content": match &content {
-                        Value::String(s) => Value::String(s.clone()),
-                        other => Value::Array(content_blocks(other)),
-                    },
+                    "content": result,
                 });
                 if let Some(m) = marker {
                     block["cache_control"] = m.clone();
@@ -710,6 +716,40 @@ mod tests {
         );
         assert_eq!(messages[1]["content"], blocks);
         assert_eq!(messages[2]["content"][0]["text"], EMPTY_PLACEHOLDER);
+    }
+
+    #[test]
+    fn tool_results_with_pictures_hold_text_and_image_blocks() {
+        let picture = json!({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUFB"}});
+        let mut tool = Message::tool_result("call_1", "screenshot", "shot taken");
+        tool.parts = Some(vec![json!({"type": "text", "text": "shot taken"}), picture.clone()]);
+        let mut bare = Message::tool_result("call.2", "screenshot", "");
+        bare.parts = Some(vec![json!({"type": "text", "text": ""}), picture]);
+        let mut empty = Message::tool_result("call_3", "screenshot", "");
+        empty.parts = Some(vec![json!({"type": "text", "text": ""})]);
+        let mut second = call();
+        second["id"] = json!("call.2");
+        let mut internal =
+            vec![json!({"role": "assistant", "content": null, "tool_calls": [call(), second]})];
+        internal.extend(crate::wire::internal_messages(&[tool, bare, empty, Message::user("and now?")]));
+        let (_, messages) = convert_messages(&internal);
+        let roles: Vec<&str> = messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "user"]);
+        let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "QUFB"}});
+        let blocks = messages[2]["content"].as_array().unwrap();
+        assert_eq!(
+            blocks[0],
+            json!({"type": "tool_result", "tool_use_id": "call_1",
+                   "content": [{"type": "text", "text": "shot taken"}, image.clone()]})
+        );
+        // No empty text block: only the picture is left.
+        assert_eq!(blocks[1]["tool_use_id"], "call_2");
+        assert_eq!(blocks[1]["content"], json!([image]));
+        // Nothing left at all: empty text, as an empty plain result is sent.
+        assert_eq!(blocks[2]["content"], "");
+        // The user's next message joins the same turn, after the results.
+        assert_eq!(blocks[3], json!({"type": "text", "text": "and now?"}));
+        assert_eq!(blocks.len(), 4);
     }
 
     #[test]

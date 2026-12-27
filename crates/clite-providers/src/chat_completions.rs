@@ -25,9 +25,79 @@ use crate::wire::{apply_cache_markers, chat_tools, internal_messages, new_call_i
 /// Where Gemini's per-call `extra_content` (thought signatures) is kept for the next request.
 pub const TOOL_EXTRA_KEY: &str = "chat_tool_extra";
 
-/// Messages as they go on the wire: internal keys dropped, cache markers made portable.
+/// Said in a tool message whose result was only pictures, which follow in a user message.
+const PICTURES_ONLY: &str = "(the result is the picture below)";
+
+/// A content part a `role: tool` message cannot carry: anything but text.
+fn is_picture(part: &Value) -> bool {
+    part.is_object() && part.get("type").and_then(Value::as_str) != Some("text")
+}
+
+/// The user message that carries the pictures of a run of tool results.
+fn pictures_message(names: &[String], pictures: Vec<Value>) -> Value {
+    let intro = match names {
+        [one] => format!("Pictures returned by the {one} tool call above:"),
+        _ => format!("Pictures returned by the tool calls above, in order: {}.", names.join(", ")),
+    };
+    let mut content = vec![json!({"type": "text", "text": intro})];
+    content.extend(pictures);
+    json!({"role": "user", "content": content})
+}
+
+/// Chat APIs take only text in a `role: tool` message. A tool result that carries pictures keeps
+/// its text there (the text parts joined with newlines), and its pictures go in one user message
+/// after the run of tool messages it belongs to, so every result still follows the call that
+/// asked for it. A cache marker on the last result of the run moves to that user message, so the
+/// breakpoint still ends the request. Tool messages without pictures are left as they are.
+fn move_tool_pictures(messages: Vec<Value>) -> Vec<Value> {
+    fn flush(out: &mut Vec<Value>, names: &mut Vec<String>, pictures: &mut Vec<Value>) {
+        if pictures.is_empty() {
+            return;
+        }
+        let mut message = pictures_message(names, std::mem::take(pictures));
+        names.clear();
+        if let Some(Value::Object(last)) = out.last_mut()
+            && let Some(marker) = last.remove("cache_control")
+        {
+            message["cache_control"] = marker;
+        }
+        out.push(message);
+    }
+    let mut out = Vec::with_capacity(messages.len());
+    let mut names: Vec<String> = Vec::new();
+    let mut pictures: Vec<Value> = Vec::new();
+    for mut message in messages {
+        let is_tool = message.get("role").and_then(Value::as_str) == Some("tool");
+        if !is_tool {
+            flush(&mut out, &mut names, &mut pictures);
+        }
+        if is_tool
+            && let Some(Value::Array(parts)) = message.get("content")
+            && parts.iter().any(is_picture)
+        {
+            let (picture_parts, text_parts): (Vec<Value>, Vec<Value>) =
+                parts.iter().cloned().partition(is_picture);
+            let text = text_parts
+                .iter()
+                .filter_map(|p| p.as_str().or_else(|| p.get("text").and_then(Value::as_str)))
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            message["content"] = json!(if text.is_empty() { PICTURES_ONLY.to_string() } else { text });
+            let name = message.get("name").and_then(Value::as_str).filter(|n| !n.is_empty());
+            names.push(name.unwrap_or("tool").to_string());
+            pictures.extend(picture_parts);
+        }
+        out.push(message);
+    }
+    flush(&mut out, &mut names, &mut pictures);
+    out
+}
+
+/// Messages as they go on the wire: internal keys dropped, cache markers made portable, and
+/// pictures in tool results moved to a user message.
 pub fn wire_messages(messages: Vec<Value>, send_tool_extra: bool) -> Vec<Value> {
-    messages
+    move_tool_pictures(messages)
         .into_iter()
         .map(|message| {
             let Value::Object(mut clean) = message else { return message };
@@ -631,6 +701,85 @@ mod tests {
         assert_eq!(wired[1]["content"], json!([{"type": "text", "text": "result", "cache_control": marker}]));
         assert!(wired.iter().all(|m| m.get("cache_control").is_none() && m.get("provider_data").is_none()));
         assert_eq!(wired[2]["content"], "");
+    }
+
+    fn picture(data: &str) -> Value {
+        json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{data}")}})
+    }
+
+    fn tool_with_pictures(id: &str, name: &str, text: &str, data: &[&str]) -> clite_core::Message {
+        let mut m = clite_core::Message::tool_result(id, name, text);
+        let mut parts = vec![json!({"type": "text", "text": text})];
+        parts.extend(data.iter().map(|d| picture(d)));
+        m.parts = Some(parts);
+        m
+    }
+
+    #[test]
+    fn pictures_in_tool_results_move_to_one_user_message_after_the_run() {
+        let mut call = clite_core::Message::assistant("");
+        call.content = None;
+        call.tool_calls = ["c1", "c2", "c3"]
+            .iter()
+            .map(|id| ToolCall { id: (*id).into(), name: "t".into(), arguments: "{}".into(), cut_off: false })
+            .collect();
+        let messages = vec![
+            clite_core::Message::user("look"),
+            call,
+            tool_with_pictures("c1", "screenshot", "shot taken", &["QUFB"]),
+            clite_core::Message::tool_result("c2", "terminal", "ok"),
+            tool_with_pictures("c3", "vision", "", &["QkJC", "Q0ND"]),
+            clite_core::Message::user("and now?"),
+        ];
+        let wired = wire_messages(internal_messages(&messages), false);
+        let roles: Vec<&str> = wired.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "tool", "tool", "user", "user"]);
+        assert_eq!(wired[2]["content"], "shot taken");
+        assert_eq!(wired[2]["name"], "screenshot");
+        assert_eq!(
+            wired[3],
+            json!({"role": "tool", "content": "ok", "tool_call_id": "c2", "name": "terminal"})
+        );
+        assert_eq!(wired[4]["content"], PICTURES_ONLY);
+        assert_eq!(
+            wired[5]["content"],
+            json!([
+                {"type": "text", "text": "Pictures returned by the tool calls above, in order: screenshot, vision."},
+                picture("QUFB"),
+                picture("QkJC"),
+                picture("Q0ND"),
+            ])
+        );
+        assert_eq!(wired[6]["content"], "and now?");
+    }
+
+    #[test]
+    fn a_picture_message_ends_the_request_and_takes_its_cache_marker() {
+        let mut call = clite_core::Message::assistant("");
+        call.content = None;
+        call.tool_calls = vec![ToolCall {
+            id: "c1".into(),
+            name: "screenshot".into(),
+            arguments: "{}".into(),
+            cut_off: false,
+        }];
+        let mut parts =
+            vec![json!({"type": "text", "text": "line one"}), json!({"type": "text", "text": "line two"})];
+        parts.push(picture("QUFB"));
+        let mut tool = clite_core::Message::tool_result("c1", "screenshot", "line one\nline two");
+        tool.parts = Some(parts);
+        let mut internal = internal_messages(&[clite_core::Message::user("look"), call, tool]);
+        apply_cache_markers(&mut internal, "5m");
+        let wired = wire_messages(internal, false);
+        let marker = json!({"type": "ephemeral"});
+        assert_eq!(wired.len(), 4);
+        assert_eq!(wired[2]["content"], "line one\nline two");
+        assert!(wired[2].get("cache_control").is_none());
+        assert_eq!(wired[3]["content"][0]["text"], "Pictures returned by the screenshot tool call above:");
+        assert_eq!(wired[3]["content"][1]["cache_control"], marker);
+        assert_eq!(wired[3]["content"][1]["image_url"]["url"], "data:image/png;base64,QUFB");
+        // The breakpoint before the assistant message is where it was.
+        assert_eq!(wired[0]["content"][0]["cache_control"], marker);
     }
 
     #[test]

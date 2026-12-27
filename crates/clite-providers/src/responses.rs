@@ -87,8 +87,21 @@ pub fn convert_messages(messages: &[Value]) -> Vec<Value> {
             continue;
         }
         if role == "tool" {
+            // A result with pictures is a list of `input_text` and `input_image` items; empty
+            // text items are left out, and a list with nothing left is empty text.
             let output = match message.get("content") {
-                Some(Value::Array(parts)) if !parts.is_empty() => convert_content(&json!(parts), "user"),
+                Some(Value::Array(parts)) if !parts.is_empty() => {
+                    match convert_content(&json!(parts), "user") {
+                        Value::Array(items) => {
+                            let items: Vec<Value> = items
+                                .into_iter()
+                                .filter(|i| !(i["type"] == "input_text" && i["text"] == ""))
+                                .collect();
+                            if items.is_empty() { json!("") } else { Value::Array(items) }
+                        }
+                        other => other,
+                    }
+                }
                 Some(Value::String(s)) => json!(s),
                 _ => json!(""),
             };
@@ -562,6 +575,27 @@ mod tests {
         assert_eq!(items[7]["output"], "");
         assert_eq!(items[8]["content"], json!([{"type": "output_text", "text": "ok", "annotations": []}]));
         assert_eq!(items.len(), 9);
+    }
+
+    #[test]
+    fn tool_results_with_pictures_become_text_and_image_items() {
+        let picture = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,QUFB"}});
+        let mut tool = Message::tool_result("call_1", "screenshot", "shot taken");
+        tool.parts = Some(vec![json!({"type": "text", "text": "shot taken"}), picture.clone()]);
+        let mut bare = Message::tool_result("call_2", "screenshot", "");
+        bare.parts = Some(vec![json!({"type": "text", "text": ""}), picture]);
+        let mut empty = Message::tool_result("call_3", "screenshot", "");
+        empty.parts = Some(vec![json!({"type": "text", "text": ""})]);
+        let items = convert_messages(&crate::wire::internal_messages(&[tool, bare, empty]));
+        let image = json!({"type": "input_image", "image_url": "data:image/png;base64,QUFB"});
+        assert_eq!(
+            items[0],
+            json!({"type": "function_call_output", "call_id": "call_1",
+                   "output": [{"type": "input_text", "text": "shot taken"}, image.clone()]})
+        );
+        assert_eq!(items[1]["output"], json!([image]));
+        assert_eq!(items[2]["output"], "");
+        assert_eq!(items.len(), 3);
     }
 
     #[test]

@@ -167,6 +167,36 @@ fn scalar_text(value: &Value) -> Option<String> {
     }
 }
 
+/// A tool call's result as its message. Pictures the call attached
+/// ([`clite_core::ToolContext::attach_image`]) go in `parts` after the text, so a provider
+/// that takes parts on a tool message sends both; `content` keeps the text either way. With
+/// no pictures it is the plain text message it always was.
+pub fn tool_message(call_id: String, name: String, text: String, images: Vec<Value>) -> Message {
+    let mut message = Message::tool_result(call_id, name, text);
+    if !images.is_empty() {
+        let mut parts = vec![json!({"type": "text", "text": message.text()})];
+        parts.extend(images);
+        message.parts = Some(parts);
+    }
+    message
+}
+
+/// Give a tool message new text: `content`, and the text part that carries the same words
+/// when the message has pictures, so the two never tell the model different things.
+pub fn set_tool_text(message: &mut Message, text: String) {
+    let old = message.content.take().unwrap_or_default();
+    if let Some(parts) = message.parts.as_mut() {
+        for part in parts.iter_mut() {
+            if part.get("type").and_then(Value::as_str) == Some("text")
+                && part.get("text").and_then(Value::as_str) == Some(old.as_str())
+            {
+                part["text"] = Value::String(text.clone());
+            }
+        }
+    }
+    message.content = Some(text);
+}
+
 /// A tool's JSON-object result as the model reads it: `key: value` lines, then at most one
 /// multi-line block written out as is. Falls back to the JSON when that is not shorter.
 pub fn compact_tool_result(text: &str) -> String {

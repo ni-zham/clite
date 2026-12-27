@@ -189,7 +189,19 @@ pub fn prune_images(messages: &[Message], keep_last: usize) -> (Vec<Message>, us
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            if i < cutoff && has_image(m) {
+            if i < cutoff && has_image(m) && m.role == Role::Tool {
+                // A tool message goes back to plain text: `content` already holds its words,
+                // and some providers take parts on a tool message only for pictures.
+                let mut m = m.clone();
+                let parts = m.parts.take().unwrap_or_default();
+                let count = parts
+                    .iter()
+                    .filter(|p| p.get("type").and_then(Value::as_str) == Some("image_url"))
+                    .count();
+                dropped += count;
+                m.content = Some(crate::messages::append_text(m.text(), DROPPED_IMAGE_MARKER));
+                m
+            } else if i < cutoff && has_image(m) {
                 let mut m = m.clone();
                 let parts = m.parts.take().unwrap_or_default();
                 let new_parts: Vec<Value> = parts
@@ -224,7 +236,7 @@ pub fn prune_tool_outputs(messages: &[Message], keep_last: usize) -> (Vec<Messag
             if i < cutoff && m.role == Role::Tool && m.text().len() > PRUNE_MIN_CHARS {
                 saved += m.text().len() - PRUNED_MARKER.len();
                 let mut m = m.clone();
-                m.content = Some(PRUNED_MARKER.to_string());
+                crate::messages::set_tool_text(&mut m, PRUNED_MARKER.to_string());
                 m
             } else {
                 m.clone()

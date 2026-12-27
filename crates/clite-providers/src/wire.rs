@@ -333,6 +333,27 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_result_with_pictures_keeps_its_parts_and_takes_markers_whole() {
+        let mut t = Message::tool_result("c1", "screenshot", "shot");
+        t.parts = Some(vec![
+            json!({"type": "text", "text": "shot"}),
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}),
+        ]);
+        let mut ms = vec![internal_message(&Message::user("look")), internal_message(&t)];
+        assert_eq!(ms[1]["content"][0], json!({"type": "text", "text": "shot"}));
+        assert_eq!(ms[1]["content"][1]["type"], "image_url");
+        assert_eq!(
+            (ms[1]["tool_call_id"].as_str(), ms[1]["name"].as_str()),
+            (Some("c1"), Some("screenshot"))
+        );
+        assert_eq!(text_of(&ms[1]["content"]), "shot ");
+        apply_cache_markers(&mut ms, "5m");
+        // A tool message's marker stays on the message; each transport places it.
+        assert_eq!(ms[1]["cache_control"], json!({"type": "ephemeral"}));
+        assert!(ms[1]["content"].as_array().unwrap().iter().all(|p| p.get("cache_control").is_none()));
+    }
+
+    #[test]
     fn python_json_text() {
         let v: Value =
             serde_json::from_str(r#"{"command": "ls -la", "n": [1, 2.5, true, null], "u": "é😀\n"}"#)
