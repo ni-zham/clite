@@ -240,7 +240,7 @@ Ini bukan pilihan C-lite, tapi cara RelayDesk bekerja hari ini (preview 3):
   menolaknya dengan pesan jelas, bukan mencoba.
 - **Butuh sesi desktop.** Connector berjalan sebagai user desktop yang sedang login, bukan
   service. Host tanpa desktop (misalnya server Debian tanpa GUI) tidak bisa dikendalikan layarnya;
-  untuk host seperti itu cukup `hosts` + tool `terminal` lewat SSH yang sudah ada di C-lite.
+  untuk host seperti itu lihat [Host tanpa desktop](#host-tanpa-desktop).
 - **Mulai dalam keadaan Pause.** Resume dilakukan dari window lokal atau menu terminal di PC itu.
   Di GNOME Wayland, dialog persetujuan portal juga harus diklik orang di depan PC. Jadi pemasangan
   dari jauh bisa sampai "terpasang, sudah pairing, autostart menyala", tapi **langkah terakhir
@@ -254,6 +254,30 @@ Ini bukan pilihan C-lite, tapi cara RelayDesk bekerja hari ini (preview 3):
 | --- | --- | --- |
 | Host C-lite sendiri | Tool `computer` bawaan C-lite (`tools.computer.enabled: true`, butuh build dengan feature `computer`). Bila binary yang terpasang tidak punya feature itu, C-lite mengatakannya, tidak membangun ulang diam-diam | Opsional. Berguna bila tool `computer` tidak mendukung layar itu (GNOME Wayland, yang hanya bisa lewat portal) atau bila agen lain juga perlu menjangkau host ini |
 | Host lain | Connector RelayDesk itulah computer use di host itu. C-lite sendiri tidak dipasang di sana | Connector dipasang lewat SSH (Linux) atau lewat SSH/WinRM (Windows) |
+| Host tanpa desktop | Tidak ada; tidak perlu | Tidak dipasang. Kendali lewat shell saja, lihat di bawah |
+
+### Host tanpa desktop
+
+Disetujui Bos (27 Des): host tanpa desktop (server, VM, VPS) dikendalikan lewat command line
+saja, **tanpa RelayDesk dan tanpa kendali layar**.
+
+- **Cara masuk:** SSH untuk Linux; OpenSSH Server atau WinRM untuk Windows (WinRM belum ada di
+  C-lite, lihat pertanyaan terbuka 9).
+- **Alat yang dipakai sudah ada di C-lite:** inventaris `hosts` (nama, alamat, user, path kunci,
+  tanpa rahasia) dan argumen `host` di tool `terminal`, yang menjalankan perintah lewat satu
+  koneksi SSH bersama. Baca dan tulis file di host itu lewat koneksi yang sama. Tool file bawaan
+  belum punya argumen `host`; menambahkannya adalah perluasan kecil bila nanti terasa perlu.
+- **Cakupannya** hampir semua kerja server: deploy, service (`systemctl`), config, log, paket,
+  container.
+- **Izin sama:** gerbang tool `terminal` tetap berlaku di host itu. Perintah yang merusak data,
+  root (`sudo`), dan menimpa file selalu ditanya; pengaturan C-lite sendiri selalu ditanya, juga
+  di mode auto. Tidak ada "takeover" di sini, jadi tidak ada persetujuan takeover.
+- **Kredensial** mengikuti bagian [Kredensial](#kredensial) di bawah: kunci SSH lewat path,
+  password hanya lewat kolom rahasia dan tidak disimpan sebagai teks biasa.
+- **`relaydesk_install` ke host seperti ini** tidak memasang apa-apa. C-lite mendeteksi tidak ada
+  sesi desktop, mengatakannya, dan menawarkan mendaftarkan host itu ke `hosts` saja.
+- **Nanti, kalau benar butuh GUI di server:** jalur berat berupa layar virtual (Xvfb) dan VNC,
+  lalu connector RelayDesk atau tool `computer` di layar virtual itu. Tidak dirancang sekarang.
 
 ### Alur `relaydesk_install`
 
