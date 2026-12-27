@@ -137,6 +137,46 @@ impl Remote {
         }
     }
 
+    /// Run a script written for this machine's own shell, `input` reaching it unseen by the
+    /// command line: on a POSIX machine the script runs in `sh` with `input` on its stdin; on a
+    /// Windows machine the script is PowerShell (whatever the host's `shell`), with `input` in
+    /// `$global:CliteData` as base64, and its exit code is `$global:CliteExit`. For programs
+    /// that provision the machine (the RelayDesk installer), not for the model's commands, which
+    /// go through [`Remote::execute`] and the gate.
+    pub async fn run_script(
+        &self,
+        script: &str,
+        input: Option<&str>,
+        timeout: u64,
+        max_output_chars: usize,
+        cancel: &CancellationToken,
+    ) -> ExecResult {
+        match self {
+            Remote::Ssh(s) => {
+                s.execute(script, None, timeout, input.map(str::to_string), max_output_chars, cancel).await
+            }
+            Remote::Windows(w) => {
+                w.execute_powershell(script, input.map(str::as_bytes), timeout, max_output_chars, cancel)
+                    .await
+            }
+            Remote::Docker(_) => client::result("a container is not a machine to provision", 126),
+        }
+    }
+
+    /// Put `bytes` at `path` (absolute, on that machine) through a temporary file beside it,
+    /// so a transfer cut off on the way never leaves half a file. Missing folders are made.
+    pub async fn upload(&self, path: &str, bytes: Vec<u8>) -> Result<(), String> {
+        let me = self.clone();
+        let path = std::path::PathBuf::from(path);
+        let wrote = tokio::task::spawn_blocking(move || match &me {
+            Remote::Ssh(s) => crate::edits::Files::write(s, &path, &bytes),
+            Remote::Windows(w) => crate::edits::Files::write(w, &path, &bytes),
+            Remote::Docker(_) => Err("a container is not a machine to provision".to_string()),
+        })
+        .await;
+        wrote.map_err(|e| format!("the upload stopped: {e}"))?
+    }
+
     /// Release the container or the connection (blocking).
     pub fn cleanup(&self) {
         match self {

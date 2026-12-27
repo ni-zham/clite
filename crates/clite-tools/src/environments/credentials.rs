@@ -315,6 +315,9 @@ fn cache_key(host: &str, user: &str, source: Source) -> CacheKey {
 /// Blocking for `Keyring`; async code calls it inside `spawn_blocking`.
 pub fn lookup(host: &str, user: &str, source: Source, env_name: &str) -> Result<Secret, String> {
     check_names(host, user)?;
+    if let Some(held) = lock(held()).get(&(host.to_string(), user.to_string())) {
+        return Ok(held.clone());
+    }
     match source {
         Source::Env => lookup_env(host, env_name),
         Source::Keyring => lookup_keyring(host, user, env_name),
@@ -391,12 +394,38 @@ fn keyring_failure(host: &str, action: &str, err: &KeyringError, env_hint: &str)
     text
 }
 
+/// Passwords typed for this process only (a hidden prompt, never stored): (host, user).
+fn held() -> &'static Mutex<HashMap<(String, String), Secret>> {
+    static HELD: OnceLock<Mutex<HashMap<(String, String), Secret>>> = OnceLock::new();
+    HELD.get_or_init(Mutex::default)
+}
+
+/// Hold a password the user typed (a hidden prompt) for this process only: [`lookup`] answers
+/// with it before the environment or the keyring, and [`forget`] drops it. Nothing is written
+/// anywhere, and the value is registered with the redactor.
+pub fn hold_for_session(host: &str, user: &str, password: Secret) -> Result<(), String> {
+    check_names(host, user)?;
+    if password.is_empty() {
+        return Err(format!("host `{host}`: the password is empty"));
+    }
+    crate::gate::register_credential_value(password.expose());
+    lock(held()).insert((host.to_string(), user.to_string()), password);
+    Ok(())
+}
+
 /// Forget cached passwords: all of them, or only those of one host.
 pub fn forget(host: Option<&str>) {
     let mut cache = lock(cache());
+    let mut held = lock(held());
     match host {
-        None => cache.clear(),
-        Some(host) => cache.retain(|(cached_host, _, _), _| cached_host != host),
+        None => {
+            cache.clear();
+            held.clear();
+        }
+        Some(host) => {
+            cache.retain(|(cached_host, _, _), _| cached_host != host);
+            held.retain(|(held_host, _), _| held_host != host);
+        }
     }
 }
 

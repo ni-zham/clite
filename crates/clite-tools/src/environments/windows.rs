@@ -399,10 +399,23 @@ impl WindowsEnvironment {
     ) -> ExecResult {
         let dir = workdir.map(|w| self.resolve_path(w)).unwrap_or_else(|| self.cwd.clone());
         let script = command_script(command, &dir, self.shell);
+        self.execute_powershell(&script, None, timeout, max_output_chars, cancel).await
+    }
+
+    /// Run a PowerShell script as it is (not in the host's `shell`), with `data` as base64 in
+    /// `$global:CliteData`: output merged and capped like [`WindowsEnvironment::execute`].
+    pub async fn execute_powershell(
+        &self,
+        script: &str,
+        data: Option<&[u8]>,
+        timeout: u64,
+        max_output_chars: usize,
+        cancel: &CancellationToken,
+    ) -> ExecResult {
         let ran = self
             .run_script(
-                &script,
-                None,
+                script,
+                data,
                 Duration::from_secs(timeout),
                 max_output_chars.saturating_mul(4),
                 cancel,

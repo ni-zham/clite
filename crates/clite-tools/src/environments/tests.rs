@@ -1284,3 +1284,49 @@ async fn file_changes_on_a_named_host_are_checkpointed_and_rolled_back() {
     assert!(!remote.join("made.txt").exists());
     assert!(checkpoints::list(&c.paths, "s1").is_empty());
 }
+
+// ── provisioning: a script with a secret on stdin, and an upload ─────────────────────────
+
+#[tokio::test]
+async fn a_provisioning_script_gets_its_input_on_stdin_and_an_upload_lands_whole() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = Fake::ssh();
+    let c = ctx(d.path(), &format!("{HOSTS}terminal: {{ssh: {{binary: {}}}}}", fake.path()));
+    let env = host_environment(&c, "vm-db").unwrap();
+    let cancel = clite_core::CancellationToken::new();
+    let ran = env
+        .run_script(
+            "IFS= read -r code; echo \"len ${#code}\"; exit 4",
+            Some("s3cr3t-code"),
+            30,
+            4096,
+            &cancel,
+        )
+        .await;
+    assert_eq!(ran.exit_code, 4, "{}", ran.output);
+    assert!(ran.output.contains("len 11"), "{}", ran.output);
+    // The secret is on no command line.
+    assert!(fake.calls().iter().flatten().all(|a| !a.contains("s3cr3t-code")));
+
+    let target = d.path().join("staged/relaydesk");
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
+    env.upload(&target.to_string_lossy(), bytes.clone()).await.unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), bytes);
+    cleanup_environment(&c.task_id);
+}
+
+#[test]
+fn a_password_held_for_the_session_answers_first_and_is_forgotten() {
+    let host = "held-test-host";
+    assert!(credentials::lookup(host, "bos", credentials::Source::Env, "CLITE_TEST_NO_SUCH_VAR").is_err());
+    credentials::hold_for_session(host, "bos", credentials::Secret::new("typed-pw".into())).unwrap();
+    let got = credentials::lookup(host, "bos", credentials::Source::Env, "CLITE_TEST_NO_SUCH_VAR").unwrap();
+    assert_eq!(got.expose(), "typed-pw");
+    assert!(
+        crate::gate::redact("pw typed-pw here").contains("pw ")
+            && !crate::gate::redact("typed-pw").contains("typed-pw")
+    );
+    credentials::forget(Some(host));
+    assert!(credentials::lookup(host, "bos", credentials::Source::Env, "CLITE_TEST_NO_SUCH_VAR").is_err());
+    assert!(credentials::hold_for_session(host, "bos", credentials::Secret::new(String::new())).is_err());
+}
