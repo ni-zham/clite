@@ -132,3 +132,34 @@ async fn run_check(paths: &Paths, config: &Config, host: &Host) -> clite_tools::
     let _ = tokio::task::spawn_blocking(move || environment.cleanup()).await;
     result
 }
+
+/// Before `relaydesk install` reaches a Windows machine over WinRM: when neither the
+/// environment nor the keyring has its password, ask for it without echo and hold it for this
+/// process only (never written anywhere). SSH uses keys, so nothing is asked for it.
+#[cfg(feature = "relaydesk")]
+pub fn ask_password_if_needed(
+    request: &clite_relaydesk::install::Request,
+    config: &Config,
+) -> Result<(), String> {
+    use std::io::IsTerminal;
+    let host: Host = clite_relaydesk::install::host_of(request, config)?;
+    if !host.is_winrm() {
+        return Ok(());
+    }
+    let source = credentials::Source::parse(&host.password_source)?;
+    if credentials::lookup(&host.name, &host.user, source, &host.password_env).is_ok() {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(format!(
+            "no password for {} on {}: export {} or store it with `clite-rust hosts login {}`",
+            host.user, host.name, host.password_env, host.name
+        ));
+    }
+    let password = credentials::prompt_hidden(&format!(
+        "Password for {} on {} (kept for this run only): ",
+        host.user, host.name
+    ))
+    .map_err(|e| format!("could not read the password: {e}"))?;
+    credentials::hold_for_session(&host.name, &host.user, password)
+}

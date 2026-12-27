@@ -1116,14 +1116,18 @@ dependencies = [
 name = "clite-relaydesk"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "clite-core",
  "clite-ext",
  "clite-tools",
  "once_cell",
  "reqwest",
  "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",

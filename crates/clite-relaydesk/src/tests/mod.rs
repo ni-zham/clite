@@ -19,7 +19,7 @@ use crate::gateway;
 use crate::tool::{CALL_TOOL, FILE_OVERWRITE_KEY, INPUT_KEY, ROOT_KEY, TAKEOVER_KEY, WINDOWS_EXEC_KEY};
 
 /// The connection is one per process, so the tests that use it take turns.
-static SERIAL: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+pub(crate) static SERIAL: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
 // ── an approver that answers from a script ───────────────────────────────────────────────
 
@@ -195,7 +195,8 @@ fn every_gateway_tool_has_a_tool_and_a_toolset() {
         assert!(names.contains(&format!("relaydesk_{remote}").as_str()), "{remote}");
     }
     assert!(names.contains(&CALL_TOOL));
-    assert_eq!(tools.len(), 17);
+    assert!(names.contains(&crate::install::TOOL_NAME));
+    assert_eq!(tools.len(), 18);
     assert!(tools.iter().all(|t| t.toolset() == "relaydesk"));
     // Off unless a gateway is set.
     assert!(tools.iter().all(|t| !t.is_available(&Config::default())));
@@ -213,7 +214,7 @@ fn the_toolset_is_off_unless_listed() {
     let config =
         Config::from_yaml("toolsets: [clite-cli, relaydesk]\nrelaydesk:\n  gateway: http://10.0.0.2:8787\n")
             .unwrap();
-    assert_eq!(clite_tools::enabled_tools(&config, &tools).len(), 17);
+    assert_eq!(clite_tools::enabled_tools(&config, &tools).len(), 18);
 }
 
 #[test]

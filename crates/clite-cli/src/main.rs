@@ -220,6 +220,47 @@ async fn relaydesk(paths: &Paths, config: &Config, action: Option<cli::Relaydesk
             println!("{report}");
             if ok { 0 } else { 1 }
         }
+        cli::RelaydeskAction::Install {
+            host,
+            address,
+            user,
+            port,
+            key,
+            transport,
+            os,
+            method,
+            no_start,
+            register_host,
+        } => {
+            let args = serde_json::json!({
+                "host": host, "address": address, "user": user, "port": port, "key": key,
+                "transport": transport, "os": os, "method": method, "start": !no_start,
+                "register_host": register_host,
+            });
+            let request = match clite_relaydesk::install::request_from_args(&args) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("clite-rust: {e}");
+                    return 2;
+                }
+            };
+            if !request.is_local()
+                && let Err(e) = hosts::ask_password_if_needed(&request, config)
+            {
+                eprintln!("clite-rust: {e}");
+                return 1;
+            }
+            let mut ctx =
+                clite_core::ToolContext::for_test(std::env::current_dir().unwrap_or_default(), paths.clone());
+            ctx.session_id = format!("relaydesk-install-{}", std::process::id());
+            ctx.task_id = ctx.session_id.clone();
+            ctx.config = std::sync::Arc::new(config.clone());
+            ctx.approver = std::sync::Arc::new(repl::StdinApprover::new());
+            ctx.mode = clite_core::PermissionMode::Normal;
+            let outcome = clite_relaydesk::install::install(request, &ctx).await;
+            println!("{}", clite_tools::gate::redact(&outcome.text()));
+            if outcome.installed { 0 } else { 1 }
+        }
         cli::RelaydeskAction::Devices => match clite_relaydesk::devices(paths, config).await {
             Ok(text) => {
                 println!("{text}");

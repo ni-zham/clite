@@ -58,6 +58,7 @@ pub fn tools(paths: &Paths) -> Vec<Arc<dyn Tool>> {
         })
         .collect();
     tools.push(Arc::new(RelayDeskTool { paths: paths.clone(), kind: Kind::Call, name: CALL_TOOL.into() }));
+    tools.push(Arc::new(crate::install::InstallTool));
     tools
 }
 

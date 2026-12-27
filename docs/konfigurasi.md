@@ -413,11 +413,19 @@ toolset `relaydesk` ada di `toolsets`. Panduan lengkap: [konektor-relaydesk.md](
 | `relaydesk.devices` | `[]` | Kosong: semua PC yang diizinkan gateway; atau daftar ID PC |
 | `relaydesk.timeout` | `60` | Detik per aksi (paling lama 300) |
 | `relaydesk.release_on_idle` | `true` | Lepas lease saat giliran selesai atau dibatalkan |
-| `relaydesk.allow_remote` | `false` | Sesi dari aplikasi chat boleh mengambil alih PC |
+| `relaydesk.allow_remote` | `false` | Sesi dari aplikasi chat boleh mengambil alih PC (atau memasang RelayDesk) |
+| `relaydesk.admin_token_env` | `RELAYDESK_ADMIN_TOKEN` | Variabel di `.env` yang memuat admin token gateway, untuk memasang PC baru |
+| `relaydesk.agent_id` | kosong | ID token agent yang dibuat `relaydesk install` (bukan rahasia); ditulis sendiri oleh C-lite |
+| `relaydesk.install.release` | `v0.1.0-preview.3` | Rilis RelayDesk yang dipasang (dipin) |
+| `relaydesk.install.source` | rilis GitHub RelayDesk | `https://` lain, atau folder di mesin ini yang berisi file rilis dan `SHA256SUMS` |
+| `relaydesk.install.tools` | semua kecuali `system_exec_root` | Tool yang boleh dipakai token agent baru; `*` untuk semua |
 
 Kunci izin baru: `relaydesk_takeover` (ditanya), `relaydesk_input`, `relaydesk_browser`,
 `relaydesk_file_write` (jalan tanpa ditanya dengan `approvals.ask: destructive`; bisa ditambahkan
 ke `approvals.also_ask`), dan `relaydesk_root`, `relaydesk_file_overwrite` (selalu ditanya).
+Saat memasang: `relaydesk_install` (rencana) dan `relaydesk_install_overwrite` selalu ditanya;
+apt sebagai root memakai `remote_root`, dan perubahan `.env`/`config.yaml` memakai
+`agent_settings_access`, keduanya juga selalu ditanya, termasuk di mode auto.
 
 ## Konektor antar-agen
 

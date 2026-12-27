@@ -321,6 +321,37 @@ pub enum RelaydeskAction {
     Doctor,
     /// List the PCs, without taking any over.
     Devices,
+    /// Install RelayDesk on this machine (`local`) or a machine of `hosts:`, pair it with the
+    /// gateway and give C-lite a token for it. Each step that changes something is asked first.
+    Install {
+        /// `local`, a name from `hosts:`, or the name for the machine `--address` describes.
+        host: String,
+        /// A machine not in `hosts:`: its address.
+        #[arg(long)]
+        address: Option<String>,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        port: Option<String>,
+        /// Path of the SSH key on this machine.
+        #[arg(long)]
+        key: Option<String>,
+        /// ssh (default) or winrm.
+        #[arg(long)]
+        transport: Option<String>,
+        /// posix (default) or windows.
+        #[arg(long)]
+        os: Option<String>,
+        /// Linux: auto (default), deb or portable.
+        #[arg(long, default_value = "auto")]
+        method: String,
+        /// Do not start the connector now, only at login.
+        #[arg(long)]
+        no_start: bool,
+        /// A machine with no desktop: add it to `hosts:` for shell control instead.
+        #[arg(long)]
+        register_host: bool,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]
