@@ -244,3 +244,21 @@ async fn optional_actions_can_be_asked_about_again() {
     assert!(!check_tool_action("x", "t", vec![danger("artex_retest")], false, &normal).await.approved);
     assert_eq!(fake.asked().len(), 2);
 }
+
+#[tokio::test]
+async fn auto_mode_reads_protected_paths_without_asking() {
+    let world = World::new();
+    let fake = Fake::answering(ApprovalChoice::Deny);
+    let reviewer = FakeReviewer::new(ReviewVerdict::Unsure);
+    let ctx = auto(&world, &fake, &reviewer);
+    for command in ["cat ~/.bashrc", "cat .git/config", "ls .git/hooks", "git log --oneline -5"] {
+        let decision = world.check(command, false, &ctx).await;
+        assert!(decision.approved, "{command}: {}", decision.reason);
+    }
+    assert!(reviewer.seen().is_empty() && fake.asked().is_empty());
+    // A change there is still reviewed, and asked about when the reviewer is unsure.
+    let decision = world.check("echo 'alias x=y' >> ~/.bashrc", false, &ctx).await;
+    assert!(!decision.approved);
+    assert_eq!(reviewer.seen().len(), 1);
+    assert_eq!(fake.asked().len(), 1);
+}

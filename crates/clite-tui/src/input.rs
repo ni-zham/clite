@@ -219,7 +219,13 @@ fn held_prefix(buf: &[u8], marker: &[u8]) -> usize {
 }
 
 fn key(code: KeyCode, mods: Mods) -> Step {
-    Step::Done(Some(InputEvent::Key(Key::new(code, mods))), 0)
+    Step::Done(Some(InputEvent::Key(Key::new(shift_tab(code, mods), mods))), 0)
+}
+
+/// Shift+Tab is Back-Tab however the terminal spells it: `CSI Z`, or Tab with Shift in the
+/// kitty protocol (`CSI 9;2u`) and xterm's modifyOtherKeys (`CSI 27;2;9~`).
+fn shift_tab(code: KeyCode, mods: Mods) -> KeyCode {
+    if code == KeyCode::Tab && mods.shift { KeyCode::BackTab } else { code }
 }
 
 fn with_len(step: Step, len: usize) -> Step {
@@ -487,6 +493,7 @@ pub fn from_crossterm(ev: crossterm::event::Event) -> Option<InputEvent> {
             let code = match k.code {
                 K::Char(c) => KeyCode::Char(c),
                 K::Enter => KeyCode::Enter,
+                K::Tab if k.modifiers.contains(KeyModifiers::SHIFT) => KeyCode::BackTab,
                 K::Tab => KeyCode::Tab,
                 K::BackTab => KeyCode::BackTab,
                 K::Backspace => KeyCode::Backspace,
@@ -602,6 +609,10 @@ mod tests {
         assert_eq!(keys(b"\x1b[H"), vec![k(KeyCode::Home, Mods::NONE)]);
         assert_eq!(keys(b"\x1b[4~"), vec![k(KeyCode::End, Mods::NONE)]);
         assert_eq!(keys(b"\x1b[Z"), vec![k(KeyCode::BackTab, Mods::NONE)]);
+        // Shift+Tab from terminals that report Tab with a modifier.
+        assert_eq!(keys(b"\x1b[9;2u"), vec![k(KeyCode::BackTab, Mods::SHIFT)]);
+        assert_eq!(keys(b"\x1b[27;2;9~"), vec![k(KeyCode::BackTab, Mods::SHIFT)]);
+        assert_eq!(keys(b"\x1b[9;1u"), vec![k(KeyCode::Tab, Mods::NONE)]);
     }
 
     #[test]

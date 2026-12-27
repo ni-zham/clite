@@ -339,9 +339,11 @@ async fn conclude(
     ctx: &ToolContext,
 ) -> GateDecision {
     if matches.is_empty() {
-        // Auto mode never waves a protected path through unreviewed.
+        // Auto mode never waves a change to a protected path through unreviewed. A command
+        // that only reads (`cat ~/.bashrc`, `git log`) changes nothing there and runs.
         if mode == PermissionMode::Auto
             && posix
+            && !(tool_name != "execute_code" && plan_allows_command(command))
             && let Some(reason) = command_touches_protected(command)
         {
             let matches = vec![DangerMatch { key: PROTECTED_KEY.into(), description: reason }];

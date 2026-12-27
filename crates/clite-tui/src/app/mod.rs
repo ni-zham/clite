@@ -679,6 +679,9 @@ impl App {
         let now = self.now;
         let Some(front) = self.dialogs.front_mut() else { return };
         match front {
+            // Shift+Tab switches the mode on a card too: the card waits for its answer, and
+            // the calls after it follow the new mode.
+            Dialog::Approval(_) if key.code == KeyCode::BackTab => fx.push(Effect::CycleMode),
             Dialog::Approval(card) => {
                 if let Some(choice) = card.key(key, now) {
                     let id = card.id;

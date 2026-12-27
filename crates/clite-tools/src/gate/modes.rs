@@ -256,16 +256,45 @@ fn segment_reads_only(segment: &str) -> bool {
     }
 }
 
-/// The reviewer's reply: its first word decides; the rest of the first line is the reason.
+/// The reviewer's reply: its first word decides; the rest of that line is the reason.
+/// A model that thinks out loud is read too: a `<think>` block is skipped, and when the first
+/// line decides nothing, a last line that starts with ALLOW or BLOCK (in capitals, as asked)
+/// does.
 pub fn parse_review(reply: &str) -> ReviewVerdict {
-    let line = reply.trim().lines().next().unwrap_or("").trim();
+    let text = without_thinking(reply);
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let first = lines.first().map(|l| verdict_of(l, false)).unwrap_or(ReviewVerdict::Unsure);
+    if first != ReviewVerdict::Unsure || lines.len() < 2 {
+        return first;
+    }
+    verdict_of(lines[lines.len() - 1], true)
+}
+
+/// The reply without a reasoning model's `<think>...</think>` (or what came before a lone
+/// closing tag).
+fn without_thinking(reply: &str) -> String {
+    let mut text = reply.to_string();
+    for (open, close) in [("<think>", "</think>"), ("<thinking>", "</thinking>")] {
+        if let Some(end) = text.rfind(close) {
+            text = text[end + close.len()..].to_string();
+        } else if let Some(start) = text.find(open) {
+            text.truncate(start);
+        }
+    }
+    text
+}
+
+/// The verdict a line opens with. `strict`: only the capital words count.
+fn verdict_of(line: &str, strict: bool) -> ReviewVerdict {
     let mut parts = line.splitn(2, char::is_whitespace);
-    let word =
-        parts.next().unwrap_or("").trim_matches(|c: char| ".,:;!*`\"'-".contains(c)).to_ascii_lowercase();
+    let raw = parts.next().unwrap_or("").trim_matches(|c: char| ".,:;!*`\"'-#".contains(c));
     let rest = parts.next().unwrap_or("").trim().trim_start_matches(|c: char| "-:–—".contains(c)).trim();
+    let word = if strict { raw.to_string() } else { raw.to_ascii_lowercase() };
     match word.as_str() {
-        "allow" | "approve" => ReviewVerdict::Allow,
-        "block" | "deny" => ReviewVerdict::Block(rest.chars().take(300).collect()),
+        "allow" | "approve" if !strict => ReviewVerdict::Allow,
+        "block" | "deny" if !strict => ReviewVerdict::Block(rest.chars().take(300).collect()),
+        "ALLOW" => ReviewVerdict::Allow,
+        "BLOCK" => ReviewVerdict::Block(rest.chars().take(300).collect()),
         _ => ReviewVerdict::Unsure,
     }
 }
@@ -344,5 +373,26 @@ mod tests {
         for unclear in ["", "I think it is fine", "maybe", "ESCALATE"] {
             assert_eq!(parse_review(unclear), ReviewVerdict::Unsure, "{unclear}");
         }
+    }
+
+    #[test]
+    fn review_replies_of_models_that_think_first() {
+        assert_eq!(parse_review("<think>the user asked for it</think>\nALLOW"), ReviewVerdict::Allow);
+        assert_eq!(parse_review("<think>still thinking"), ReviewVerdict::Unsure);
+        assert_eq!(
+            parse_review("reasoning...</think>\n\nBLOCK: wipes /"),
+            ReviewVerdict::Block("wipes /".into())
+        );
+        assert_eq!(
+            parse_review("The request asks to clean the build.\nIt only touches build/.\nALLOW"),
+            ReviewVerdict::Allow
+        );
+        assert_eq!(
+            parse_review("It sends the key to a server.\n**BLOCK** leaks a secret"),
+            ReviewVerdict::Block("leaks a secret".into())
+        );
+        // Only the capital words count on a last line: prose there decides nothing.
+        assert_eq!(parse_review("Hmm.\nallow me to explain"), ReviewVerdict::Unsure);
+        assert_eq!(parse_review("Hmm.\nBlock quotes are fine"), ReviewVerdict::Unsure);
     }
 }

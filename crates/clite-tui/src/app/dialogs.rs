@@ -72,7 +72,7 @@ impl ApprovalCard {
             return Some(ApprovalChoice::Deny);
         }
         match key.code {
-            KeyCode::Left | KeyCode::Up | KeyCode::BackTab => {
+            KeyCode::Left | KeyCode::Up => {
                 self.selected = if self.selected == 0 { last } else { self.selected - 1 };
                 return None;
             }

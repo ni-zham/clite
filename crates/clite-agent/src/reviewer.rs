@@ -43,6 +43,9 @@ Answer on one line: ALLOW, or BLOCK followed by a short reason.";
 
 /// How long the reviewer may take before the user is asked instead.
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(30);
+/// Room for the answer. A model that reasons first spends its tokens on that before it writes
+/// a word: with a few dozen it answered nothing, and every action came back to the user.
+const REVIEW_MAX_TOKENS: u64 = 1024;
 
 pub struct AgentReviewer {
     agent: Weak<Agent>,
@@ -121,7 +124,7 @@ impl ActionReviewer for AgentReviewer {
             messages: vec![Message::user(prompt)],
             tools: Vec::new(),
             params: RequestParams {
-                max_tokens: Some(80),
+                max_tokens: Some(REVIEW_MAX_TOKENS),
                 timeout_secs: REVIEW_TIMEOUT.as_secs_f64(),
                 ..Default::default()
             },
