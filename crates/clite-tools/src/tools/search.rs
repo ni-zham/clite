@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use clite_core::{CancellationToken, Tool, ToolContext};
+use clite_core::{CancellationToken, Config, Tool, ToolContext};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
@@ -82,6 +82,9 @@ impl Tool for SearchFilesTool {
             "required": ["pattern"],
         })
     }
+    fn parameters_for(&self, config: &Config) -> Value {
+        crate::tools::file::with_host(self.parameters(), config, "Search")
+    }
     fn read_only(&self) -> bool {
         true
     }
@@ -91,7 +94,7 @@ impl Tool for SearchFilesTool {
             _ => return error("pattern is required"),
         };
         let target = arg_nonempty(&args, "target").unwrap_or_else(|| "content".into());
-        match crate::tools::remote_files::ssh_files(ctx) {
+        match crate::tools::remote_files::files_for(ctx, &args) {
             Err(message) => return error(message),
             Ok(Some(environment)) => {
                 return crate::tools::remote_files::search(&environment, &args, &pattern, &target, ctx).await;

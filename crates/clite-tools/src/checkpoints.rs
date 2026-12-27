@@ -10,7 +10,9 @@
 //! With the SSH backend the file tools work on the remote host, so the previous bytes are read
 //! over the same connection and the change remembers the host (`remote`); `/rollback` puts the
 //! file back over a fresh connection to that host, built from the current config (a host no
-//! longer configured is reported as skipped). Docker bind-mounts the working directory, so its
+//! longer configured is reported as skipped). A file changed on a Windows machine of the
+//! `hosts` inventory remembers the machine's name (`backend: windows`) and goes back over a
+//! fresh WinRM or SSH connection to it. Docker bind-mounts the working directory, so its
 //! edits are local files and need nothing extra.
 //!
 //! Only files changed through the file tools are recorded. A `terminal` command writes through
@@ -28,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::edits::{Files, Here, too_large};
-use crate::environments::SshEnvironment;
+use crate::environments::{Remote, SshEnvironment};
 
 /// The `SessionState` key the agent sets at the start of every user turn:
 /// `{"session": <root session id>, "turn": <n>}`.
@@ -77,9 +79,10 @@ impl Change {
 /// options come from the config at rollback time.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RemoteRef {
-    /// The backend, `ssh`.
+    /// The backend, `ssh` or `windows`.
     pub backend: String,
-    /// `user@host` or an alias, as `terminal.ssh.host` names it.
+    /// `ssh`: `user@host` or an alias, as `terminal.ssh.host` names it; `windows`: the
+    /// machine's name in the `hosts` inventory.
     pub host: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub port: String,
@@ -88,6 +91,10 @@ pub struct RemoteRef {
 impl RemoteRef {
     pub fn ssh(env: &SshEnvironment) -> RemoteRef {
         RemoteRef { backend: "ssh".into(), host: env.settings.host.clone(), port: env.settings.port.clone() }
+    }
+
+    pub fn windows(env: &crate::environments::windows::WindowsEnvironment) -> RemoteRef {
+        RemoteRef { backend: "windows".into(), host: env.name.clone(), port: String::new() }
     }
 }
 
@@ -358,29 +365,37 @@ pub fn rollback(paths: &Paths, session: &str, turns: usize, config: &Config) -> 
 struct Hosts<'a> {
     config: &'a Config,
     home: &'a Path,
-    open: Vec<(RemoteRef, Result<SshEnvironment, String>)>,
+    open: Vec<(RemoteRef, Result<Remote, String>)>,
 }
 
 impl Hosts<'_> {
-    fn get(&mut self, remote: &RemoteRef) -> Result<&SshEnvironment, String> {
+    fn get(&mut self, remote: &RemoteRef) -> Result<&dyn Files, String> {
         if !self.open.iter().any(|(r, _)| r == remote) {
-            let env = if remote.backend != "ssh" {
-                Err(format!("unknown backend {}", remote.backend))
-            } else {
-                match crate::environments::ssh_for_checkpoint(
+            let env = match remote.backend.as_str() {
+                "ssh" => match crate::environments::ssh_for_checkpoint(
                     self.config,
                     &remote.host,
                     &remote.port,
                     self.home,
                 ) {
                     None => Err(format!("the SSH host {} is no longer configured", remote.host)),
-                    Some(env) => env.start(&CancellationToken::new()).map(|()| env),
+                    Some(env) => env.start(&CancellationToken::new()).map(|()| Remote::Ssh(env)),
+                },
+                "windows" => {
+                    crate::environments::windows_for_checkpoint(self.config, &remote.host, self.home)
+                        .map(Remote::Windows)
                 }
+                other => Err(format!("unknown backend {other}")),
             };
             self.open.push((remote.clone(), env));
         }
         let (_, env) = self.open.iter().find(|(r, _)| r == remote).expect("just added");
-        env.as_ref().map_err(|e| e.clone())
+        match env {
+            Ok(Remote::Ssh(ssh)) => Ok(ssh),
+            Ok(Remote::Windows(windows)) => Ok(windows),
+            Ok(other) => Err(format!("unknown backend {}", other.name())),
+            Err(e) => Err(e.clone()),
+        }
     }
 
     fn close(self) {

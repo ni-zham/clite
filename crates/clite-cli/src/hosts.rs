@@ -2,9 +2,8 @@
 //! `cli/subcommands/hosts.py`; see `clite_tools::environments::hosts`).
 
 use clite_core::{CancellationToken, Config, Paths};
-use clite_tools::environments::SshEnvironment;
 use clite_tools::environments::hosts::{self, Host};
-use clite_tools::environments::ssh::SshSettings;
+use clite_tools::environments::{connect, credentials};
 
 use crate::cli::HostsAction;
 
@@ -12,6 +11,64 @@ pub async fn command(paths: &Paths, config: &Config, action: Option<HostsAction>
     match action.unwrap_or(HostsAction::List) {
         HostsAction::List => list(config),
         HostsAction::Check { names } => check(paths, config, names).await,
+        HostsAction::Login { name } => login(config, &name).await,
+        HostsAction::Logout { name } => logout(config, &name).await,
+    }
+}
+
+/// `hosts login <name>`: the password, typed without echo, into the OS keyring.
+async fn login(config: &Config, name: &str) -> i32 {
+    let Some(host) = hosts::find(config, name) else {
+        eprintln!("unknown host {name} (not in hosts:)");
+        return 1;
+    };
+    if host.user.trim().is_empty() {
+        eprintln!("hosts.{name} has no user; add one (DOMAIN\\user, user@domain or user) first");
+        return 1;
+    }
+    let prompt = format!("Password for {} on {name}: ", host.user);
+    let (name, user) = (host.name.clone(), host.user.clone());
+    let stored = tokio::task::spawn_blocking(move || {
+        let password =
+            credentials::prompt_hidden(&prompt).map_err(|e| format!("could not read the password: {e}"))?;
+        credentials::store(&name, &user, &password)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match stored {
+        Ok(()) => {
+            println!("Stored in the OS keyring as {}.", credentials::keyring_account(&host.name, &host.user));
+            if host.password_source != "keyring" {
+                println!("Set `password_source: keyring` under hosts.{} to use it.", host.name);
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// `hosts logout <name>`: forget the keyring entry.
+async fn logout(config: &Config, name: &str) -> i32 {
+    let Some(host) = hosts::find(config, name) else {
+        eprintln!("unknown host {name} (not in hosts:)");
+        return 1;
+    };
+    let (name, user) = (host.name.clone(), host.user.clone());
+    match tokio::task::spawn_blocking(move || credentials::delete(&name, &user))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        Ok(()) => {
+            println!("Removed {} from the OS keyring.", credentials::keyring_account(&host.name, &host.user));
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
     }
 }
 
@@ -52,10 +109,26 @@ async fn check(paths: &Paths, config: &Config, names: Vec<String>) -> i32 {
 }
 
 async fn run_check(paths: &Paths, config: &Config, host: &Host) -> clite_tools::env::ExecResult {
-    let (settings, cwd): (SshSettings, String) = SshSettings::for_host(host, config);
-    let environment = SshEnvironment::new(settings, &cwd, 30, &paths.home);
-    let result =
-        environment.execute("hostname && uptime", None, 30, None, 50_000, &CancellationToken::new()).await;
+    let environment = match connect(host, config, &paths.home) {
+        Ok(environment) => environment,
+        Err(output) => {
+            return clite_tools::env::ExecResult {
+                output,
+                exit_code: 1,
+                timed_out: false,
+                interrupted: false,
+                truncated: false,
+            };
+        }
+    };
+    let command = if host.is_windows() && host.shell == "cmd" {
+        "hostname & ver"
+    } else if host.is_windows() {
+        "hostname; (Get-CimInstance Win32_OperatingSystem).Caption"
+    } else {
+        "hostname && uptime"
+    };
+    let result = environment.execute(command, None, 30, None, 50_000, &CancellationToken::new()).await;
     let _ = tokio::task::spawn_blocking(move || environment.cleanup()).await;
     result
 }

@@ -33,6 +33,17 @@ pub(crate) trait GateHooks: Send + Sync {
     ) -> GateDecision {
         gate::check_tool_action(action, tool_name, matches, strict, ctx).await
     }
+    /// A command for another machine (a `hosts` machine or the SSH backend). The real gate by
+    /// default; the test gate reads a POSIX one like [`GateHooks::check_command`].
+    async fn check_remote_command(
+        &self,
+        command: &str,
+        cwd: &str,
+        shell: gate::RemoteShell,
+        ctx: &ToolContext,
+    ) -> GateDecision {
+        gate::check_remote_command(command, cwd, shell, ctx).await
+    }
     /// Input to the screen (the `computer` tool). The real gate in tests too, for the same
     /// reason.
     async fn check_input(
@@ -109,6 +120,15 @@ pub(crate) async fn check_command(
 
 pub(crate) async fn check_file_write(path: &Path, ctx: &ToolContext) -> GateDecision {
     hooks().check_file_write(path, ctx).await
+}
+
+pub(crate) async fn check_remote_command(
+    command: &str,
+    cwd: &str,
+    shell: gate::RemoteShell,
+    ctx: &ToolContext,
+) -> GateDecision {
+    hooks().check_remote_command(command, cwd, shell, ctx).await
 }
 
 pub(crate) fn check_file_read(path: &Path, ctx: &ToolContext) -> Result<(), String> {
@@ -199,6 +219,18 @@ pub(crate) mod test_gate {
         }
         fn check_file_read(&self, path: &Path, _ctx: &ToolContext) -> Result<(), String> {
             if path.to_string_lossy().contains(".denied") { Err("a protected file".into()) } else { Ok(()) }
+        }
+        async fn check_remote_command(
+            &self,
+            command: &str,
+            cwd: &str,
+            shell: gate::RemoteShell,
+            ctx: &ToolContext,
+        ) -> GateDecision {
+            match shell {
+                gate::RemoteShell::Posix => self.check_command(command, Path::new(cwd), false, ctx).await,
+                _ => gate::check_remote_command(command, cwd, shell, ctx).await,
+            }
         }
         fn redact(&self, text: &str) -> String {
             text.replace("SECRETVALUE", "[REDACTED]")

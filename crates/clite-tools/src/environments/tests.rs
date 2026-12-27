@@ -941,3 +941,346 @@ async fn ssh_background_uses_its_own_connection() {
     );
     cleanup_environment(&c.task_id);
 }
+
+// ── file tools on a named host ───────────────────────────────────────────────────────────
+
+/// A user who gives the same answer to every approval card, and remembers each card.
+struct User {
+    answer: clite_core::ApprovalChoice,
+    asked: std::sync::Mutex<Vec<clite_core::ApprovalRequest>>,
+}
+
+#[async_trait::async_trait]
+impl clite_core::Approver for User {
+    async fn approve(&self, request: clite_core::ApprovalRequest) -> clite_core::ApprovalChoice {
+        self.asked.lock().unwrap().push(request);
+        self.answer
+    }
+}
+
+impl User {
+    fn answering(answer: clite_core::ApprovalChoice) -> Arc<User> {
+        Arc::new(User { answer, asked: std::sync::Mutex::new(Vec::new()) })
+    }
+    fn asked(&self) -> Vec<clite_core::ApprovalRequest> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+/// An inventory whose `vm-db` works in `remote`, reached through the fake `ssh`; this task's
+/// own backend is local, so only the `host` argument goes there.
+fn host_ctx(dir: &Path, remote: &Path, fake: &Fake, user: &Arc<User>) -> ToolContext {
+    let yaml = format!(
+        "hosts:\n  vm-db: {{address: vm-db, user: deploy, port: 2222, cwd: \"{}\"}}\n  build: {{address: 10.0.0.5}}\n\
+         terminal: {{ssh: {{binary: {}}}}}\n",
+        remote.display(),
+        fake.path()
+    );
+    let mut c = ctx(dir, &yaml);
+    c.approver = user.clone() as Arc<dyn clite_core::Approver>;
+    c
+}
+
+fn remote_dir(d: &Path) -> PathBuf {
+    let remote = d.join("remote");
+    std::fs::create_dir(&remote).unwrap();
+    remote
+}
+
+#[test]
+fn file_tool_schemas_offer_the_hosts() {
+    let tools: [&dyn Tool; 4] =
+        [&file::ReadFileTool, &file::WriteFileTool, &file::PatchTool, &search::SearchFilesTool];
+    let config = Config::from_yaml(HOSTS).unwrap();
+    for tool in tools {
+        assert!(
+            tool.parameters_for(&Config::default())["properties"].get("host").is_none(),
+            "{}",
+            tool.name()
+        );
+        let schema = tool.parameters_for(&config);
+        assert_eq!(schema["properties"]["host"]["type"], "string", "{}", tool.name());
+        assert_eq!(schema["properties"]["host"]["enum"], json!(["build", "vm-db"]), "{}", tool.name());
+        let description = schema["properties"]["host"]["description"].as_str().unwrap();
+        assert!(description.contains("relative paths resolve against that machine's working directory"));
+        assert!(description.contains("- vm-db (deploy@vm-db): PostgreSQL primary; backups at /srv/backup"));
+        assert!(description.contains("- build (10.0.0.5)"), "{description}");
+        // Everything else is the plain schema.
+        let mut without = schema.clone();
+        without["properties"].as_object_mut().unwrap().remove("host");
+        assert_eq!(without, tool.parameters(), "{}", tool.name());
+    }
+}
+
+#[tokio::test]
+async fn file_tools_work_on_a_named_host() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = remote_dir(d.path());
+    let fake = Fake::ssh();
+    let user = User::answering(clite_core::ApprovalChoice::Deny);
+    let c = host_ctx(d.path(), &remote, &fake, &user);
+
+    // A new file: no question.
+    let r = call(
+        &file::WriteFileTool,
+        json!({"path": "app/main.py", "content": "def main():\n    return 1\n", "host": "vm-db"}),
+        &c,
+    )
+    .await;
+    assert_eq!(r["created"], true, "{r}");
+    assert_eq!(r["path"], remote.join("app/main.py").to_string_lossy().as_ref());
+    assert_eq!(std::fs::read_to_string(remote.join("app/main.py")).unwrap(), "def main():\n    return 1\n");
+    assert!(!d.path().join("app").exists(), "nothing written here");
+
+    let r = call(&file::ReadFileTool, json!({"path": "app/main.py", "host": "vm-db"}), &c).await;
+    assert_eq!(r["content"], "1|def main():\n2|    return 1", "{r}");
+    // Without `host`, the same relative path is this machine's (and is not there).
+    let r = call(&file::ReadFileTool, json!({"path": "app/main.py"}), &c).await;
+    assert!(r["error"].as_str().unwrap().starts_with("File not found"), "{r}");
+
+    let r = call(
+        &file::PatchTool,
+        json!({"path": "app/main.py", "old_string": "return 1", "new_string": "return 2", "host": "vm-db"}),
+        &c,
+    )
+    .await;
+    assert_eq!(r["replacements"], 1, "{r}");
+    let patch =
+        "*** Add File: notes.txt\n+hello\n*** Update File: app/main.py\n@@\n-    return 2\n+    return 3\n";
+    let r = call(&file::PatchTool, json!({"mode": "patch", "patch": patch, "host": "vm-db"}), &c).await;
+    assert_eq!(r["count"], 2, "{r}");
+    assert_eq!(std::fs::read_to_string(remote.join("notes.txt")).unwrap(), "hello\n");
+    assert!(std::fs::read_to_string(remote.join("app/main.py")).unwrap().contains("return 3"));
+
+    let r =
+        call(&search::SearchFilesTool, json!({"pattern": "return \\d", "path": "app", "host": "vm-db"}), &c)
+            .await;
+    assert_eq!(r["matches"], json!(["main.py:2: return 3"]), "{r}");
+    let r =
+        call(&search::SearchFilesTool, json!({"pattern": "*.txt", "target": "files", "host": "vm-db"}), &c)
+            .await;
+    assert_eq!(r["files"], json!(["notes.txt"]), "{r}");
+
+    assert!(user.asked().is_empty(), "creating and editing asks nothing: {:?}", user.asked());
+    // Everything went to vm-db as deploy, on its port, over one shared connection.
+    let calls = fake.calls();
+    assert!(!calls.is_empty());
+    for args in &calls {
+        assert!(args.contains(&"deploy@vm-db".to_string()), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["-p", "2222"]), "{args:?}");
+    }
+    let env = host_environment(&c, "vm-db").unwrap();
+    let control = format!("ControlPath={}", env.as_ssh().unwrap().control_path());
+    assert!(calls.iter().all(|a| a.contains(&control)), "{calls:?}");
+    cleanup_environment(&c.task_id);
+}
+
+#[tokio::test]
+async fn file_tools_refuse_an_unknown_host() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = remote_dir(d.path());
+    let fake = Fake::ssh();
+    let user = User::answering(clite_core::ApprovalChoice::Once);
+    let c = host_ctx(d.path(), &remote, &fake, &user);
+    let expected = "unknown host 'nope'; known hosts: build, vm-db";
+    let r = call(&file::ReadFileTool, json!({"path": "a.txt", "host": "nope"}), &c).await;
+    assert_eq!(r["error"], expected);
+    let r = call(&file::WriteFileTool, json!({"path": "a.txt", "content": "x", "host": "nope"}), &c).await;
+    assert_eq!(r["error"], expected);
+    let r = call(
+        &file::PatchTool,
+        json!({"path": "a.txt", "old_string": "x", "new_string": "y", "host": "nope"}),
+        &c,
+    )
+    .await;
+    assert_eq!(r["error"], expected);
+    let r = call(
+        &file::PatchTool,
+        json!({"mode": "patch", "patch": "*** Add File: a.txt\n+x\n", "host": "nope"}),
+        &c,
+    )
+    .await;
+    assert_eq!(r["error"], expected);
+    let r = call(&search::SearchFilesTool, json!({"pattern": "x", "host": "nope"}), &c).await;
+    assert_eq!(r["error"], expected);
+    assert!(!d.path().join("a.txt").exists() && !remote.join("a.txt").exists());
+    assert!(fake.calls().is_empty() && user.asked().is_empty());
+}
+
+#[tokio::test]
+async fn replacing_a_file_on_a_named_host_asks() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = remote_dir(d.path());
+    std::fs::write(remote.join("app.conf"), "port=1\n").unwrap();
+    let fake = Fake::ssh();
+    let args = |content: &str| json!({"path": "app.conf", "content": content, "host": "vm-db"});
+
+    // No: nothing is written.
+    let user = User::answering(clite_core::ApprovalChoice::Deny);
+    let c = host_ctx(d.path(), &remote, &fake, &user);
+    let r = call(&file::WriteFileTool, args("port=2\n"), &c).await;
+    assert_eq!(r["status"], "blocked", "{r}");
+    assert!(r["error"].as_str().unwrap().starts_with("Refused to write"), "{r}");
+    assert_eq!(std::fs::read_to_string(remote.join("app.conf")).unwrap(), "port=1\n");
+    let asked = user.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].pattern_keys, ["host_file_overwrite"]);
+    assert_eq!(asked[0].description, "replace a file on vm-db");
+    assert_eq!(asked[0].command, format!("replace {} on vm-db", remote.join("app.conf").display()));
+    assert_eq!(asked[0].tool_name, "write_file");
+    assert!(asked[0].choices.contains(&clite_core::ApprovalChoice::Session), "a yes may be remembered");
+    cleanup_environment(&c.task_id);
+
+    // Yes for the session: replaced, and the next replacement in the session is not asked again.
+    let user = User::answering(clite_core::ApprovalChoice::Session);
+    let c = host_ctx(d.path(), &remote, &fake, &user);
+    let r = call(&file::WriteFileTool, args("port=2\n"), &c).await;
+    assert_eq!(r["created"], false, "{r}");
+    assert_eq!(std::fs::read_to_string(remote.join("app.conf")).unwrap(), "port=2\n");
+    let r = call(&file::WriteFileTool, args("port=3\n"), &c).await;
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(std::fs::read_to_string(remote.join("app.conf")).unwrap(), "port=3\n");
+    assert_eq!(user.asked().len(), 1);
+
+    // A new file and a replace-mode edit ask nothing.
+    let user = User::answering(clite_core::ApprovalChoice::Deny);
+    let mut c = host_ctx(d.path(), &remote, &fake, &user);
+    c.task_id = format!("{}-b", c.task_id);
+    let r =
+        call(&file::WriteFileTool, json!({"path": "new.conf", "content": "x\n", "host": "vm-db"}), &c).await;
+    assert_eq!(r["created"], true, "{r}");
+    let r = call(
+        &file::PatchTool,
+        json!({"path": "app.conf", "old_string": "port=3", "new_string": "port=4", "host": "vm-db"}),
+        &c,
+    )
+    .await;
+    assert_eq!(r["replacements"], 1, "{r}");
+    assert!(user.asked().is_empty(), "{:?}", user.asked());
+
+    // The same replacement through the SSH backend (no `host`) keeps today's rules.
+    let backend = ctx(d.path(), &ssh_yaml(&fake, &format!("    cwd: \"{}\"\n", remote.display())));
+    let r = call(&file::WriteFileTool, json!({"path": "app.conf", "content": "port=5\n"}), &backend).await;
+    assert_eq!(r["created"], false, "{r}");
+    cleanup_environment(&c.task_id);
+    cleanup_environment(&backend.task_id);
+}
+
+#[tokio::test]
+async fn deleting_a_file_on_a_named_host_asks() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = remote_dir(d.path());
+    std::fs::write(remote.join("old.log"), "x\n").unwrap();
+    std::fs::write(remote.join("app.conf"), "port=1\n").unwrap();
+    let fake = Fake::ssh();
+    let patch = "*** Delete File: old.log\n*** Add File: app.conf\n+port=2\n*** Add File: fresh.txt\n+hi\n";
+
+    let user = User::answering(clite_core::ApprovalChoice::Deny);
+    let c = host_ctx(d.path(), &remote, &fake, &user);
+    let r = call(&file::PatchTool, json!({"mode": "patch", "patch": patch, "host": "vm-db"}), &c).await;
+    assert_eq!(r["status"], "blocked", "{r}");
+    assert!(r["error"].as_str().unwrap().starts_with("Refused to change files on vm-db"), "{r}");
+    let (conf, log) = (remote.join("app.conf"), remote.join("old.log"));
+    assert_eq!(r["denied_paths"], json!([conf.to_string_lossy(), log.to_string_lossy()]));
+    // Nothing of the patch was applied.
+    assert!(log.exists() && !remote.join("fresh.txt").exists());
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), "port=1\n");
+    let asked = user.asked();
+    assert_eq!(asked.len(), 1, "one question for the whole patch");
+    assert_eq!(asked[0].pattern_keys, ["host_file_delete", "host_file_overwrite"]);
+    assert_eq!(asked[0].description, "replace a file on vm-db; delete a file on vm-db");
+    assert_eq!(asked[0].command, format!("replace {}; delete {} on vm-db", conf.display(), log.display()));
+    assert_eq!(asked[0].tool_name, "patch");
+    cleanup_environment(&c.task_id);
+
+    let user = User::answering(clite_core::ApprovalChoice::Once);
+    let c = host_ctx(d.path(), &remote, &fake, &user);
+    let r = call(&file::PatchTool, json!({"mode": "patch", "patch": patch, "host": "vm-db"}), &c).await;
+    assert_eq!(r["count"], 3, "{r}");
+    assert!(!log.exists());
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), "port=2\n");
+    assert_eq!(user.asked().len(), 1);
+    // Updates and new files only: no question.
+    let update = "*** Update File: app.conf\n@@\n-port=2\n+port=3\n*** Add File: other.txt\n+x\n";
+    let r = call(&file::PatchTool, json!({"mode": "patch", "patch": update, "host": "vm-db"}), &c).await;
+    assert_eq!(r["count"], 2, "{r}");
+    assert_eq!(user.asked().len(), 1);
+    cleanup_environment(&c.task_id);
+}
+
+#[tokio::test]
+async fn plan_mode_refuses_replacing_and_deleting_on_a_named_host() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = remote_dir(d.path());
+    std::fs::write(remote.join("app.conf"), "port=1\n").unwrap();
+    let fake = Fake::ssh();
+    let user = User::answering(clite_core::ApprovalChoice::Once);
+    let mut c = host_ctx(d.path(), &remote, &fake, &user);
+    c.mode = clite_core::PermissionMode::Plan;
+    let r =
+        call(&file::WriteFileTool, json!({"path": "app.conf", "content": "x", "host": "vm-db"}), &c).await;
+    assert_eq!(r["status"], "blocked", "{r}");
+    assert!(r["error"].as_str().unwrap().contains(crate::gate::PLAN_REFUSAL), "{r}");
+    let r = call(
+        &file::PatchTool,
+        json!({"mode": "patch", "patch": "*** Delete File: app.conf\n", "host": "vm-db"}),
+        &c,
+    )
+    .await;
+    assert_eq!(r["status"], "blocked", "{r}");
+    assert!(r["error"].as_str().unwrap().contains(crate::gate::PLAN_REFUSAL), "{r}");
+    assert_eq!(std::fs::read_to_string(remote.join("app.conf")).unwrap(), "port=1\n");
+    assert!(user.asked().is_empty(), "plan mode refuses without asking");
+    cleanup_environment(&c.task_id);
+}
+
+#[tokio::test]
+async fn file_changes_on_a_named_host_are_checkpointed_and_rolled_back() {
+    use crate::checkpoints;
+    let d = tempfile::tempdir().unwrap();
+    let remote = remote_dir(d.path());
+    std::fs::write(remote.join("keep.txt"), "old\n").unwrap();
+    std::fs::write(remote.join("gone.txt"), "bring me back\n").unwrap();
+    let fake = Fake::ssh();
+    let user = User::answering(clite_core::ApprovalChoice::Once);
+    let c = host_ctx(d.path(), &remote, &fake, &user);
+    assert_eq!(checkpoints::begin_turn(&c.session_state, &c.paths, "s1"), 1);
+
+    let r = call(&file::WriteFileTool, json!({"path": "keep.txt", "content": "new\n", "host": "vm-db"}), &c)
+        .await;
+    assert_eq!(r["checkpointed"], true, "{r}");
+    let r =
+        call(&file::WriteFileTool, json!({"path": "made.txt", "content": "x", "host": "vm-db"}), &c).await;
+    assert_eq!(r["created"], true, "{r}");
+    let r = call(
+        &file::PatchTool,
+        json!({"mode": "patch", "patch": "*** Delete File: gone.txt\n", "host": "vm-db"}),
+        &c,
+    )
+    .await;
+    assert_eq!(r["count"], 1, "{r}");
+    assert_eq!(user.asked().len(), 2, "the replacement and the deletion were asked about");
+
+    let groups = checkpoints::list(&c.paths, "s1");
+    assert_eq!(groups.len(), 1);
+    let kinds: Vec<&str> = groups[0].changes.iter().map(|ch| ch.kind.as_str()).collect();
+    assert_eq!(kinds, ["modified", "created", "deleted"]);
+    let remote_ref = groups[0].changes[0].remote.clone().expect("a remote change");
+    assert_eq!(
+        (remote_ref.backend.as_str(), remote_ref.host.as_str(), remote_ref.port.as_str()),
+        ("ssh", "deploy@vm-db", "2222")
+    );
+    // The inventory machine is found again by address and port, not by another port.
+    assert!(ssh_for_checkpoint(&c.config, "deploy@vm-db", "2222", &c.paths.home).is_some());
+    assert!(ssh_for_checkpoint(&c.config, "deploy@vm-db", "22", &c.paths.home).is_none());
+    cleanup_environment(&c.task_id);
+
+    let r = checkpoints::rollback(&c.paths, "s1", 1, &c.config);
+    assert!(r.skipped.is_empty() && !r.kept, "{r:?}");
+    assert_eq!(r.restored.len(), 2, "{r:?}");
+    assert_eq!(r.removed, vec![format!("deploy@vm-db:{}", remote.join("made.txt").display())]);
+    assert_eq!(std::fs::read_to_string(remote.join("keep.txt")).unwrap(), "old\n");
+    assert_eq!(std::fs::read_to_string(remote.join("gone.txt")).unwrap(), "bring me back\n");
+    assert!(!remote.join("made.txt").exists());
+    assert!(checkpoints::list(&c.paths, "s1").is_empty());
+}

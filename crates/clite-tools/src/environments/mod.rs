@@ -4,15 +4,28 @@
 //! `terminal.backend` picks one per task: `local` (the default, `crate::env`), `docker` (a
 //! container with the working directory bind-mounted) or `ssh` (a remote host over the system
 //! `ssh`). The first call for a task decides; every tool of that task then shares the
-//! environment. The terminal's `host` argument reaches a machine of the `hosts` inventory
-//! instead, over SSH, one connection per task and machine.
+//! environment. The `host` argument of the terminal and of the file tools (`read_file`,
+//! `write_file`, `patch`, `search_files`) reaches a machine of the `hosts` inventory instead,
+//! over SSH, one connection per task and machine ([`host_environment`]), shared by the terminal
+//! and the file tools; file changes there are checkpointed like the SSH backend's and found
+//! again for `/rollback` by [`ssh_for_checkpoint`].
 //!
-//! Every command still goes through the same approval gate before it runs, wherever it runs.
+//! A machine of the inventory with `transport: winrm` or `os: windows` is a
+//! [`windows::WindowsEnvironment`]: PowerShell (or cmd) over WinRM ([`winrm`]) or over
+//! Windows' OpenSSH, with the file tools' operations as PowerShell scripts. Its password comes
+//! from the process environment or the OS keyring ([`credentials`]), never from a file.
+//!
+//! Every command still goes through the same approval gate before it runs, wherever it runs;
+//! on another machine a switch to root or administrator is asked about every time, and a
+//! Windows command is read by the PowerShell/cmd reader (`gate::check_remote_command`).
 
 pub mod client;
+pub mod credentials;
 pub mod docker;
 pub mod hosts;
 pub mod ssh;
+pub mod windows;
+pub mod winrm;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -38,6 +51,8 @@ pub type ClientCommand = (Vec<String>, Option<Vec<(String, String)>>);
 pub enum Remote {
     Docker(DockerEnvironment),
     Ssh(SshEnvironment),
+    /// A Windows machine of the `hosts` inventory (WinRM, or OpenSSH with PowerShell).
+    Windows(windows::WindowsEnvironment),
 }
 
 impl Remote {
@@ -45,6 +60,7 @@ impl Remote {
         match self {
             Remote::Docker(_) => "docker",
             Remote::Ssh(_) => "ssh",
+            Remote::Windows(w) => w.transport_name(),
         }
     }
 
@@ -53,6 +69,7 @@ impl Remote {
         match self {
             Remote::Docker(d) => d.cwd(),
             Remote::Ssh(s) => s.cwd(),
+            Remote::Windows(w) => w.cwd(),
         }
     }
 
@@ -60,6 +77,7 @@ impl Remote {
         match self {
             Remote::Docker(d) => d.default_timeout(),
             Remote::Ssh(s) => s.default_timeout(),
+            Remote::Windows(w) => w.default_timeout(),
         }
     }
 
@@ -68,6 +86,7 @@ impl Remote {
         match self {
             Remote::Docker(d) => d.resolve_path(path),
             Remote::Ssh(s) => Ok(s.resolve_path(path)),
+            Remote::Windows(w) => Ok(w.resolve_path(path)),
         }
     }
 
@@ -83,6 +102,7 @@ impl Remote {
     ) -> ExecResult {
         match self {
             Remote::Ssh(s) => s.execute(command, workdir, timeout, stdin, max_output_chars, cancel).await,
+            Remote::Windows(w) => w.execute(command, workdir, timeout, max_output_chars, cancel).await,
             Remote::Docker(d) => {
                 let dir = match workdir.map(|w| d.resolve_path(w)).transpose() {
                     Ok(dir) => dir.unwrap_or_else(|| d.cwd()),
@@ -109,6 +129,11 @@ impl Remote {
                 Ok((d.exec_argv(&container, &dir, command), Some(docker::client_env())))
             }
             Remote::Ssh(s) => Ok((s.background_argv(command, cwd, stop)?, None)),
+            Remote::Windows(w) => Err(format!(
+                "background processes are not supported on the Windows machine {}; run the command in the \
+                 foreground, or start it detached there (Start-Process)",
+                w.name
+            )),
         }
     }
 
@@ -117,13 +142,30 @@ impl Remote {
         match self {
             Remote::Docker(d) => d.cleanup(),
             Remote::Ssh(s) => s.cleanup(),
+            Remote::Windows(w) => w.cleanup(),
         }
     }
 
     pub fn as_ssh(&self) -> Option<&SshEnvironment> {
         match self {
             Remote::Ssh(s) => Some(s),
-            Remote::Docker(_) => None,
+            Remote::Docker(_) | Remote::Windows(_) => None,
+        }
+    }
+
+    pub fn as_windows(&self) -> Option<&windows::WindowsEnvironment> {
+        match self {
+            Remote::Windows(w) => Some(w),
+            Remote::Docker(_) | Remote::Ssh(_) => None,
+        }
+    }
+
+    /// The shell the gate reads this environment's commands as.
+    pub fn shell(&self) -> crate::gate::RemoteShell {
+        match self {
+            Remote::Windows(w) if w.shell == windows::Shell::Cmd => crate::gate::RemoteShell::Cmd,
+            Remote::Windows(_) => crate::gate::RemoteShell::PowerShell,
+            Remote::Docker(_) | Remote::Ssh(_) => crate::gate::RemoteShell::Posix,
         }
     }
 }
@@ -220,18 +262,81 @@ pub fn host_environment(ctx: &ToolContext, name: &str) -> Result<Arc<Remote>, St
         };
         return Err(format!("unknown host {}; known hosts: {known}", crate::patching::py_repr(name)));
     };
+    if !host.problem.is_empty() {
+        return Err(host.problem);
+    }
     let key = format!("{}@{name}", crate::env::task_key(ctx));
+    if let Some(existing) = ACTIVE.lock().unwrap().get(&key) {
+        return Ok(existing.clone());
+    }
+    let created = Arc::new(connect(&host, &ctx.config, &ctx.paths.home)?);
     let mut active = ACTIVE.lock().unwrap();
-    let env = active.entry(key).or_insert_with(|| {
-        let (settings, cwd) = ssh::SshSettings::for_host(&host, &ctx.config);
-        Arc::new(Remote::Ssh(SshEnvironment::new(
-            settings,
-            &cwd,
-            crate::env::default_timeout(&ctx.config),
-            &ctx.paths.home,
-        )))
-    });
-    Ok(env.clone())
+    Ok(active.entry(key).or_insert(created).clone())
+}
+
+/// The environment of machine `host` of the inventory: SSH for a POSIX machine, else a
+/// Windows one over WinRM (its password looked up now) or over SSH. Nothing is sent yet.
+pub fn connect(host: &Host, config: &Config, home: &std::path::Path) -> Result<Remote, String> {
+    if !host.problem.is_empty() {
+        return Err(host.problem.clone());
+    }
+    let timeout = crate::env::default_timeout(config);
+    let (settings, cwd) = ssh::SshSettings::for_host(host, config);
+    if !host.is_windows() {
+        return Ok(Remote::Ssh(SshEnvironment::new(settings, &cwd, timeout, home)));
+    }
+    let shell = if host.shell == "cmd" { windows::Shell::Cmd } else { windows::Shell::PowerShell };
+    let transport = if host.is_winrm() {
+        windows::Transport::WinRm(Arc::new(winrm_client(host)?))
+    } else {
+        windows::Transport::Ssh(SshEnvironment::new(settings, "", timeout, home))
+    };
+    Ok(Remote::Windows(windows::WindowsEnvironment::new(&host.name, transport, shell, &host.cwd, timeout)))
+}
+
+/// The WinRM client of `host`, with its password from where the host says (registered with
+/// the redactor, so it never shows in what the model reads).
+pub fn winrm_client(host: &Host) -> Result<winrm::WinRmClient, String> {
+    let https = host.scheme != "http";
+    let port = match host.port.trim() {
+        "" if https => 5986,
+        "" => 5985,
+        p => p.parse::<u16>().map_err(|_| format!("hosts.{}.port {p:?} is not a port", host.name))?,
+    };
+    if host.user.trim().is_empty() {
+        return Err(format!("hosts.{}: WinRM needs a user (DOMAIN\\user, user@domain or user)", host.name));
+    }
+    let source = credentials::Source::parse(&host.password_source)?;
+    let password = credentials::lookup(&host.name, &host.user, source, &host.password_env)?;
+    crate::gate::register_credential_value(password.expose());
+    let settings = winrm::WinRmSettings {
+        name: host.name.clone(),
+        address: host.address.clone(),
+        port,
+        https,
+        auth: if host.auth == "basic" { winrm::Auth::Basic } else { winrm::Auth::Ntlm },
+        login: host.user.clone(),
+        ca_cert: host.ca_cert.clone(),
+        cert_sha256: host.cert_sha256.clone(),
+        channel_binding: host.channel_binding,
+    };
+    winrm::WinRmClient::new(settings, password)
+}
+
+/// A fresh environment to the Windows machine a checkpoint was recorded on, by its name in the
+/// current inventory.
+pub fn windows_for_checkpoint(
+    config: &Config,
+    name: &str,
+    home: &std::path::Path,
+) -> Result<windows::WindowsEnvironment, String> {
+    let Some(host) = hosts::find(config, name).filter(Host::is_windows) else {
+        return Err(format!("the Windows host {name} is no longer configured"));
+    };
+    match connect(&host, config, home)? {
+        Remote::Windows(w) => Ok(w),
+        _ => Err(format!("the Windows host {name} is no longer configured")),
+    }
 }
 
 /// A fresh SSH environment to the host a checkpoint was recorded on, built from the current
@@ -251,10 +356,13 @@ pub fn ssh_for_checkpoint(
     {
         return Some(SshEnvironment::new(settings, &cwd, timeout, home));
     }
-    hosts::inventory(config).into_iter().find(|h| h.target() == host && same_port(&h.port)).map(|h| {
-        let (settings, cwd) = ssh::SshSettings::for_host(&h, config);
-        SshEnvironment::new(settings, &cwd, timeout, home)
-    })
+    hosts::inventory(config)
+        .into_iter()
+        .find(|h| !h.is_windows() && h.target() == host && same_port(&h.port))
+        .map(|h| {
+            let (settings, cwd) = ssh::SshSettings::for_host(&h, config);
+            SshEnvironment::new(settings, &cwd, timeout, home)
+        })
 }
 
 fn normal_port(port: &str) -> &str {
@@ -279,7 +387,9 @@ pub fn file_access(ctx: &ToolContext) -> Result<FileAccess, String> {
     match environment_for(ctx)? {
         None => Ok(FileAccess::Host),
         Some(env) => match env.as_ref() {
-            Remote::Ssh(_) => Ok(FileAccess::Ssh(env)),
+            // A backend is never a Windows machine; were it one, its files are over its
+            // connection too.
+            Remote::Ssh(_) | Remote::Windows(_) => Ok(FileAccess::Ssh(env)),
             Remote::Docker(d) if d.settings.strict => Ok(FileAccess::Confined(env)),
             Remote::Docker(_) => Ok(FileAccess::Host),
         },
