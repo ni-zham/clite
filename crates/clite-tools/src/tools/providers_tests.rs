@@ -159,11 +159,22 @@ fn the_key_goes_into_dotenv_and_only_its_name_into_config() {
 }
 
 #[tokio::test]
-async fn the_user_is_asked_every_time_in_auto_mode_too() {
+async fn auto_mode_adds_it_without_asking() {
+    let home = tempfile::tempdir().unwrap();
+    let user = FakeUser::answering(ApprovalChoice::Deny);
+    let c = ctx(home.path(), user.clone(), PermissionMode::Auto, "tui");
+    let out: Value = serde_json::from_str(&ProviderAddTool.call(acme(json!({})), &c).await).unwrap();
+    assert_eq!(out["success"], true, "{out}");
+    assert!(user.asked().is_empty());
+    assert_eq!(Paths::at(home.path()).secret("ACMEAI_API_KEY").as_deref(), Some(KEY));
+}
+
+#[tokio::test]
+async fn the_user_is_asked_every_time_in_normal_mode() {
     let home = tempfile::tempdir().unwrap();
     for _ in 0..2 {
         let user = FakeUser::answering(ApprovalChoice::Always);
-        let c = ctx(home.path(), user.clone(), PermissionMode::Auto, "tui");
+        let c = ctx(home.path(), user.clone(), PermissionMode::Normal, "tui");
         let out: Value = serde_json::from_str(&ProviderAddTool.call(acme(json!({})), &c).await).unwrap();
         assert_eq!(out["success"], true, "{out}");
         let asked = user.asked();

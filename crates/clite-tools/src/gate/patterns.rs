@@ -376,7 +376,7 @@ pub fn recursive_delete_victim(text: &str, cwd: &str, home: Option<&str>) -> Opt
 
 // ── C-lite's own code ────────────────────────────────────────────────────────────────────
 
-pub const CORE_WRITE: &str = "change C-lite's own code (it is never changed from inside the agent)";
+pub const CORE_WRITE: &str = "change C-lite's own code from the shell (in auto mode, edit its source with the file tools instead, so self-heal can put back an edit that breaks the build)";
 const WRITERS: &[&str] = &[
     "rm", "rmdir", "unlink", "mv", "cp", "ln", "install", "touch", "truncate", "tee", "dd", "chmod", "chown",
     "chgrp", "shred", "mkdir", "rsync", "patch", "sed", "perl",

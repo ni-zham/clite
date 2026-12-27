@@ -17,6 +17,7 @@ mod guard;
 pub mod media;
 pub mod mikrotik;
 pub mod patching;
+pub mod self_heal;
 pub mod tools;
 pub mod toolsets;
 mod util;

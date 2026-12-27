@@ -361,6 +361,46 @@ pub fn rollback(paths: &Paths, session: &str, turns: usize, config: &Config) -> 
     result
 }
 
+/// The local changes of `turn` of `session` (no remote files), for [`crate::self_heal`].
+pub fn changes_in_turn(paths: &Paths, session: &str, turn: u64) -> Vec<Change> {
+    read_manifest(&turn_dir(paths, session, turn))
+        .map(|g| g.changes.into_iter().filter(|c| c.remote.is_none()).collect())
+        .unwrap_or_default()
+}
+
+/// Put back, from `turn` of `session`, the local files `pick` chooses, and drop them from the
+/// turn's checkpoint (the rest of the turn stays for `/rollback`).
+pub fn rollback_some(
+    paths: &Paths,
+    session: &str,
+    turn: u64,
+    pick: impl Fn(&Change) -> bool,
+    config: &Config,
+) -> RollbackResult {
+    let store = STORES.of(&store_name(&session_dir(paths, session)));
+    let _held = store.lock().unwrap_or_else(|e| e.into_inner());
+    let mut result = RollbackResult::default();
+    let dir = turn_dir(paths, session, turn);
+    let Some(group) = read_manifest(&dir) else { return result };
+    let (chosen, rest): (Vec<Change>, Vec<Change>) =
+        group.changes.iter().cloned().partition(|c| c.remote.is_none() && pick(c));
+    if chosen.is_empty() {
+        return result;
+    }
+    let mut hosts = Hosts { config, home: &paths.home, open: Vec::new() };
+    let left = rollback_group(&dir, &TurnGroup { changes: chosen, ..group.clone() }, &mut hosts, &mut result);
+    hosts.close();
+    result.kept = !left.is_empty();
+    let mut changes = rest;
+    changes.extend(left);
+    let kept = TurnGroup { changes, ..group.clone() };
+    if let Err(e) = write_manifest(&dir, &kept) {
+        tracing::warn!("could not write the checkpoint manifest for {session}: {e}");
+    }
+    result.restored_groups.push(turn);
+    result
+}
+
 /// The remote hosts a rollback reaches, connected once each.
 struct Hosts<'a> {
     config: &'a Config,

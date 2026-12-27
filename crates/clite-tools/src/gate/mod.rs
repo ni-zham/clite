@@ -17,7 +17,9 @@
 //! 5. In auto mode a reviewer model decides; when it is unsure or unreachable, and in normal
 //!    and accept-edits mode, the user is asked: once / session / always / deny. A request that
 //!    gets no answer within `approvals.timeout` seconds, or is interrupted, is denied.
-//!    A command that touches C-lite's own settings is asked about in auto mode too.
+//!    Auto mode asks only about what destroys something: C-lite's own settings and
+//!    credentials, a RelayDesk install or takeover and a screen watch run there unasked
+//!    ([`AUTO_FREE_KEYS`]).
 //!
 //! Only what can destroy something asks by default (`approvals.ask: destructive`): the
 //! dangerous command patterns (deletes, overwrites, wipes, force pushes, dropped tables, ...),
@@ -143,6 +145,21 @@ pub fn is_optional_key(key: &str) -> bool {
     OPTIONAL_KEYS.contains(&key) || key.starts_with("mcp_sampling_") || key.starts_with(MCP_CALL_PREFIX)
 }
 
+/// Asked about in normal and accept-edits mode, but run without a prompt in auto mode (the
+/// owner's rule, 2026-12-27: auto asks only about what destroys something): C-lite's own
+/// settings and credentials (config.yaml, .env, its own command line, the approval settings
+/// included, so `provider_add` too), installing RelayDesk on a PC and taking one over, and
+/// watching the screen to learn a skill. Deletes, overwrites, root, unreadable commands,
+/// protected paths, the strict router classes and MCP tools that delete still ask in auto.
+pub const AUTO_FREE_KEYS: &[&str] =
+    &[self_access::SELF_ACCESS_KEY, "relaydesk_install", "relaydesk_takeover", "computer_watch"];
+
+/// Whether `key` runs without a prompt in `ctx`'s mode: auto mode, with a person there, and a
+/// key of [`AUTO_FREE_KEYS`].
+pub fn auto_free(key: &str, ctx: &ToolContext) -> bool {
+    effective_mode(ctx) == PermissionMode::Auto && !ctx.unattended() && AUTO_FREE_KEYS.contains(&key)
+}
+
 /// `approvals.ask`: `destructive` (the default) asks only about what can destroy something;
 /// `all` asks about every change, as before.
 pub fn asks_only_destructive(config: &Config) -> bool {
@@ -157,7 +174,14 @@ fn runs_unasked(keys: &BTreeSet<String>, ctx: &ToolContext) -> bool {
         return false;
     }
     let also = ctx.config.get_list("approvals.also_ask");
-    keys.iter().all(|k| is_optional_key(k) && !also.iter().any(|a| a == k))
+    keys.iter().all(|k| (is_optional_key(k) || auto_free(k, ctx)) && !also.iter().any(|a| a == k))
+}
+
+/// Whether a strict action with `keys` runs without a prompt: only in auto mode, and only when
+/// every key is one auto mode frees ([`AUTO_FREE_KEYS`]; an ordinary MCP call's key is not
+/// enough, since a strict MCP call is one that deletes, runs as root or overwrites).
+fn strict_runs_unasked(keys: &BTreeSet<String>, ctx: &ToolContext) -> bool {
+    !keys.is_empty() && keys.iter().all(|k| auto_free(k, ctx)) && runs_unasked(keys, ctx)
 }
 
 /// Keys a yes is never remembered for: C-lite's own settings and the protected paths.
@@ -361,6 +385,9 @@ async fn conclude(
         return GateDecision::new(true, "no dangerous pattern", "auto", Vec::new());
     }
     let keys: BTreeSet<String> = matches.iter().map(|m| m.key.clone()).collect();
+    if runs_unasked(&keys, ctx) {
+        return GateDecision::new(true, "auto mode: nothing destructive", "optional", matches);
+    }
     let unattended = ctx.unattended();
     // Remembered approvals are a person's shortcut; an unattended run asks about each command.
     // C-lite's own settings are asked about every time, in every mode a person can pick but

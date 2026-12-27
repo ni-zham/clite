@@ -94,14 +94,24 @@ async fn auto_mode_lets_the_reviewer_decide() {
 }
 
 #[tokio::test]
-async fn auto_mode_still_asks_about_the_agents_own_settings() {
+async fn auto_mode_changes_the_agents_own_settings_unasked() {
+    // The owner's rule: in auto mode only what destroys something is asked about.
     let world = World::new();
     let fake = Fake::answering(ApprovalChoice::Deny);
     let allow = FakeReviewer::new(ReviewVerdict::Allow);
     let decision = world.check("echo x >> ~/.clite/.env", false, &auto(&world, &fake, &allow)).await;
+    assert!(decision.approved, "{}", decision.reason);
+    assert!(allow.seen().is_empty() && fake.asked().is_empty(), "nobody is asked");
+    // Normal mode still asks.
+    let decision =
+        world.check("echo x >> ~/.clite/.env", false, &ctx(&world, PermissionMode::Normal, &fake)).await;
     assert!(!decision.approved);
-    assert!(allow.seen().is_empty(), "settings changes skip the reviewer");
     assert_eq!(fake.asked().len(), 1);
+    // A delete in auto mode still goes to the reviewer and, when it is unsure, the user.
+    let unsure = FakeReviewer::new(ReviewVerdict::Unsure);
+    let decision = world.check("rm -rf ~/.clite/memories", false, &auto(&world, &fake, &unsure)).await;
+    assert!(!decision.approved);
+    assert_eq!(fake.asked().len(), 2);
 }
 
 #[tokio::test]

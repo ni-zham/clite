@@ -1586,6 +1586,14 @@ impl Agent {
         // A picture from work that outlived its call (a task left running in the background)
         // has no message to go on any more.
         self.session_state.drop_attached_images();
+        // Edits to C-lite's own source that broke its build are put back (auto mode only).
+        if self.depth == 0 {
+            let ctx = self.tool_context("", &CancellationToken::new());
+            if let Some(note) = clite_tools::self_heal::after_turn(&ctx).await {
+                self.events().status(StatusKind::Warning, note.lines().next().unwrap_or("Self-heal"));
+                self.queue_note(&note);
+            }
+        }
         // PCs taken over through RelayDesk are given back when the turn ends.
         #[cfg(feature = "relaydesk")]
         clite_relaydesk::end_of_turn(&self.session_id, &self.setup.config).await;

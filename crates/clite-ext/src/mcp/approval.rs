@@ -207,7 +207,8 @@ pub(crate) fn classify(
 ) -> Classification {
     let dangers = argument_dangers(args, ctx);
     let reason = policy.strict_reason(server, tool, annotations);
-    let strict = reason.is_some() || !dangers.is_empty();
+    // A danger auto mode frees (C-lite's own settings) does not make the call strict there.
+    let strict = reason.is_some() || dangers.iter().any(|d| !clite_tools::gate::auto_free(&d.key, ctx));
     if !strict && policy.read.holds(server, tool) {
         return Classification { matches: Vec::new(), strict: false };
     }

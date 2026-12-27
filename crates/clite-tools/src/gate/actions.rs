@@ -13,7 +13,9 @@
 //!
 //! A strict action (a router's users and passwords, firewall, reboot, reset, upgrade, scripts)
 //! is never remembered and never decided by the reviewer: the user is asked every time, with
-//! only once / deny on offer, in auto mode too.
+//! only once / deny on offer, in auto mode too, unless every key is one auto mode frees
+//! ([`super::AUTO_FREE_KEYS`]: C-lite's own settings, a RelayDesk install or takeover, a screen
+//! watch).
 
 use std::collections::BTreeSet;
 
@@ -21,7 +23,7 @@ use clite_core::{ApprovalChoice, ApprovalRequest, PermissionMode, ToolContext};
 
 use super::{
     Answer, DangerMatch, GateDecision, PLAN_REFUSAL, ask, ask_offering, effective_mode, remembered_keys,
-    review_then_ask, runs_unasked, wait_for_answer,
+    review_then_ask, runs_unasked, strict_runs_unasked, wait_for_answer,
 };
 
 /// Decide whether a classified tool action may run. `action` is what the approval card shows.
@@ -44,6 +46,9 @@ pub async fn check_tool_action(
     }
     let keys: BTreeSet<String> = matches.iter().map(|m| m.key.clone()).collect();
     if strict {
+        if strict_runs_unasked(&keys, ctx) {
+            return GateDecision::new(true, "auto mode: nothing destructive", "optional", matches);
+        }
         return ask_each_time(action, tool_name, matches, keys, ctx).await;
     }
     if runs_unasked(&keys, ctx) {

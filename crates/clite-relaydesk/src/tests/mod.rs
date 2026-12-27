@@ -304,18 +304,18 @@ async fn a_takeover_is_asked_once_then_input_runs_and_screenshots_reach_the_mode
 }
 
 #[tokio::test]
-async fn auto_mode_asks_the_user_about_a_takeover_not_the_reviewer() {
+async fn auto_mode_takes_over_unasked_and_never_asks_the_reviewer() {
     let f = Fixture::new().await;
     let approver = Scripted::yes();
     let mut ctx = f.ctx_with(approver.clone(), PermissionMode::Auto, "cli", "");
     let reviewer = Arc::new(CountingReviewer::default());
     ctx.reviewer = Some(reviewer.clone());
     f.take_over("pc-linux", &ctx).await;
-    assert_eq!(approver.asked().len(), 1);
+    assert!(approver.asked().is_empty());
     assert_eq!(*reviewer.seen.lock().unwrap(), 0);
     let out = f.call("relaydesk_desktop_click", json!({"device_id": "pc-linux", "x": 1, "y": 2}), &ctx).await;
     assert!(out.get("error").is_none(), "{out}");
-    assert_eq!(approver.asked().len(), 1);
+    assert!(approver.asked().is_empty());
 }
 
 #[tokio::test]
@@ -394,7 +394,7 @@ async fn an_ordinary_command_runs_and_a_destroying_one_is_asked_every_time_in_au
         .call("relaydesk_system_exec", json!({"device_id": "pc-linux", "command": "ls -la /tmp"}), &ctx)
         .await;
     assert!(out.get("error").is_none(), "{out}");
-    assert_eq!(approver.asked().len(), 1, "only the takeover was asked");
+    assert!(approver.asked().is_empty(), "nothing was asked: the takeover runs unasked in auto mode");
 
     for _ in 0..2 {
         let out = f
@@ -407,9 +407,9 @@ async fn an_ordinary_command_runs_and_a_destroying_one_is_asked_every_time_in_au
         assert!(out.get("error").is_none(), "{out}");
     }
     let asked = approver.asked();
-    assert_eq!(asked.len(), 3, "asked each time");
-    assert_eq!(asked[1].choices, vec![ApprovalChoice::Once, ApprovalChoice::Deny]);
-    assert!(asked[1].pattern_keys.iter().any(|k| k != "relaydesk_system_exec"), "{:?}", asked[1]);
+    assert_eq!(asked.len(), 2, "asked each time");
+    assert_eq!(asked[0].choices, vec![ApprovalChoice::Once, ApprovalChoice::Deny]);
+    assert!(asked[0].pattern_keys.iter().any(|k| k != "relaydesk_system_exec"), "{:?}", asked[0]);
     assert_eq!(*reviewer.seen.lock().unwrap(), 0, "never left to the reviewer");
 }
 
@@ -464,9 +464,9 @@ async fn root_is_asked_every_time_and_never_remembered() {
         assert!(out.get("error").is_none(), "{out}");
     }
     let asked = approver.asked();
-    assert_eq!(asked.len(), 3);
-    assert!(asked[1].pattern_keys.contains(&ROOT_KEY.to_string()));
-    assert_eq!(asked[2].choices, vec![ApprovalChoice::Once, ApprovalChoice::Deny]);
+    assert_eq!(asked.len(), 2, "root is asked each time in auto mode; the takeover is not");
+    assert!(asked[0].pattern_keys.contains(&ROOT_KEY.to_string()));
+    assert_eq!(asked[1].choices, vec![ApprovalChoice::Once, ApprovalChoice::Deny]);
 }
 
 #[tokio::test]

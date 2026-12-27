@@ -34,7 +34,8 @@ Nama provider bawaan dan status kredensialnya: `clite-rust providers`.
 Agent bisa menambah provider sendiri lewat tool `provider_add` (toolset `providers`), misalnya
 setelah mencoba sebuah API key: tool itu menulis `providers.<nama>` ke `config.yaml` dan key-nya
 ke `.env` (hanya nama variabelnya yang masuk `config.yaml`). Karena ini pengaturan C-lite sendiri,
-pengguna ditanya setiap kali, juga di mode auto; mode plan dan run tanpa pengguna menolaknya. Key
+pengguna ditanya setiap kali di mode normal, sedangkan mode auto menjalankannya tanpa bertanya; mode
+plan dan run tanpa pengguna menolaknya. Key
 tidak ikut tersimpan di riwayat percakapan, event, maupun hook, dan disamarkan dari keluaran
 berikutnya. Provider baru langsung muncul di picker `/model` sebagai `nama:model`.
 
@@ -153,12 +154,12 @@ Dengan `approvals.ask: destructive` (bawaan), yang tetap minta izin:
   `docker ... prune/rm -f`, `kubectl delete`, `terraform destroy`, hapus resource cloud;
 - akun, firewall, partisi dan volume, crontab, skrip yang menghapus file;
 - perintah yang tidak bisa dibaca sebelum jalan (disamarkan atau namanya baru diketahui saat jalan);
-- pengaturan dan kredensial C-lite sendiri (selalu ditanyakan, juga di mode auto);
+- pengaturan dan kredensial C-lite sendiri (di mode normal dan accept-edits; lihat mode auto di bawah);
 - path terlindung (`.git`, file startup shell);
 - router: remove/unset/reset/disable, serta aksi ketat (user, firewall, reboot, skrip, akses).
 
-Merekam layar untuk belajar dari contoh (`computer` aksi `watch_start`) selalu ditanyakan, setiap
-kali, dan hanya dari sesi di mesin itu sendiri (TUI, CLI, desktop).
+Merekam layar untuk belajar dari contoh (`computer` aksi `watch_start`) ditanyakan setiap kali
+(kecuali di mode auto), dan hanya dari sesi di mesin itu sendiri (TUI, CLI, desktop).
 
 Belajar dari contoh: minta C-lite memperhatikan ("perhatikan saya update stok di Shopee"), kerjakan
 sekali seperti biasa, lalu bilang sudah. Selama merekam, C-lite melihat layar tiap detik dan
@@ -180,6 +181,32 @@ boleh menyentuh layar tanpa `computer.allow_remote`.
 
 `approvals.mode: off` tidak mematikan persetujuan; ia jatuh ke `normal`. Bypass hanya lewat flag
 `--dangerously-skip-approvals` saat start.
+
+### Mode auto: hanya yang destruktif yang ditanya
+
+Di mode auto (Shift+Tab), dengan pengguna di depan layar, yang tidak merusak jalan tanpa ditanya:
+pengaturan dan kredensial C-lite sendiri (`config.yaml`, `.env`, termasuk aturan `approvals.*`, dan
+`provider_add`), memasang RelayDesk dan mengambil alih PC, serta merekam layar untuk belajar skill.
+Yang masih ditanya (reviewer dulu bila bisa, lalu pengguna):
+
+- perintah yang menghapus, menimpa atau mengosongkan data, dan perintah yang tidak bisa dibaca;
+- root atau administrator di mesin lain, dan menimpa file atau RelayDesk yang sudah ada;
+- path terlindung (`.git`, file startup shell);
+- router: remove/unset/reset/disable dan aksi ketat (user, firewall, reboot, skrip, akses);
+- tool MCP yang menghapus, root, menimpa, bertanda `destructiveHint`, atau ada di `always_ask`.
+
+Di mode auto agen juga boleh mengubah kode C-lite sendiri, lewat tool file saja. Pengamannya
+self-heal: setiap edit dicatat di checkpoint, dan di akhir giliran C-lite menjalankan
+`cargo check --workspace` di source yang diubah. Kalau gagal, semua file source yang diubah
+giliran itu dikembalikan, dan agen diberi tahu error-nya. `/rollback` tetap bisa dipakai manual.
+Program yang sedang jalan (`target/`), file penjaga (`integrity.json`, saklar STOP), tulisan ke
+source lewat shell, dan `clite-rust update`/`uninstall`/`integrity` tetap ditolak.
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `self_heal.enabled` | `true` | `false`: kode C-lite tidak boleh diubah agen, juga di mode auto |
+| `self_heal.check` | `cargo check --workspace --quiet` | Perintah pemeriksa yang dijalankan di folder source |
+| `self_heal.timeout` | `900` | Detik maksimal untuk pemeriksaan |
 
 ## Memori dan sesi
 
@@ -383,7 +410,7 @@ dikirim ke server:
   mode auto menyerahkannya ke reviewer, lalu ke pengguna bila reviewer ragu.
 - Plan mode dan giliran tanpa pengawas (`batch`, `cron`, `api`, `webhook`): ditolak.
 - **Selalu ditanya, juga di mode auto, tidak pernah diingat**: argumen yang memuat perintah
-  perusak data, root, menimpa, atau pengaturan dan kredensial C-lite sendiri; nama tool yang
+  perusak data, root, atau menimpa (pengaturan C-lite sendiri hanya di luar mode auto); nama tool yang
   berbunyi root atau menghapus (`system_exec_root`, `delete_file`, `dropTable`); tool yang
   ditandai server `destructiveHint: true`; dan tool di daftar `always_ask`.
 
@@ -431,12 +458,13 @@ toolset `relaydesk` ada di `toolsets`. Panduan lengkap: [konektor-relaydesk.md](
 | `relaydesk.install.source` | rilis GitHub RelayDesk | `https://` lain, atau folder di mesin ini yang berisi file rilis dan `SHA256SUMS` |
 | `relaydesk.install.tools` | semua kecuali `system_exec_root` | Tool yang boleh dipakai token agent baru; `*` untuk semua |
 
-Kunci izin baru: `relaydesk_takeover` (ditanya), `relaydesk_input`, `relaydesk_browser`,
+Kunci izin baru: `relaydesk_takeover` (ditanya, kecuali di mode auto), `relaydesk_input`, `relaydesk_browser`,
 `relaydesk_file_write` (jalan tanpa ditanya dengan `approvals.ask: destructive`; bisa ditambahkan
 ke `approvals.also_ask`), dan `relaydesk_root`, `relaydesk_file_overwrite` (selalu ditanya).
-Saat memasang: `relaydesk_install` (rencana) dan `relaydesk_install_overwrite` selalu ditanya;
-apt sebagai root memakai `remote_root`, dan perubahan `.env`/`config.yaml` memakai
-`agent_settings_access`, keduanya juga selalu ditanya, termasuk di mode auto.
+Saat memasang: `relaydesk_install` (rencana) ditanya kecuali di mode auto, dan
+`relaydesk_install_overwrite` selalu ditanya; apt sebagai root memakai `remote_root` (selalu
+ditanya, juga di mode auto), dan perubahan `.env`/`config.yaml` memakai `agent_settings_access`
+(ditanya kecuali di mode auto).
 
 ## Konektor antar-agen
 

@@ -4,9 +4,9 @@
 //! A model provider is a setting, not code: `providers.<name>` in config.yaml (see
 //! `docs/konfigurasi.md`) and the key in `<home>/.env`. Neither file is written by the file
 //! tools, which refuse them in every mode, so this tool is the one way for the agent to make
-//! that change. It is C-lite's own settings and credentials, so the user is asked every time,
-//! in auto mode too (`agent_settings_access`, never remembered); plan mode and unattended runs
-//! refuse it.
+//! that change. It is C-lite's own settings and credentials (`agent_settings_access`): asked
+//! every time in normal mode and never remembered, run unasked in auto mode (which asks only
+//! about what destroys something); plan mode and unattended runs refuse it.
 //!
 //! The key is an argument the agent never sees again: [`Tool::secret_arguments`] keeps it out of
 //! the stored conversation, the events and the hooks, and it is masked from later output. It
@@ -30,7 +30,8 @@ const DESCRIPTION: &str = "Add a model provider to C-lite's settings so its mode
 OpenAI-compatible (or Anthropic) endpoint with its models and API key, or the key of a built-in provider \
 (openai, anthropic, openrouter, deepseek, gemini, ...). This is a change to C-lite's settings (config.yaml and \
 .env), not to its code: use this tool for it, never write config.yaml or .env yourself and never edit C-lite's \
-source to add a model. The user is asked to approve every time. Typical use: the user gave an API key, you \
+source to add a model. In auto mode it runs without asking; in other modes the user approves it each time. \
+Typical use: the user gave an API key, you \
 checked it works (for example a request to <base_url>/models), and they want it in the picker. \
 Arguments: name (short lowercase id, e.g. 'groq'), base_url (the API root, e.g. https://api.groq.com/openai/v1; \
 not for a built-in provider), api_mode (chat_completions, the default, anthropic_messages or responses), models \

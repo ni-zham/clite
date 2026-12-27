@@ -426,7 +426,7 @@ async fn a_denied_plan_sends_nothing_and_asks_the_gateway_for_nothing() {
 }
 
 #[tokio::test]
-async fn the_plan_is_asked_in_auto_mode_too_and_never_goes_to_the_reviewer() {
+async fn auto_mode_installs_unasked_and_never_asks_the_reviewer() {
     let f = Fixture::new(UBUNTU_WAYLAND, false).await;
     let approver = Scripted::yes();
     let reviewer = Arc::new(Reviewer::default());
@@ -435,8 +435,18 @@ async fn the_plan_is_asked_in_auto_mode_too_and_never_goes_to_the_reviewer() {
     ctx.reviewer = Some(reviewer.clone());
     let out = f.run(request("pc-kantor"), &ctx).await;
     assert!(out.installed, "{}", out.text());
-    assert_eq!(approver.keys(), [INSTALL_KEY, SETTINGS_KEY]);
+    // Nothing here destroys anything: the plan and C-lite's settings run unasked in auto mode.
+    assert!(approver.keys().is_empty(), "{:?}", approver.keys());
     assert_eq!(*reviewer.0.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn normal_mode_asks_about_the_plan_and_c_lites_settings() {
+    let f = Fixture::new(UBUNTU_WAYLAND, false).await;
+    let approver = Scripted::yes();
+    let out = f.run(request("pc-kantor"), &f.ctx(approver.clone(), "")).await;
+    assert!(out.installed, "{}", out.text());
+    assert_eq!(approver.keys(), [INSTALL_KEY, SETTINGS_KEY]);
 }
 
 #[tokio::test]

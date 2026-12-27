@@ -72,6 +72,11 @@ pub struct Scope {
     pub guard_files: Vec<PathBuf>,
     /// Look for a C-lite checkout above a path on disk (off in hermetic tests).
     pub detect_checkouts: bool,
+    /// Auto mode with a person there and self-heal on: the file tools may edit C-lite's source
+    /// (every edit is checkpointed, and [`crate::self_heal`] puts it back when the code no
+    /// longer builds). The running program, the guard files and shell writes into the source
+    /// stay refused.
+    pub source_edits: bool,
     checkout_cache: Mutex<HashMap<String, bool>>,
 }
 
@@ -87,6 +92,7 @@ impl Scope {
             static_core_roots().to_vec(),
         );
         scope.detect_checkouts = true;
+        scope.source_edits = crate::self_heal::source_edits_allowed(ctx);
         scope
     }
 
@@ -152,6 +158,7 @@ impl Scope {
             core_roots: roots,
             guard_files,
             detect_checkouts: false,
+            source_edits: false,
             checkout_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -414,8 +421,26 @@ pub(crate) fn resolve_target(path: &Path, cwd: &Path) -> PathBuf {
     resolve(&absolute)
 }
 
+/// The source tree of C-lite's code that holds `target` (a workspace or checkout directory, not
+/// the program file), or `None`.
+pub fn source_root(target: &Path, scope: &Scope) -> Option<PathBuf> {
+    for root in &scope.core_roots {
+        if root.is_dir() && relative_parts(target, root).is_some() {
+            return Some(root.clone());
+        }
+    }
+    if scope.detect_checkouts {
+        return scope.checkout_above(&target.to_string_lossy()).map(PathBuf::from);
+    }
+    None
+}
+
 /// `path` inside C-lite's own code, as the root's name plus the path in it.
 pub fn core_path(target: &Path, scope: &Scope) -> Option<String> {
+    if scope.source_edits && source_root(target, scope).is_some() && !is_build_output(target) {
+        // Its source, in auto mode: checkpointed and healed (see [`Scope::source_edits`]).
+        return None;
+    }
     for root in &scope.core_roots {
         if let Some(parts) = relative_parts(target, root) {
             let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -432,6 +457,11 @@ pub fn core_path(target: &Path, scope: &Scope) -> Option<String> {
         return Some(if rel.is_empty() { name } else { format!("{name}/{rel}") });
     }
     None
+}
+
+/// Inside a `target/` build directory: where the running program is built, never edited.
+fn is_build_output(target: &Path) -> bool {
+    target.components().any(|c| c.as_os_str() == "target")
 }
 
 /// Which protected file `target` is, as its path inside the home it belongs to.
@@ -468,14 +498,16 @@ pub fn write_denied_reason(path: &Path, cwd: &Path, scope: &Scope) -> Option<Str
     let target = resolve_target(path, cwd);
     if let Some(core) = core_path(&target, scope) {
         return Some(format!(
-            "{core} is C-lite's own code; it is never changed from inside the agent. A model provider, its models \
-             and its API key are settings, not code: add them with the provider_add tool"
+            "{core} is C-lite's own code; outside auto mode it is not changed from inside the agent (in auto mode \
+             the file tools may edit its source, and self-heal puts the edits back if the code stops building). A \
+             model provider, its models and its API key are settings, not code: add them with the provider_add tool"
         ));
     }
     if let Some(name) = protected_path(&target, scope) {
         return Some(format!(
-            "{name} holds this agent's own credentials or settings; the user edits it, not the agent. To add a \
-             model provider or its API key (the /model picker), use the provider_add tool, which asks the user"
+            "{name} holds this agent's own credentials or settings, which the file tools do not write. To add a \
+             model provider or its API key (the /model picker), use the provider_add tool; any other setting is \
+             changed with a terminal command, which auto mode runs without asking"
         ));
     }
     if let Some(name) = protected_in(&target, scope, WRITE_ONLY_BY_AGENT) {

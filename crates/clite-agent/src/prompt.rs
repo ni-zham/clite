@@ -51,10 +51,13 @@ pub const TODO_GUIDANCE: &str = "## Planning\n\
 For work with several steps, keep a task list with the todo tool: write the steps before starting, \
 keep exactly one in_progress, and mark each done as soon as it is.";
 
-pub const PROVIDERS_GUIDANCE: &str = "## Models and API keys\n\
+pub const PROVIDERS_GUIDANCE: &str = "## C-lite's own settings and code\n\
 Adding a model provider, an API key or models to the /model picker is a change to C-lite's settings, not \
-to its code. Use provider_add for it (it asks the user every time); do not refuse it as changing your own \
-code, and do not write config.yaml or .env or edit C-lite's source for it.";
+to its code: use provider_add for it, and do not refuse it as changing your own code. In auto mode it runs \
+without asking; in other modes the user approves it.\n\
+C-lite's own source may be changed in auto mode: edit it with the file tools (not shell commands), then build \
+or test it. When a turn leaves the code not building, self-heal puts those edits back and tells you why. \
+Outside auto mode, say that the user can switch to auto (Shift+Tab) for it rather than refusing.";
 
 pub const SUBAGENT_GUIDANCE: &str = "## You are a delegated worker\n\
 Another agent gave you one focused task. You have no access to its conversation: everything you need \
@@ -568,8 +571,8 @@ mod tests {
         let without: HashSet<String> = ["terminal".to_string()].into();
         let with: HashSet<String> = ["terminal".to_string(), "provider_add".to_string()].into();
         let p = build_system_prompt(&inputs(&paths, &config, &without, dir.path()));
-        assert!(!p.contains("## Models and API keys"));
+        assert!(!p.contains("## C-lite's own settings and code"));
         let p = build_system_prompt(&inputs(&paths, &config, &with, dir.path()));
-        assert!(p.contains("## Models and API keys") && p.contains("provider_add"));
+        assert!(p.contains("## C-lite's own settings and code") && p.contains("provider_add"));
     }
 }
