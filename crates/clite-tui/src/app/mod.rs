@@ -121,6 +121,11 @@ pub enum AppInput {
         history: Option<Vec<Message>>,
     },
     Info(RuntimeInfo),
+    /// A one-line warning from the runtime, shown in the transcript under `title`.
+    Notice {
+        title: String,
+        text: String,
+    },
     /// The conversation so far (at start, on resume).
     History(Vec<Message>),
     Approval {
@@ -407,6 +412,10 @@ impl App {
             }
             AppInput::Withdrawn { id } => self.withdraw(id),
             AppInput::Models(choices) => self.open_model_picker(choices),
+            AppInput::Notice { title, text } => {
+                self.transcript.push_system(&title, &text, Level::Warn);
+                self.scroll = Scroll::Follow;
+            }
             AppInput::Sessions(sessions) => self.open_session_picker(sessions),
             AppInput::Todos(todos) => {
                 let lines: Vec<TodoLine> = todos

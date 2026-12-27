@@ -986,3 +986,11 @@ fn a_withdrawn_question_leaves_the_screen() {
     h.send(AppInput::Withdrawn { id: 3 });
     assert!(h.app.dialogs.is_empty());
 }
+
+#[test]
+fn a_runtime_notice_is_shown_as_a_warning() {
+    let mut h = Harness::new();
+    h.send(AppInput::Notice { title: "auto".into(), text: "config.yaml sets approvals.ask to all".into() });
+    let shown = format!("{:?}", h.app.transcript);
+    assert!(shown.contains("approvals.ask to all"), "{shown}");
+}

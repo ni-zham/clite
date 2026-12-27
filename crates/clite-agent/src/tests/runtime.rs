@@ -566,3 +566,19 @@ async fn slash_hosts_lists_the_inventory() {
     assert!(r.text.contains("No hosts configured"), "{}", r.text);
     assert_eq!(r.data["hosts"], serde_json::json!([]));
 }
+
+#[test]
+fn out_of_the_box_auto_mode_asks_only_about_destructive_actions() {
+    use clite_core::PermissionMode;
+    // The built-in defaults never ask about every change.
+    let defaults = Config::default();
+    assert_eq!(defaults.get_str("approvals.ask"), "destructive");
+    assert!(defaults.get_str("approvals.edits").is_empty());
+    assert!(clite_tools::gate::asks_only_destructive(&defaults));
+    assert!(crate::runtime::mode_hint(&defaults, PermissionMode::Auto).is_none());
+    // A config that asks about everything gets a hint when auto mode comes on, and is left as it is.
+    let all = config("approvals:\n  ask: all\n  edits: all\n");
+    let hint = crate::runtime::mode_hint(&all, PermissionMode::Auto).unwrap();
+    assert!(hint.contains("approvals.ask and approvals.edits"), "{hint}");
+    assert!(crate::runtime::mode_hint(&all, PermissionMode::Normal).is_none());
+}

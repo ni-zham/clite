@@ -197,6 +197,10 @@ Yang masih ditanya (reviewer dulu bila bisa, lalu pengguna):
   dan akses router jalan tanpa ditanya di mode auto);
 - tool MCP yang menghapus, root, menimpa, bertanda `destructiveHint`, atau ada di `always_ask`.
 
+Bawaannya `approvals.ask: destructive` dan `approvals.edits` kosong. Kalau `config.yaml` berisi
+`approvals.ask: all` atau `approvals.edits: all`, mode auto tetap menanyakan semua perubahan; C-lite
+tidak mengubah nilai itu sendiri, tetapi TUI memberi tahu saat kamu pindah ke mode auto.
+
 Di mode auto agen juga boleh mengubah kode C-lite sendiri, lewat tool file saja. Pengamannya
 self-heal: setiap edit dicatat di checkpoint, dan di akhir giliran C-lite menjalankan
 `cargo check --workspace` di source yang diubah. Kalau gagal, semua file source yang diubah

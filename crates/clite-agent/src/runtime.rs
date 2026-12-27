@@ -448,6 +448,12 @@ impl Runtime {
     pub fn set_mode(&self, mode: PermissionMode) -> Result<PermissionMode, String> {
         if self.mode.set(mode) { Ok(mode) } else { Err(BYPASS_NEEDS_FLAG.to_string()) }
     }
+    /// A line for the user on switching to `mode`, when the config keeps it from acting as
+    /// expected: auto mode asks only about destructive actions, unless `approvals.ask: all` or
+    /// `approvals.edits: all` (set by the user; never written by C-lite) asks about more.
+    pub fn mode_hint(&self, mode: PermissionMode) -> Option<String> {
+        mode_hint(&self.config(), mode)
+    }
     /// Step to the next mode (Shift+Tab) and return it.
     pub fn cycle_mode(&self) -> PermissionMode {
         self.mode.cycle()
@@ -1032,4 +1038,21 @@ pub struct ModelGroup {
     pub name: String,
     pub display_name: String,
     pub models: Vec<String>,
+}
+
+/// See [`Runtime::mode_hint`].
+pub fn mode_hint(config: &Config, mode: PermissionMode) -> Option<String> {
+    if mode != PermissionMode::Auto {
+        return None;
+    }
+    let all = |key: &str| config.get_str(key).trim().eq_ignore_ascii_case("all");
+    let keys: Vec<&str> = ["approvals.ask", "approvals.edits"].into_iter().filter(|k| all(k)).collect();
+    if keys.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "config.yaml sets {} to all, so auto mode still asks about every change, not only destructive ones. \
+         Remove it to ask only about destructive actions.",
+        keys.join(" and ")
+    ))
 }

@@ -631,8 +631,11 @@ impl Driver {
                             set_mouse(on);
                         }
                         Effect::CycleMode => {
-                            self.runtime.cycle_mode();
+                            let mode = self.runtime.cycle_mode();
                             let _ = self.tx.send(AppInput::Info(runtime_info(&self.runtime)));
+                            if let Some(text) = self.runtime.mode_hint(mode) {
+                                let _ = self.tx.send(AppInput::Notice { title: "auto".into(), text });
+                            }
                         }
                         Effect::Redraw => {
                             term.clear()?;
