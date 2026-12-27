@@ -149,10 +149,19 @@ pub fn is_optional_key(key: &str) -> bool {
 /// owner's rule, 2026-12-27: auto asks only about what destroys something): C-lite's own
 /// settings and credentials (config.yaml, .env, its own command line, the approval settings
 /// included, so `provider_add` too), installing RelayDesk on a PC and taking one over, and
-/// watching the screen to learn a skill. Deletes, overwrites, root, unreadable commands,
-/// protected paths, the strict router classes and MCP tools that delete still ask in auto.
-pub const AUTO_FREE_KEYS: &[&str] =
-    &[self_access::SELF_ACCESS_KEY, "relaydesk_install", "relaydesk_takeover", "computer_watch"];
+/// watching the screen to learn a skill, and the router's firewall, users and passwords, and how
+/// it is reached (the owner's "bebasin juga"). Deletes, overwrites, root, unreadable commands,
+/// protected paths, the router's removals, reboots, resets and scripts, and MCP tools that
+/// delete still ask in auto.
+pub const AUTO_FREE_KEYS: &[&str] = &[
+    self_access::SELF_ACCESS_KEY,
+    "relaydesk_install",
+    "relaydesk_takeover",
+    "computer_watch",
+    "mikrotik_firewall",
+    "mikrotik_credentials",
+    "mikrotik_access",
+];
 
 /// Whether `key` runs without a prompt in `ctx`'s mode: auto mode, with a person there, and a
 /// key of [`AUTO_FREE_KEYS`].
@@ -181,7 +190,13 @@ fn runs_unasked(keys: &BTreeSet<String>, ctx: &ToolContext) -> bool {
 /// every key is one auto mode frees ([`AUTO_FREE_KEYS`]; an ordinary MCP call's key is not
 /// enough, since a strict MCP call is one that deletes, runs as root or overwrites).
 fn strict_runs_unasked(keys: &BTreeSet<String>, ctx: &ToolContext) -> bool {
-    !keys.is_empty() && keys.iter().all(|k| auto_free(k, ctx)) && runs_unasked(keys, ctx)
+    let freed = |k: &String| {
+        auto_free(k, ctx) || (is_optional_key(k) && !k.starts_with(MCP_CALL_PREFIX) && !k.starts_with("mcp_"))
+    };
+    !keys.is_empty()
+        && keys.iter().any(|k| auto_free(k, ctx))
+        && keys.iter().all(freed)
+        && runs_unasked(keys, ctx)
 }
 
 /// Keys a yes is never remembered for: C-lite's own settings and the protected paths.

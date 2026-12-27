@@ -186,13 +186,15 @@ boleh menyentuh layar tanpa `computer.allow_remote`.
 
 Di mode auto (Shift+Tab), dengan pengguna di depan layar, yang tidak merusak jalan tanpa ditanya:
 pengaturan dan kredensial C-lite sendiri (`config.yaml`, `.env`, termasuk aturan `approvals.*`, dan
-`provider_add`), memasang RelayDesk dan mengambil alih PC, serta merekam layar untuk belajar skill.
+`provider_add`), memasang RelayDesk dan mengambil alih PC, merekam layar untuk belajar skill, dan
+perubahan firewall, user/password serta akses router.
 Yang masih ditanya (reviewer dulu bila bisa, lalu pengguna):
 
 - perintah yang menghapus, menimpa atau mengosongkan data, dan perintah yang tidak bisa dibaca;
 - root atau administrator di mesin lain, dan menimpa file atau RelayDesk yang sudah ada;
 - path terlindung (`.git`, file startup shell);
-- router: remove/unset/reset/disable dan aksi ketat (user, firewall, reboot, skrip, akses);
+- router: remove/unset/reset/disable, reboot/upgrade/restore, dan skrip (firewall, user/password
+  dan akses router jalan tanpa ditanya di mode auto);
 - tool MCP yang menghapus, root, menimpa, bertanda `destructiveHint`, atau ada di `always_ask`.
 
 Di mode auto agen juga boleh mengubah kode C-lite sendiri, lewat tool file saja. Pengamannya

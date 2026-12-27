@@ -214,6 +214,34 @@ async fn auto_mode_lets_the_reviewer_pass_plain_changes_only() {
 }
 
 #[tokio::test]
+async fn auto_mode_changes_firewall_users_and_access_unasked_but_not_removals_or_reboots() {
+    // The owner's rule: in auto mode only what destroys something is asked about.
+    let (home, log) = plain_home(PASSWORD).await;
+    let user = FakeUser::answering(ApprovalChoice::Deny);
+    let reviewer = FakeReviewer::new(ReviewVerdict::Allow);
+    let mut ctx = home.auto(&user, &reviewer);
+    let mut config = (*ctx.config).clone();
+    config.set("approvals.ask", serde_yaml::Value::String("destructive".into()));
+    ctx.config = Arc::new(config);
+    for command in [
+        "/ip/firewall/filter/add chain=input action=drop",
+        "/user/set admin password=fake-new-password-not-real",
+        "/ip/service/set ssh port=2222",
+    ] {
+        let out = parse(&MikrotikTool.call(json!({"command": command}), &ctx).await);
+        // Reached the router (the fake one may not know every menu): nothing blocked it.
+        assert_ne!(out["status"], "blocked", "{command}: {out}");
+    }
+    assert!(user.asked().is_empty() && reviewer.seen.lock().unwrap().is_empty(), "nobody was asked");
+    for command in ["/ip/firewall/filter/remove .id=*1", "/system/reboot", "/system/script/run s1"] {
+        let out = parse(&MikrotikTool.call(json!({"command": command}), &ctx).await);
+        assert!(out.get("error").is_some() || out["status"] == "blocked", "{command}: {out}");
+    }
+    assert_eq!(user.asked().len(), 3, "removals, reboots and scripts are still asked");
+    assert_eq!(log.commands(), vec!["/ip/firewall/filter/add", "/user/set", "/ip/service/set"]);
+}
+
+#[tokio::test]
 async fn auto_mode_honours_a_reviewer_block() {
     let (home, log) = plain_home(PASSWORD).await;
     let user = FakeUser::answering(ApprovalChoice::Once);
