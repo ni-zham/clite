@@ -29,6 +29,7 @@ Cara kerja di dalam, dan alasan di balik keputusan.
 | --- | --- |
 | [Arsitektur](rancangan/arsitektur.md) | Peta crate dan alur satu giliran |
 | [Konektor antar-agen](rancangan/konektor-antar-agen.md) | Rancangan A2A: jaringan, identitas, siklus tugas, izin |
+| [RelayDesk](rancangan/relaydesk.md) | Rancangan (belum dibangun): RelayDesk sebagai modul opsional lewat MCP, izin, lease, versi |
 
 ## Lainnya
 
