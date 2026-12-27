@@ -180,8 +180,49 @@ pub trait Tool: Send + Sync {
     fn winds_down(&self) -> bool {
         false
     }
+    /// Top-level arguments that carry a secret (an API key). The tool gets their values; the
+    /// stored conversation, the events, the hooks and every later model call see
+    /// [`SECRET_PLACEHOLDER`] in their place, and the values are masked from later output.
+    fn secret_arguments(&self) -> &'static [&'static str] {
+        &[]
+    }
     /// Run the tool. Returns the text that enters the conversation (usually JSON).
     async fn call(&self, args: Value, ctx: &ToolContext) -> String;
+}
+
+/// What a secret argument (see [`Tool::secret_arguments`]) reads as outside the tool.
+pub const SECRET_PLACEHOLDER: &str = "[secret, kept out of the conversation]";
+
+/// `args` with each of `names` that holds a non-empty string replaced by
+/// [`SECRET_PLACEHOLDER`], and the values taken out, in order.
+pub fn mask_secret_arguments(args: &Value, names: &[&str]) -> (Value, Vec<String>) {
+    let mut masked = args.clone();
+    let mut values = Vec::new();
+    if let Value::Object(map) = &mut masked {
+        for name in names {
+            if let Some(Value::String(v)) = map.get(*name)
+                && !v.trim().is_empty()
+                && v != SECRET_PLACEHOLDER
+            {
+                values.push(v.clone());
+                map.insert(name.to_string(), Value::String(SECRET_PLACEHOLDER.into()));
+            }
+        }
+    }
+    (masked, values)
+}
+
+/// Put the secret values of `original` back into `args` where `args` still holds the
+/// placeholder (a hook may have changed the other arguments).
+pub fn restore_secret_arguments(args: &mut Value, original: &Value, names: &[&str]) {
+    let (Value::Object(map), Value::Object(from)) = (args, original) else { return };
+    for name in names {
+        if map.get(*name).and_then(Value::as_str) == Some(SECRET_PLACEHOLDER)
+            && let Some(v) = from.get(*name)
+        {
+            map.insert(name.to_string(), v.clone());
+        }
+    }
 }
 
 /// `{"error": message}` as a tool result.

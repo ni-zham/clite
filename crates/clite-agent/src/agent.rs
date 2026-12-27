@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use clite_core::{
     ActionReviewer, AgentEvent, Approver, ChatRequest, Config, Delegator, EventSink, FinishReason, Message,
     ModeCell, NormalizedResponse, Paths, PermissionMode, Provider, ProviderError, RequestParams, Role,
-    SessionState, StatusKind, StreamChunk, Tool, ToolCall, ToolContext, ToolSchema, Usage, tool_error,
+    SECRET_PLACEHOLDER, SessionState, StatusKind, StreamChunk, Tool, ToolCall, ToolContext, ToolSchema,
+    Usage, mask_secret_arguments, restore_secret_arguments, tool_error,
 };
 use clite_providers::Route;
 use futures::StreamExt;
@@ -1291,8 +1292,11 @@ impl Agent {
                     "the response hit the output limit while writing a tool call",
                 );
             }
-            self.append_and_emit(response.to_assistant_message());
-            st.calls.extend(response.tool_calls.iter().cloned());
+            // A secret argument (an API key for provider_add) reaches the tool and nothing else.
+            let mut stored = response.to_assistant_message();
+            self.mask_secret_calls(&mut stored);
+            st.calls.extend(stored.tool_calls.iter().cloned());
+            self.append_and_emit(stored);
             let results = self.run_tool_round(st, &response.tool_calls).await;
             for r in results {
                 self.append_and_emit(r);
@@ -1353,6 +1357,48 @@ impl Agent {
         self.tools.iter().find(|t| t.name() == name).cloned()
     }
 
+    /// The secret arguments of `name`'s tool (see [`Tool::secret_arguments`]).
+    fn secret_arguments(&self, name: &str) -> &'static [&'static str] {
+        self.find_tool(name).map(|t| t.secret_arguments()).unwrap_or(&[])
+    }
+
+    /// Replace the secret arguments of `message`'s tool calls with the placeholder, in the
+    /// calls and in what the provider replays (`provider_data`), and have every later output
+    /// mask their values.
+    fn mask_secret_calls(&self, message: &mut Message) {
+        let mut secrets: Vec<String> = Vec::new();
+        for call in message.tool_calls.iter_mut() {
+            let names = self.secret_arguments(&call.name);
+            if names.is_empty() {
+                continue;
+            }
+            let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else { continue };
+            let (masked, values) = mask_secret_arguments(&args, names);
+            if values.is_empty() {
+                continue;
+            }
+            call.arguments = masked.to_string();
+            secrets.extend(values);
+        }
+        if secrets.is_empty() {
+            return;
+        }
+        for value in &secrets {
+            clite_tools::gate::register_credential_value(value);
+        }
+        if let Some(data) = message.provider_data.take() {
+            let mut text = data.to_string();
+            for value in &secrets {
+                let inner = Value::String(value.clone()).to_string();
+                let inner = &inner[1..inner.len() - 1];
+                if !inner.is_empty() {
+                    text = text.replace(inner, SECRET_PLACEHOLDER);
+                }
+            }
+            message.provider_data = serde_json::from_str(&text).ok().or(Some(data));
+        }
+    }
+
     fn reviewer(&self, mode: PermissionMode) -> Option<Arc<dyn ActionReviewer>> {
         (mode == PermissionMode::Auto).then(|| {
             Arc::new(crate::reviewer::AgentReviewer::new(self.weak_self.clone())) as Arc<dyn ActionReviewer>
@@ -1406,10 +1452,13 @@ impl Agent {
             return messages::cancelled_result();
         }
         let events = self.events();
+        let secret_names = self.secret_arguments(&call.name);
+        // What the events, the hooks and the ledger see: the secrets masked.
+        let (shown, _) = mask_secret_arguments(&args, secret_names);
         events.emit(AgentEvent::ToolStart {
             call_id: call.id.clone(),
             name: call.name.clone(),
-            args: args.clone(),
+            args: shown.clone(),
         });
         let started = Instant::now();
         let result = match self.find_tool(&call.name) {
@@ -1417,7 +1466,7 @@ impl Agent {
             Some(tool) if self.mode() == PermissionMode::Plan && !allowed_in_plan(tool.as_ref()) => {
                 tool_error(clite_tools::gate::PLAN_REFUSAL)
             }
-            Some(_) if let Some(skipped) = self.gate_before(&call.name, &args) => skipped,
+            Some(_) if let Some(skipped) = self.gate_before(&call.name, &shown) => skipped,
             Some(tool) => {
                 let ctx = self.tool_context(&call.id, cancel);
                 let hook = crate::ext::ToolHookCall {
@@ -1428,11 +1477,13 @@ impl Agent {
                     tool_call_id: &call.id,
                     cwd: &self.setup.cwd,
                 };
-                match hook.before(args.clone()).await {
+                match hook.before(shown.clone()).await {
                     Err(blocked) => blocked,
                     Ok(hook_args) => {
                         let started = Instant::now();
-                        let mut running = tool.call(hook_args.clone(), &ctx);
+                        let mut call_args = hook_args.clone();
+                        restore_secret_arguments(&mut call_args, &args, secret_names);
+                        let mut running = tool.call(call_args, &ctx);
                         let result = tokio::select! {
                             r = &mut running => r,
                             _ = cancel.cancelled() => {
@@ -1459,7 +1510,7 @@ impl Agent {
         events.emit(AgentEvent::ToolComplete {
             call_id: call.id.clone(),
             name: call.name.clone(),
-            args,
+            args: shown,
             result: result.clone(),
             seconds: started.elapsed().as_secs_f64(),
         });

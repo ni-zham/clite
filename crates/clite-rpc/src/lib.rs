@@ -18,7 +18,6 @@ mod methods;
 mod peer;
 pub mod protocol;
 pub mod replay;
-mod secrets;
 pub mod server;
 pub mod session;
 pub mod stdio;

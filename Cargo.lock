@@ -1224,6 +1224,7 @@ dependencies = [
  "clite-computer",
  "clite-core",
  "clite-cron",
+ "clite-providers",
  "dirs 6.0.0",
  "fancy-regex",
  "futures",

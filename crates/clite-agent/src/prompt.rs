@@ -51,6 +51,11 @@ pub const TODO_GUIDANCE: &str = "## Planning\n\
 For work with several steps, keep a task list with the todo tool: write the steps before starting, \
 keep exactly one in_progress, and mark each done as soon as it is.";
 
+pub const PROVIDERS_GUIDANCE: &str = "## Models and API keys\n\
+Adding a model provider, an API key or models to the /model picker is a change to C-lite's settings, not \
+to its code. Use provider_add for it (it asks the user every time); do not refuse it as changing your own \
+code, and do not write config.yaml or .env or edit C-lite's source for it.";
+
 pub const SUBAGENT_GUIDANCE: &str = "## You are a delegated worker\n\
 Another agent gave you one focused task. You have no access to its conversation: everything you need \
 is in the task below. Do the task, then reply with a self-contained report: what you did, what you \
@@ -390,6 +395,9 @@ pub fn build_tiers(inputs: &PromptInputs) -> PromptTiers {
     if tools.contains("session_search") {
         stable.push(SESSION_SEARCH_GUIDANCE.into());
     }
+    if tools.contains("provider_add") {
+        stable.push(PROVIDERS_GUIDANCE.into());
+    }
     if has_skills_tool(tools) {
         stable.push(SKILLS_GUIDANCE.into());
     }
@@ -550,5 +558,18 @@ mod tests {
         let t = "a".repeat(100) + &"b".repeat(100);
         let out = truncate_middle(&t, 100, "x");
         assert!(out.starts_with("aaa") && out.ends_with("bbb") && out.contains("truncated"));
+    }
+
+    #[test]
+    fn model_settings_are_not_called_code_when_provider_add_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path());
+        let config = Config::default();
+        let without: HashSet<String> = ["terminal".to_string()].into();
+        let with: HashSet<String> = ["terminal".to_string(), "provider_add".to_string()].into();
+        let p = build_system_prompt(&inputs(&paths, &config, &without, dir.path()));
+        assert!(!p.contains("## Models and API keys"));
+        let p = build_system_prompt(&inputs(&paths, &config, &with, dir.path()));
+        assert!(p.contains("## Models and API keys") && p.contains("provider_add"));
     }
 }

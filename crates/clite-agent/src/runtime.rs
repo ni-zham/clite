@@ -165,6 +165,8 @@ pub struct Runtime {
     pub(crate) mode: Arc<ModeCell>,
     /// The `/goal` in progress, if any.
     pub(crate) goal: Mutex<Option<Goal>>,
+    /// The [`clite_core::config::providers_generation`] the config's `providers` were read at.
+    pub(crate) providers_seen: std::sync::atomic::AtomicU64,
 }
 
 /// A turn that is about to run. The session is busy from the moment it has one, and
@@ -328,6 +330,7 @@ impl Runtime {
             tool_progress: Mutex::new(None),
             mode,
             goal: Mutex::new(None),
+            providers_seen: std::sync::atomic::AtomicU64::new(clite_core::config::providers_generation()),
             options,
         };
         let agent = runtime.make_agent(session_id, parts.route, parts.provider);
@@ -338,6 +341,7 @@ impl Runtime {
     }
 
     pub(crate) fn setup(&self) -> AgentSetup {
+        self.refresh_providers();
         AgentSetup {
             paths: self.options.paths.clone(),
             config: Arc::new(self.config.read().unwrap().clone()),
@@ -792,18 +796,38 @@ impl Runtime {
     pub fn recent_sessions(&self, limit: usize) -> Vec<SessionInfo> {
         self.store.as_ref().and_then(|s| s.list_sessions(limit, false).ok()).unwrap_or_default()
     }
-    /// Models offered by the `/model` picker for the current provider.
+    /// Models offered by the `/model` picker: the current provider's, then those of every other
+    /// provider that is ready to use, as `provider:model` (what `/model provider:model` takes).
     pub fn available_models(&self) -> Vec<String> {
         let route = self.agent().route();
-        let mut models =
-            crate::deps::list_models(&self.options.paths, &self.config.read().unwrap(), &route.provider);
+        let config = self.config();
+        let mut models = crate::deps::list_models(&self.options.paths, &config, &route.provider);
         if !route.model.is_empty() && !models.contains(&route.model) {
             models.insert(0, route.model.clone());
+        }
+        for (provider, list) in other_ready_providers(&self.options.paths, &config, &route.provider) {
+            models.extend(list.into_iter().map(|m| format!("{provider}:{m}")));
         }
         models
     }
     pub fn config(&self) -> Config {
+        self.refresh_providers();
         self.config.read().unwrap().clone()
+    }
+
+    /// Take the `providers` section of config.yaml again when a tool changed it on disk
+    /// (`provider_add`), so the picker and `/model provider:model` know the new provider
+    /// without a restart. The rest of the in-memory config stays as it is.
+    pub(crate) fn refresh_providers(&self) {
+        use std::sync::atomic::Ordering;
+        let now = clite_core::config::providers_generation();
+        if self.providers_seen.swap(now, Ordering::SeqCst) == now {
+            return;
+        }
+        let Ok(saved) = Config::load(&self.options.paths.config_file()) else { return };
+        if let Some(providers) = saved.get("providers").cloned() {
+            self.config.write().unwrap().set("providers", providers);
+        }
     }
 
     /// Attach a picture or a PDF to the next message. Returns a short description. Both are
@@ -964,4 +988,23 @@ fn start_mode(options: &RuntimeOptions, config: &Config) -> ModeCell {
         PermissionMode::from_setting(setting)
     });
     ModeCell::new(mode, false)
+}
+
+/// The providers other than `current` that can be used now, with their models: those added in
+/// config.yaml (with their key, if they take one) and the bundled ones whose key is set.
+pub(crate) fn other_ready_providers(
+    paths: &Paths,
+    config: &Config,
+    current: &str,
+) -> Vec<(String, Vec<String>)> {
+    clite_providers::list_profiles(config)
+        .into_iter()
+        .filter(|p| p.name != current && p.api_mode != clite_providers::API_MODE_MOCK)
+        .filter(|p| (p.from_config || !p.auth_none) && p.is_configured(paths))
+        .map(|p| {
+            let models = crate::deps::list_models(paths, config, &p.name);
+            (p.name, models)
+        })
+        .filter(|(_, models)| !models.is_empty())
+        .collect()
 }

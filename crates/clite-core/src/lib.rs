@@ -13,6 +13,7 @@ pub mod messaging;
 pub mod paths;
 pub mod process;
 pub mod provider;
+pub mod secrets;
 pub mod signals;
 pub mod time;
 pub mod tool;
@@ -29,7 +30,10 @@ pub use lock::{FileLock, InstanceLock, NamedLocks};
 pub use paths::Paths;
 pub use provider::{ChunkFn, Provider};
 pub use time::seconds;
-pub use tool::{Delegator, SessionState, Tool, ToolContext, tool_error, tool_result};
+pub use tool::{
+    Delegator, SECRET_PLACEHOLDER, SessionState, Tool, ToolContext, mask_secret_arguments,
+    restore_secret_arguments, tool_error, tool_result,
+};
 pub use types::*;
 
 pub use async_trait::async_trait;

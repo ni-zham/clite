@@ -32,6 +32,7 @@ mod persistence;
 mod queue;
 mod recovery;
 mod runtime;
+mod secrets;
 mod turn_loop;
 
 // ── scripted provider ────────────────────────────────────────────────────────────────────

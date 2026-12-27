@@ -1,8 +1,10 @@
-//! Writing `.env` (credentials). Values are never read back to a client.
+//! Writing `.env` (credentials). Values are never read back to a client or the model.
+//!
+//! Shared by the clients (`setup.apply`, `secrets.set`) and the `provider_add` tool.
 
-use clite_core::{FileLock, Paths};
+use crate::{FileLock, Paths};
 
-fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
         && !name.starts_with(|c: char| c.is_ascii_digit())
@@ -31,7 +33,7 @@ fn edit<R>(paths: &Paths, change: impl FnOnce(&mut Vec<String>) -> (R, bool)) ->
     let (result, changed) = change(&mut lines);
     if changed {
         let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
-        clite_core::io::atomic_write_private(&file, text.as_bytes())?;
+        crate::io::atomic_write_private(&file, text.as_bytes())?;
     }
     Ok(result)
 }

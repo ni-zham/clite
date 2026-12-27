@@ -53,6 +53,7 @@ const CLI_INCLUDES: &[&str] = &[
     "messaging",
     "computer",
     "agents",
+    "providers",
 ];
 const CRON_INCLUDES: &[&str] = &[
     "terminal",
@@ -164,6 +165,14 @@ pub const TOOLSETS: &[ToolsetSpec] = &[
         name: "agents",
         description: "Pass work to other AI agents over A2A (Hermes, a hub such as Nexa)",
         tools: &["a2a_list", "a2a_send", "a2a_task", "a2a_cancel"],
+        includes: &[],
+    },
+    // In the CLI and gateway toolsets; a gateway session may use it only with
+    // `provider_add.allow_remote: true`. Not for cron runs or subagents.
+    ToolsetSpec {
+        name: "providers",
+        description: "Add a model provider and its API key to C-lite's settings (the /model picker)",
+        tools: &["provider_add"],
         includes: &[],
     },
     // Not in any platform toolset: enable it with `toolsets: [..., mikrotik]`.

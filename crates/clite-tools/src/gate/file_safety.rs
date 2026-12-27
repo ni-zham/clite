@@ -467,11 +467,15 @@ fn protected_in(target: &Path, scope: &Scope, list: &[&str]) -> Option<String> {
 pub fn write_denied_reason(path: &Path, cwd: &Path, scope: &Scope) -> Option<String> {
     let target = resolve_target(path, cwd);
     if let Some(core) = core_path(&target, scope) {
-        return Some(format!("{core} is C-lite's own code; it is never changed from inside the agent"));
+        return Some(format!(
+            "{core} is C-lite's own code; it is never changed from inside the agent. A model provider, its models \
+             and its API key are settings, not code: add them with the provider_add tool"
+        ));
     }
     if let Some(name) = protected_path(&target, scope) {
         return Some(format!(
-            "{name} holds this agent's own credentials or settings; the user edits it, not the agent"
+            "{name} holds this agent's own credentials or settings; the user edits it, not the agent. To add a \
+             model provider or its API key (the /model picker), use the provider_add tool, which asks the user"
         ));
     }
     if let Some(name) = protected_in(&target, scope, WRITE_ONLY_BY_AGENT) {

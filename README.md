@@ -95,7 +95,7 @@ Workspace Cargo dengan 17 crate di `crates/`:
 | `clite-cli` | Binary `clite-rust`: argumen, subcommand, logging |
 | `clite-core` | Tipe pesan, trait Provider/Tool, konfigurasi, path home, mode izin, hook |
 | `clite-providers` | Provider model: Chat Completions kompatibel OpenAI (OpenAI, OpenRouter, DeepSeek, Gemini, Groq, Mistral, Ollama, endpoint kustom, dan lainnya), Anthropic Messages, mock offline |
-| `clite-tools` | Tool bawaan (file, terminal, process, execute_code, todo, web, skills, delegate_task, mikrotik, artex, computer) dan gerbang persetujuan |
+| `clite-tools` | Tool bawaan (file, terminal, process, execute_code, todo, web, skills, delegate_task, provider_add, mikrotik, artex, computer) dan gerbang persetujuan |
 | `clite-agent` | Loop agent, retry dan fallback, kompresi konteks, subagent, prompt sistem, runtime sesi, slash command |
 | `clite-state` | Penyimpanan sesi (SQLite + FTS5), `MEMORY.md`/`USER.md`, jurnal sesi |
 | `clite-memory` | Memori jangka panjang: vault fakta, episode, pelajaran dan open loop, graf relasi antar hal, recall hibrida, konsolidasi |

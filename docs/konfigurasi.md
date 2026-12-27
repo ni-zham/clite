@@ -31,6 +31,17 @@ dari `.env`.
 
 Nama provider bawaan dan status kredensialnya: `clite-rust providers`.
 
+Agent bisa menambah provider sendiri lewat tool `provider_add` (toolset `providers`), misalnya
+setelah mencoba sebuah API key: tool itu menulis `providers.<nama>` ke `config.yaml` dan key-nya
+ke `.env` (hanya nama variabelnya yang masuk `config.yaml`). Karena ini pengaturan C-lite sendiri,
+pengguna ditanya setiap kali, juga di mode auto; mode plan dan run tanpa pengguna menolaknya. Key
+tidak ikut tersimpan di riwayat percakapan, event, maupun hook, dan disamarkan dari keluaran
+berikutnya. Provider baru langsung muncul di picker `/model` sebagai `nama:model`.
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `provider_add.allow_remote` | `false` | Izinkan `provider_add` dari sesi gateway (Telegram dan lain-lain), bukan hanya terminal dan aplikasi desktop |
+
 ## Agent
 
 | Kunci | Bawaan | Isi |

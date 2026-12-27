@@ -44,6 +44,7 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(process::ProcessTool),
         Arc::new(code::ExecuteCodeTool),
         Arc::new(todo::TodoTool),
+        Arc::new(providers::ProviderAddTool),
         Arc::new(clarify::ClarifyTool),
         Arc::new(delegate::DelegateTaskTool),
         Arc::new(web::WebFetchTool),

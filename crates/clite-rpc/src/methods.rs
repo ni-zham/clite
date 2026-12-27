@@ -21,9 +21,9 @@ use clite_tools::tools::skills::skill_files;
 use crate::hub::{Hub, SessionSpec};
 use crate::protocol::{NOT_CONFIGURED, PROTOCOL_VERSION, RpcError, invalid_params};
 use crate::replay::EventLog;
-use crate::secrets;
 use crate::server::{Reply, RpcServer};
 use crate::session::{RpcSession, Submitted};
+use clite_core::secrets;
 
 type Outcome = Result<Value, RpcError>;
 

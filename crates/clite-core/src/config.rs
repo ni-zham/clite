@@ -121,6 +121,21 @@ pub fn read_user_settings(path: &Path) -> anyhow::Result<Value> {
     }
 }
 
+/// Bumped each time a tool writes the model providers into the user's config.yaml
+/// (`provider_add`), so a running session sees them without a restart: see
+/// [`providers_generation`].
+static PROVIDERS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Say that the `providers` (and `model`) sections of config.yaml changed on disk.
+pub fn note_providers_changed() {
+    PROVIDERS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// How many times [`note_providers_changed`] was called in this process.
+pub fn providers_generation() -> u64 {
+    PROVIDERS_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Change the user's file at `path`: `change` gets what it says (no defaults), and what it made
 /// of that is written back. The file is locked from the read to the write, also against other
 /// processes, so of two changes made at the same time neither is lost.
