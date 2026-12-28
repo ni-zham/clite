@@ -29,6 +29,8 @@ struct State {
     callbacks: Vec<(String, String)>,
     files: Vec<(String, String, String)>,
     typing: usize,
+    /// Every reaction: chat, message, emoji (`None` took it off).
+    reactions: Vec<(String, String, Option<String>)>,
     inbox: Option<Inbox>,
     /// Inbound files by id, for [`Platform::fetch_attachment`].
     uploads: std::collections::HashMap<String, Vec<u8>>,
@@ -81,17 +83,19 @@ impl LocalAdapter {
         }
     }
 
-    /// A message from `user_id` in their direct chat.
-    pub fn inject(&self, user_id: &str, text: &str) {
-        self.inject_from(Self::source(user_id, ChatType::Dm, None), text);
+    /// A message from `user_id` in their direct chat. Returns its id.
+    pub fn inject(&self, user_id: &str, text: &str) -> String {
+        self.inject_from(Self::source(user_id, ChatType::Dm, None), text)
     }
 
-    pub fn inject_from(&self, source: SessionSource, text: &str) {
+    pub fn inject_from(&self, source: SessionSource, text: &str) -> String {
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let event = MessageEvent { text: text.into(), source, message_id: id, ..MessageEvent::default() };
+        let event =
+            MessageEvent { text: text.into(), source, message_id: id.clone(), ..MessageEvent::default() };
         if let Some(inbox) = &self.state.lock().unwrap().inbox {
             let _ = inbox.send(Inbound::Message(event));
         }
+        id
     }
 
     pub fn press(&self, source: SessionSource, data: &str, message_id: &str) {
@@ -143,6 +147,31 @@ impl LocalAdapter {
     pub fn files(&self) -> Vec<(String, String, String)> {
         self.state.lock().unwrap().files.clone()
     }
+    /// The emoji message `message_id` was marked with, in order (`None` took the mark off).
+    pub fn reactions_on(&self, message_id: &str) -> Vec<Option<String>> {
+        let state = self.state.lock().unwrap();
+        state.reactions.iter().filter(|(_, m, _)| m == message_id).map(|(_, _, e)| e.clone()).collect()
+    }
+
+    /// Wait until message `message_id` carries `emoji`; its marks so far either way.
+    pub async fn wait_reaction(
+        &self,
+        message_id: &str,
+        emoji: &str,
+        timeout: Duration,
+    ) -> Vec<Option<String>> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.changed.notified();
+            let marks = self.reactions_on(message_id);
+            if marks.last().and_then(|m| m.as_deref()) == Some(emoji)
+                || tokio::time::timeout_at(deadline, notified).await.is_err()
+            {
+                return marks;
+            }
+        }
+    }
+
     pub fn typing_count(&self) -> usize {
         self.state.lock().unwrap().typing
     }
@@ -281,6 +310,12 @@ impl Platform for LocalAdapter {
             }
             None => false,
         }
+    }
+    async fn react(&self, chat_id: &str, message_id: &str, emoji: Option<&str>) -> bool {
+        let reaction = (chat_id.to_string(), message_id.to_string(), emoji.map(str::to_string));
+        self.state.lock().unwrap().reactions.push(reaction);
+        self.changed.notify_waiters();
+        true
     }
     async fn answer_callback(&self, callback_id: &str, text: &str) {
         self.state.lock().unwrap().callbacks.push((callback_id.into(), text.into()));

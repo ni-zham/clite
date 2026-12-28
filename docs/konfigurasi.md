@@ -267,6 +267,7 @@ sebagai riwayat. Lihat isinya dengan `clite-rust memory graph`, `clite-rust memo
 | `display.busy_ack` | `true` | Dengan `queue`: pesan yang masuk antrean langsung dibalas singkat (10 variasi, dipilih acak sesuai apakah pesan itu tambahan atau topik baru) |
 | `display.operator_titles` | `[Bos]` | Sebutan untuk user di balasan itu, dipilih acak, misalnya `[Bos, Tuan, Baginda, Yang Mulia]` |
 | `display.busy_ack_language` | `auto` | Bahasa balasan: `auto` (ikut pesan), `id` atau `en` |
+| `display.read_receipts` | `true` | Tanda baca berupa reaksi emoji di pesanmu (Telegram): 👀 terbaca dan menunggu antrean, ✍ sedang dikerjakan, 👌 sudah dijawab, 😢 gagal; tanda hilang kalau dihentikan |
 | `title.enabled` | `true` | Judul sesi dibuat otomatis |
 | `logging.level` | `info` | Level log di `logs/clite-rust.log` |
 

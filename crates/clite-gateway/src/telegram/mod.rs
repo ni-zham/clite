@@ -269,6 +269,8 @@ pub struct TelegramAdapter {
     bot_username: RwLock<String>,
     bot_id: RwLock<String>,
     receipts: Mutex<UpdateReceipts>,
+    /// Chats that refused a reaction (the chat allows none, or not these): not asked again.
+    no_reactions: Mutex<HashSet<String>>,
     offset: AtomicI64,
     webhook_secret: RwLock<Option<String>>,
     webhook_mode: AtomicBool,
@@ -330,6 +332,7 @@ impl TelegramAdapter {
             bot_username: RwLock::new(String::new()),
             bot_id: RwLock::new(String::new()),
             receipts: Mutex::new(UpdateReceipts::new(&paths.home)),
+            no_reactions: Mutex::default(),
             offset: AtomicI64::new(0),
             webhook_secret: RwLock::new(None),
             webhook_mode: AtomicBool::new(false),
@@ -963,6 +966,30 @@ impl Platform for TelegramAdapter {
             "reply_markup": {"inline_keyboard": keyboard_json(&keyboard)},
         });
         self.call("editMessageReplyMarkup", payload, Duration::from_secs(15), true).await.is_ok()
+    }
+    /// `setMessageReaction`. A chat that refuses is left alone from then on; one that could not
+    /// be reached is tried again next time.
+    async fn react(&self, chat_id: &str, message_id: &str, emoji: Option<&str>) -> bool {
+        let Ok(message) = message_id.parse::<i64>() else { return false };
+        if self.no_reactions.lock().unwrap().contains(chat_id) {
+            return false;
+        }
+        let reaction: Vec<Value> = emoji.into_iter().map(|e| json!({"type": "emoji", "emoji": e})).collect();
+        let payload = json!({"chat_id": id_value(chat_id), "message_id": message, "reaction": reaction});
+        match self.call("setMessageReaction", payload, Duration::from_secs(10), false).await {
+            Ok(_) => true,
+            Err(CallError::Api(e)) => {
+                tracing::info!(
+                    "Telegram refused a read receipt in chat {chat_id}; not trying there again: {e}"
+                );
+                self.no_reactions.lock().unwrap().insert(chat_id.to_string());
+                false
+            }
+            Err(e) => {
+                tracing::debug!("Telegram read receipt not set: {e}");
+                false
+            }
+        }
     }
     async fn answer_callback(&self, callback_id: &str, text: &str) {
         if callback_id.is_empty() {
