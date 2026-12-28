@@ -379,6 +379,41 @@ async fn webhook_updates_are_checked_then_delivered() {
     assert_eq!(b.fake.calls("deleteWebhook").len(), 1);
 }
 
+/// The gateway answering one private message with `section` as its Telegram settings; returns
+/// the fake Bot API once the answer was sent.
+async fn answer_one_private_message(section: Value, text: &str) -> Bot {
+    let b = bot("").await;
+    std::fs::write(
+        b.home.join("config.yaml"),
+        "memory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\n",
+    )
+    .unwrap();
+    let paths = Paths::at(&b.home);
+    let mut factory = clite_rpc::hub::DefaultFactory::new(paths.clone());
+    factory.provider = Some("mock".into());
+    let runner = crate::Runner::new(crate::RunnerOptions { paths, factory: Arc::new(factory) });
+    runner.add_platform(b.adapter(section) as Arc<dyn Platform>).await.unwrap();
+    runner.start();
+    b.fake.updates.lock().unwrap().push_back(dm(1, 42, text));
+    b.fake.wait_call("sendMessage", |c| c["text"].as_str().unwrap_or("").contains(text)).await;
+    runner.stop().await;
+    b
+}
+
+/// Telegram for Android lays a chat out for streaming once a bot drafts in it: the user's message
+/// is pinned to the top of the screen and the space under it is kept empty for the answer, also
+/// after a short answer has come. So an answer is only drafted when the settings ask for it.
+#[tokio::test]
+async fn answers_in_a_private_chat_are_not_drafted_unless_asked_for() {
+    let long = "a question long enough to be shown while the answer is written";
+    let plain = answer_one_private_message(json!({}), long).await;
+    assert!(plain.fake.calls("sendMessageDraft").is_empty());
+    assert!(!plain.fake.calls("sendChatAction").is_empty(), "the typing indicator still shows");
+
+    let drafted = answer_one_private_message(json!({"draft_streaming": true}), long).await;
+    assert!(!drafted.fake.calls("sendMessageDraft").is_empty());
+}
+
 #[tokio::test]
 async fn the_gateway_answers_over_long_polling() {
     let b = bot("").await;
@@ -508,10 +543,12 @@ async fn reactions_go_to_the_runner_and_a_drafts_stop_button_interrupts_its_turn
 #[tokio::test]
 async fn drafts_are_for_private_chats_and_carry_a_stop_button() {
     let b = bot("").await;
-    let adapter = b.adapter(json!({}));
+    // Off unless asked for (see `answers_in_a_private_chat_are_not_drafted_unless_asked_for`).
+    assert!(!b.adapter(json!({})).can_draft("42"));
+    assert!(!b.adapter(json!({"draft_streaming": false})).can_draft("42"));
+    let adapter = b.adapter(json!({"draft_streaming": true}));
     assert!(adapter.can_draft("42"));
     assert!(!adapter.can_draft("-100123"));
-    assert!(!b.adapter(json!({"draft_streaming": false})).can_draft("42"));
 
     assert!(adapter.send_draft(&private_source(42), 5, "Half *done").await);
     let call = b.fake.calls("sendMessageDraft").pop().unwrap();

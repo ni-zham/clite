@@ -7,7 +7,7 @@
 //!       enabled: true
 //!       allowed_users: [123456789]   # Telegram user ids; others go through pairing
 //!       streaming: false             # grow answers in place by edits
-//!       draft_streaming: true        # in private chats, show the answer as a live draft
+//!       draft_streaming: false       # in private chats, show the answer as a live draft
 //!       fallback_ips: [149.154.166.110]  # used when api.telegram.org cannot be dialled
 //!       webhook:                     # optional; without it the bot long-polls
 //!         url: https://example.com/api/webhooks/telegram
@@ -21,9 +21,12 @@
 //! `409 Conflict` on the long poll backs off instead of killing the bot, a MarkdownV2 text the
 //! parser refuses goes out plain, and a redelivered update is dropped rather than answered twice.
 //! When `api.telegram.org` cannot be dialled the same call goes to known addresses of the Bot
-//! API ([`network`]). In a private chat the answer is shown as a native draft
-//! (`sendMessageDraft`) while it is written, with a stop button that interrupts the turn; a
-//! refused draft falls back to edits. A reaction on a message goes to the runner, which reads
+//! API ([`network`]). With `draft_streaming: true`, a private chat shows the answer as a native
+//! draft (`sendMessageDraft`) while it is written, with a stop button that interrupts the turn;
+//! a refused draft falls back to edits. Drafts are off unless asked for: once a bot drafts in a
+//! chat, Telegram for Android lays that chat out for streaming, pinning the user's last message
+//! to the top of the screen and keeping the rest empty for the answer, also after a short answer
+//! has come. A reaction on a message goes to the runner, which reads
 //! a thumbs up or down on one of C-lite's suggestions as feedback.
 
 pub mod markdown;
@@ -308,7 +311,7 @@ impl TelegramAdapter {
             base_url: base_url.trim_end_matches('/').to_string(),
             poll_timeout: section.get("poll_timeout").and_then(Value::as_u64).unwrap_or(POLL_TIMEOUT_SECONDS),
             streaming: section.get("streaming").and_then(Value::as_bool).unwrap_or(false),
-            draft_streaming: section.get("draft_streaming").and_then(Value::as_bool).unwrap_or(true),
+            draft_streaming: section.get("draft_streaming").and_then(Value::as_bool).unwrap_or(false),
             drafts: Mutex::new(HashMap::new()),
             drafts_unsupported: AtomicBool::new(false),
             network: network::Fallback::for_base_url(&parsed, section.get("fallback_ips")),
@@ -884,8 +887,8 @@ impl Platform for TelegramAdapter {
     fn streams_answers(&self) -> bool {
         self.streaming
     }
-    /// Drafts work in private chats only, whose id is the user's and so positive;
-    /// `draft_streaming: false` turns them off (then `streaming` decides about edits).
+    /// Drafts work in private chats only, whose id is the user's and so positive, and only with
+    /// `draft_streaming: true` (otherwise `streaming` decides about edits).
     fn can_draft(&self, chat_id: &str) -> bool {
         self.draft_streaming
             && !self.drafts_unsupported.load(Ordering::SeqCst)

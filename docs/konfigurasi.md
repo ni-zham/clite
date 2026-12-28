@@ -299,6 +299,13 @@ gateway:
 Token bot di `.env` (misalnya `TELEGRAM_BOT_TOKEN`). Platform yang tersedia: `telegram`,
 `discord`, `slack`, `whatsapp`.
 
+Di Telegram, `streaming: true` membuat jawaban tumbuh di pesannya sendiri lewat edit, dan
+`draft_streaming: true` menampilkannya di chat pribadi sebagai draf live dengan tombol berhenti.
+Keduanya mati bawaan: jawaban dikirim utuh setelah indikator mengetik. Draf live sengaja tidak
+dinyalakan, karena begitu bot memakai draf di sebuah chat, Telegram untuk Android menata chat itu
+untuk streaming: pesanmu didorong ke atas layar dan bagian bawahnya dikosongkan untuk jawaban,
+juga setelah jawaban yang pendek datang. `/stop` tetap menghentikan jawaban yang sedang dikerjakan.
+
 | Kunci | Bawaan | Isi |
 | --- | --- | --- |
 | `gateway.allow_all_users` | `false` | Terima semua pengguna, bukan hanya `allowed_users` dan yang sudah dipasangkan |
