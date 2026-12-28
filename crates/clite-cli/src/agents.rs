@@ -345,7 +345,9 @@ pub async fn command(
     match action.unwrap_or(AgentsAction::Peers) {
         AgentsAction::Serve => {
             if !agents.enabled {
-                eprintln!("The agent connector is off: set agents.enabled: true (see docs/konfigurasi.md).");
+                eprintln!(
+                    "The agent connector is off: set agents.enabled: true (see docs/referensi/konfigurasi.md)."
+                );
                 return 1;
             }
             if agents.listen.is_empty() {

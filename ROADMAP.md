@@ -28,7 +28,7 @@ Pekerjaan yang diketahui masih terbuka.
 
 ## Konektor antar-agen
 
-Yang belum ada dari [rancangan](docs/rancangan-konektor-antar-agen.md):
+Yang belum ada dari [rancangan](docs/rancangan/konektor-antar-agen.md):
 
 - Uji dengan Hermes sungguhan (A2A v1.0) lewat WireGuard dan Tailscale.
 - Tugas masuk di proses worker tersendiri.

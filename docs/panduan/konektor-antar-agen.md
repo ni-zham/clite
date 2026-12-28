@@ -4,7 +4,7 @@ C-lite bisa menitipkan tugas ke agen lain (Hermes, agen buatan sendiri, hub Nexa
 menerima tugas dari mereka, lewat protokol terbuka A2A v1.0. Ini fitur pelengkap: **mati secara
 bawaan**, dan alur inti C-lite tidak berubah selama `agents.enabled` tidak dinyalakan.
 
-Rancangan dan alasannya: [rancangan-konektor-antar-agen.md](rancangan-konektor-antar-agen.md).
+Rancangan dan alasannya: [rancangan-konektor-antar-agen.md](../rancangan/konektor-antar-agen.md).
 
 ## Yang perlu Bos isi
 
@@ -176,4 +176,4 @@ Model tetap memanggil `a2a_send` dengan nama `hermes-ops`.
 ## Batas yang diketahui
 
 - Tugas masuk berjalan di proses listener, belum di proses worker tersendiri seperti `mcp serve`.
-- Push notification, kartu bertanda tangan, dan mTLS belum ada (lihat [ROADMAP](../ROADMAP.md)).
+- Push notification, kartu bertanda tangan, dan mTLS belum ada (lihat [ROADMAP](../../ROADMAP.md)).

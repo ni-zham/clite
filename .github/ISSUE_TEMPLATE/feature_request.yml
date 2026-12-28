@@ -1,0 +1,22 @@
+name: Usulan fitur
+description: Ide untuk kemampuan baru atau perbaikan perilaku.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Masalah yang ingin diselesaikan
+      description: Apa yang sulit atau tidak bisa dilakukan sekarang.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Usulan
+      description: Bentuk yang Anda bayangkan, misalnya perintah, kunci config, atau perilaku baru.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatif yang sudah dipertimbangkan

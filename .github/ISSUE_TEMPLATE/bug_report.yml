@@ -1,0 +1,68 @@
+name: Laporan bug
+description: Sesuatu tidak bekerja seperti seharusnya.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: Apa yang terjadi
+      description: Yang Anda lihat, dan yang Anda harapkan terjadi.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Langkah untuk mengulang
+      placeholder: |
+        1. clite-rust --provider mock
+        2. ketik /...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versi
+      description: Keluaran `clite-rust --version`, atau commit bila dibangun dari sumber.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Sistem operasi
+      options:
+        - Linux (X11)
+        - Linux (Wayland)
+        - Windows
+        - macOS
+        - Android (aplikasi)
+        - Lainnya
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Bagian yang terdampak
+      multiple: true
+      options:
+        - TUI
+        - chat -q / prompt biasa
+        - Dashboard web
+        - Aplikasi desktop
+        - Gateway chat
+        - Cron / loop otonom
+        - MCP
+        - Konektor antar-agen
+        - Lainnya
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Keluaran clite-rust doctor
+      description: Hapus API key, token, atau data pribadi sebelum menempel.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log
+      description: Potongan yang relevan dari `<home>/logs/clite-rust.log`. Hapus data rahasia.
+      render: text
