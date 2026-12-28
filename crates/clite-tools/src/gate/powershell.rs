@@ -27,6 +27,7 @@ use super::DangerMatch;
 
 /// The key of a command that reaches for the agent's own home, settings or credentials.
 pub use super::self_access::SELF_ACCESS_KEY;
+use super::self_access::{SELF_RESTORE_DESCRIPTION, SELF_RESTORE_KEY};
 const SELF_ACCESS_DESCRIPTION: &str = "reaches for this agent's own settings or credentials";
 
 /// Deletes files, registry values, accounts or other items.
@@ -45,7 +46,7 @@ pub const ELEVATE: &str = "ps_elevate";
 pub const UNREADABLE: &str = "ps_unreadable";
 
 /// Keys of matches that must be asked every time and never remembered (elevation, self access).
-pub const ASK_EVERY_TIME: &[&str] = &[SELF_ACCESS_KEY, ELEVATE];
+pub const ASK_EVERY_TIME: &[&str] = &[SELF_ACCESS_KEY, SELF_RESTORE_KEY, ELEVATE];
 
 /// Longer commands (in characters) are not read: they are a single [`UNREADABLE`] match.
 pub const MAX_LENGTH: usize = 20_000;
@@ -2396,6 +2397,17 @@ impl Reader {
         let lw = lower_words(&c.args);
         if matches!(n, "clite" | "clite-rust") {
             self.flag(SELF_ACCESS_KEY, SELF_ACCESS_DESCRIPTION);
+            // The global flags before the subcommand, `-p NAME` with its value.
+            let mut index = 0;
+            while index < lw.len() && lw[index].starts_with('-') {
+                index += if matches!(lw[index].as_str(), "-p" | "--profile") { 2 } else { 1 };
+            }
+            let rest = lw.get(index..).unwrap_or_default();
+            let restores = rest.first().is_some_and(|w| w == "backup")
+                && rest.iter().skip(1).find(|w| !w.starts_with('-')).is_some_and(|w| w == "restore");
+            if restores {
+                self.flag(SELF_RESTORE_KEY, SELF_RESTORE_DESCRIPTION);
+            }
         }
         if SQL_CLIENTS.contains(&n) {
             self.sql = true;
@@ -3444,8 +3456,17 @@ mod tests {
     #[test]
     fn ask_every_time_keys() {
         assert!(ASK_EVERY_TIME.contains(&SELF_ACCESS_KEY));
+        assert!(ASK_EVERY_TIME.contains(&SELF_RESTORE_KEY));
         assert!(ASK_EVERY_TIME.contains(&ELEVATE));
-        assert_eq!(ASK_EVERY_TIME.len(), 2);
+        assert_eq!(ASK_EVERY_TIME.len(), 3);
+    }
+
+    #[test]
+    fn restoring_a_backup_over_the_settings_is_its_own_key() {
+        assert_eq!(keys("clite-rust backup restore 1 --yes", P), [SELF_ACCESS_KEY, SELF_RESTORE_KEY]);
+        assert_eq!(keys("clite-rust -p work backup restore 2", P), [SELF_ACCESS_KEY, SELF_RESTORE_KEY]);
+        assert_eq!(keys("clite-rust backup now", P), [SELF_ACCESS_KEY]);
+        assert_eq!(keys("clite-rust backup list", C), [SELF_ACCESS_KEY]);
     }
 
     #[test]

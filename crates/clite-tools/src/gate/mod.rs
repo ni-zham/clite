@@ -69,7 +69,10 @@ use futures::FutureExt;
 use file_safety::{Scope, path_text};
 use patterns::{CORE_WRITE, detect_dangerous_command, detect_hardline};
 use python::{PythonReading, read_python};
-use self_access::{NEVER_REMEMBERED, detect_self_access, runs_core_changing_cli};
+use self_access::{
+    NEVER_REMEMBERED, detect_self_access, runs_core_changing_cli, runs_settings_restore,
+    settings_restore_match,
+};
 use shell::{fnmatchcase, guard_parse_limits, readings};
 
 pub use actions::{check_input_action, check_tool_action};
@@ -475,11 +478,17 @@ fn dangerous_matches(
 ) -> Vec<DangerMatch> {
     let mut found = detect_dangerous_command(command);
     found.extend(detect_self_access(command, cwd, scope));
+    if runs_settings_restore(command, scope) {
+        found.push(settings_restore_match());
+    }
     if let Some(program) = program {
         found.extend(program.matches.iter().cloned());
         for inner in &program.commands {
             found.extend(detect_dangerous_command(inner));
             found.extend(detect_self_access(inner, cwd, scope));
+            if runs_settings_restore(inner, scope) {
+                found.push(settings_restore_match());
+            }
         }
     }
     let mut unique: Vec<DangerMatch> = Vec::new();

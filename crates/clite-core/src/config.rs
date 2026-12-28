@@ -151,6 +151,21 @@ pub fn edit_user_settings<R>(path: &Path, change: impl FnOnce(&mut Value) -> R) 
     Ok(result)
 }
 
+/// Replace the user's file at `path` with `text` as it stands (comments kept), under the same
+/// lock as [`edit_user_settings`]. `text` must read as settings, or nothing is written.
+pub fn replace_user_settings_text(path: &Path, text: &str) -> anyhow::Result<()> {
+    let value: Value = match text.trim() {
+        "" => Value::Null,
+        _ => serde_yaml::from_str(text).map_err(|e| anyhow::anyhow!("invalid YAML: {e}"))?,
+    };
+    anyhow::ensure!(matches!(value, Value::Null | Value::Mapping(_)), "expected settings (`name: value`)");
+    let _lock = lock_settings(path)?;
+    crate::io::atomic_write_private(path, text.as_bytes())
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    note_providers_changed();
+    Ok(())
+}
+
 fn lock_settings(path: &Path) -> anyhow::Result<FileLock> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.yaml");
     let lock = path.with_file_name(format!(".{name}.lock"));

@@ -69,6 +69,13 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
     ),
     cmd("config", &[], "[key]", "Show a setting or the config file path", false),
     cmd("profile", &[], "", "Show the active profile and list the others", false),
+    cmd(
+        "backup",
+        &["backups"],
+        "[now | list | restore <n> [--yes] | logout]",
+        "Back up the settings to Google Drive, list the backups, or restore one",
+        false,
+    ),
     cmd("reload", &[], "", "Reload config and plugins", false),
     cmd(
         "verbose",
@@ -97,9 +104,8 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
 
 fn category(name: &str) -> &'static str {
     match name {
-        "model" | "provider" | "reasoning" | "mode" | "config" | "profile" | "verbose" | "reload" => {
-            "Configuration"
-        }
+        "model" | "provider" | "reasoning" | "mode" | "config" | "profile" | "backup" | "verbose"
+        | "reload" => "Configuration",
         "skills" | "memory" | "plugins" | "hooks" | "mcp" | "hosts" => "Tools & Skills",
         "help" | "status" | "context" | "usage" | "insights" | "tasks" | "copy" | "debug" => "Info",
         _ => "Session",
@@ -227,6 +233,7 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
         "mode" => handle_mode(rt, args),
         "config" => handle_config(rt, args),
         "profile" => handle_profile(rt),
+        "backup" => crate::backup::handle(rt, args).await,
         "verbose" => handle_verbose(rt, args),
         "skills" => handle_skills(rt, args),
         "memory" => handle_memory(rt),

@@ -2,6 +2,7 @@
 //! the gateway all build on the public API of [`runtime`].
 
 pub mod agent;
+pub mod backup;
 pub mod compress;
 pub mod consolidation;
 pub mod delegation;

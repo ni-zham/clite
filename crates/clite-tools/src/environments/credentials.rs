@@ -274,6 +274,22 @@ fn backend() -> Arc<dyn KeyringBackend> {
     }
 }
 
+/// Another secret of clite-rust's in the OS keyring (service [`KEYRING_SERVICE`]), such as
+/// the passphrase of the encrypted backups (`backup:passphrase`). Blocking.
+pub fn keyring_get(account: &str) -> Result<Option<Secret>, KeyringError> {
+    backend().get(KEYRING_SERVICE, account)
+}
+
+/// Store (or replace) such a secret. Blocking.
+pub fn keyring_set(account: &str, secret: &Secret) -> Result<(), KeyringError> {
+    backend().set(KEYRING_SERVICE, account, secret)
+}
+
+/// Delete such a secret; `Ok(false)` when there was none. Blocking.
+pub fn keyring_delete(account: &str) -> Result<bool, KeyringError> {
+    backend().delete(KEYRING_SERVICE, account)
+}
+
 /// Cache key: (host, user, source).
 type CacheKey = (String, String, Source);
 

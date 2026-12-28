@@ -91,6 +91,16 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// A profile that only carries an OAuth login, for a service that is no model provider
+    /// (Google Drive for `clite-rust backup`). Its tokens live in `auth.json` under `name`.
+    pub fn oauth_only(name: &str, display: &str, oauth: OAuthConfig) -> Self {
+        let mut profile = Profile::new(name, display, "");
+        profile.auto_select = false;
+        profile.supports_model_listing = false;
+        profile.oauth = Some(oauth);
+        profile
+    }
+
     fn new(name: &str, display: &str, description: &str) -> Self {
         Profile {
             name: name.to_string(),
@@ -739,6 +749,7 @@ fn oauth_from_config(o: &Map<String, Value>) -> OAuthConfig {
         callback_port: o.get("callback_port").and_then(Value::as_u64).unwrap_or(0).min(65535) as u16,
         audience: s("audience"),
         style: OAuthStyle::Standard,
+        extra_auth_params: Vec::new(),
     }
 }
 

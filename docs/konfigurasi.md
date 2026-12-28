@@ -156,6 +156,8 @@ Dengan `approvals.ask: destructive` (bawaan), yang tetap minta izin:
 - perintah yang tidak bisa dibaca sebelum jalan (disamarkan atau namanya baru diketahui saat jalan);
 - pengaturan dan kredensial C-lite sendiri (di mode normal dan accept-edits; lihat mode auto di bawah);
 - path terlindung (`.git`, file startup shell);
+- `clite-rust backup restore`, yang menimpa pengaturan dan kredensial C-lite dari cadangan: selalu
+  ditanyakan ke pengguna (bukan reviewer), jawaban "selalu" tidak diingat;
 - router: remove/unset/reset/disable, serta aksi ketat (user, firewall, reboot, skrip, akses).
 
 Merekam layar untuk belajar dari contoh (`computer` aksi `watch_start`) ditanyakan setiap kali
@@ -228,6 +230,19 @@ source lewat shell, dan `clite-rust update`/`uninstall`/`integrity` tetap ditola
 | `sessions.retention_days` | `90` | Umur checkpoint file sebelum dibersihkan |
 | `journal.enabled` | `true` | Jurnal sesi untuk pemulihan setelah crash |
 | `journal.keep_days` | `30` | Umur file jurnal |
+
+## Cadangan ke Google Drive
+
+`/backup` di TUI (dan front-end lain) atau `clite-rust backup` di terminal mencadangkan pengaturan
+home yang aktif ke Google Drive milikmu, menampilkan daftar cadangan, dan memulihkannya. Panduan
+lengkap: [cadangan-gdrive.md](cadangan-gdrive.md).
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `backup.secrets` | `true` | `.env` ikut dicadangkan, dienkripsi dengan passphrase, bila passphrase ada |
+| `backup.gdrive.client_id` | `""` | ID OAuth client Google milikmu; atau `GDRIVE_CLIENT_ID` di `.env` |
+| `backup.gdrive.client_secret_env` | `GDRIVE_CLIENT_SECRET` | Variabel yang menyimpan secret client itu |
+| `backup.gdrive.folder` | `C-lite backups` | Nama folder yang dibuat di Drive untuk cadangan |
 
 ### Graf relasi
 

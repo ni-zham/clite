@@ -81,6 +81,12 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<AuthAction>,
     },
+    /// Back up the settings (config.yaml, SOUL.md, and .env sealed with a passphrase) to Google
+    /// Drive, list the backups, or restore one.
+    Backup {
+        #[command(subcommand)]
+        action: Option<BackupAction>,
+    },
     /// Check the installation.
     Doctor,
     /// Speak JSON-RPC on stdin and stdout, one message per line (the terminal UI and other
@@ -260,6 +266,59 @@ pub struct ServeArgs {
     /// server.webhooks_enabled).
     #[arg(long)]
     pub gateway: bool,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum BackupAction {
+    /// Whether a Google login, an OAuth client and a passphrase are set (the default).
+    Status,
+    /// Sign in to Google Drive (a browser, or a code on another device with --device). Uses
+    /// your own OAuth client: GDRIVE_CLIENT_ID and GDRIVE_CLIENT_SECRET in .env.
+    Login {
+        /// Sign in with a code on another device (an OAuth client of type "TVs and Limited
+        /// Input devices").
+        #[arg(long)]
+        device: bool,
+        /// Do not open a browser; print the address instead.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Forget the Google Drive login (the backups in Drive stay).
+    Logout,
+    /// Back up to Google Drive now.
+    #[command(alias = "create")]
+    Now {
+        /// Leave .env out of this backup.
+        #[arg(long)]
+        no_secrets: bool,
+    },
+    /// List the backups in Google Drive, newest first.
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what restoring a backup would change, then restore it once you say yes.
+    Restore {
+        /// The backup: its number in `backup list` (1 is the newest), or its file name.
+        which: String,
+        /// Restore without asking (still shows what changes).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Set or clear the passphrase that seals .env in a backup (kept in the OS keyring).
+    Passphrase {
+        #[command(subcommand)]
+        action: PassphraseAction,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum PassphraseAction {
+    /// Type a passphrase (twice, not shown) and keep it in the OS keyring.
+    Set,
+    /// Remove it from the OS keyring.
+    Clear,
 }
 
 #[derive(Debug, Clone, Subcommand)]

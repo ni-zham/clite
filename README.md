@@ -37,6 +37,7 @@ clite-rust model [nama]             # lihat atau ganti model default
 clite-rust providers                # provider dan status kredensialnya
 clite-rust sessions list|show|search|export|delete|rename
 clite-rust config path|show|get|set|unset
+clite-rust backup now|list|restore  # cadangkan setelan ke Google Drive (juga /backup di TUI)
 clite-rust doctor                   # periksa instalasi
 clite-rust dashboard                # server + buka dashboard di browser
 clite-rust serve                    # server HTTP/WebSocket untuk dashboard dan aplikasi
@@ -69,6 +70,7 @@ Semua data ada di satu folder home: `~/.clite-rust`, atau `$CLITE_RUST_HOME` bil
 | `skills/` | Skill yang dipasang |
 | `logs/` | `clite-rust.log` dan log audit server |
 | `SOUL.md` | Opsional: mengganti identitas agent di prompt sistem |
+| `backups/` | Salinan file yang ditimpa saat cadangan dari Google Drive dipulihkan |
 
 API key dibaca dari environment lebih dulu, lalu dari `<home>/.env`. Bila ada, `.env` di
 `~/.clite` (atau `$CLITE_HOME`) juga dibaca, hanya baca; clite-rust tidak pernah menulis ke sana.
@@ -107,6 +109,7 @@ Workspace Cargo dengan 17 crate di `crates/`:
 | `clite-cron` | Tugas terjadwal, goal jangka panjang, loop tugas otonom, inisiatif dan model kebiasaan user |
 | `clite-mcp-server` | clite-rust sebagai MCP server (stdio, dan Streamable HTTP dengan autentikasi) |
 | `clite-a2a` | Konektor antar-agen: klien dan server A2A |
+| `clite-backup` | Cadangan pengaturan ke Google Drive: `config.yaml`, `SOUL.md`, `.env` terenkripsi passphrase |
 | `clite-relaydesk` | Opsional (feature `relaydesk`): tool `relaydesk_*` untuk mengendalikan PC lain lewat gateway RelayDesk (MCP) |
 | `clite-computer` | Tangkapan layar, input mouse/keyboard, dan perekam contoh (belajar dari user) untuk tool `computer` |
 | `clite-desktop` | Aplikasi desktop: jendela native yang menjalankan `clite-rust serve` dan membuka dashboard |
@@ -160,6 +163,7 @@ Hasil build dashboard ikut di-commit. Sebuah tes Rust mencocokkan hash sumber da
 
 - [Arsitektur](docs/arsitektur.md): peta crate dan alur satu giliran
 - [Konfigurasi](docs/konfigurasi.md): kunci utama `config.yaml`
+- [Cadangan ke Google Drive](docs/cadangan-gdrive.md): `/backup` dan `clite-rust backup`
 - [Konektor ARTEX](docs/konektor-artex.md): contoh menyambungkan MCP server
 - [Konektor RelayDesk](docs/konektor-relaydesk.md): mengendalikan PC lain lewat gateway RelayDesk (feature `relaydesk`, mati bawaan)
 - [Host jarak jauh](docs/host-jarak-jauh.md): terminal dan tool file di mesin lain lewat SSH atau WinRM (Windows)

@@ -27,9 +27,13 @@ use super::shell::{
 
 pub const SELF_ACCESS_KEY: &str = "agent_settings_access";
 pub const SELF_ACCESS_DESCRIPTION: &str = "reaches for this agent's own settings or credentials";
+/// Writing a backup over the agent's settings: an overwrite, so auto mode asks about it too.
+pub const SELF_RESTORE_KEY: &str = "agent_settings_restore";
+pub const SELF_RESTORE_DESCRIPTION: &str =
+    "overwrites this agent's own settings and credentials from a backup";
 /// Keys the user is asked about every time: never remembered for the session, never put on the
 /// allowlist. Editing the policy is how a gate gets removed.
-pub const NEVER_REMEMBERED: &[&str] = &[SELF_ACCESS_KEY];
+pub const NEVER_REMEMBERED: &[&str] = &[SELF_ACCESS_KEY, SELF_RESTORE_KEY];
 
 pub fn self_access_match() -> DangerMatch {
     DangerMatch { key: SELF_ACCESS_KEY.into(), description: SELF_ACCESS_DESCRIPTION.into() }
@@ -120,6 +124,12 @@ pub fn runs_core_changing_cli(command: &str, scope: &Scope) -> bool {
 /// path, through `python -m`, through a wrapper such as `sudo`, or through a substitution such
 /// as `$(command -v <name>)`.
 fn runs_own_cli(text: &str, subcommands: &[&str], scope: &Scope) -> bool {
+    own_cli_runs(text, scope).iter().any(|words| words.first().is_some_and(|w| in_set(w, subcommands)))
+}
+
+/// The words each run of the agent's own command line in `text` is given, lower-cased, from
+/// its subcommand on (the global flags before it left out).
+fn own_cli_runs(text: &str, scope: &Scope) -> Vec<Vec<String>> {
     let names = &scope.own_names;
     let substituted = SUBSTITUTION.replace_all(text, |caps: &regex::Captures<'_>| {
         let inner = caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str()).unwrap_or("");
@@ -129,6 +139,7 @@ fn runs_own_cli(text: &str, subcommands: &[&str], scope: &Scope) -> bool {
             caps[0].to_string()
         }
     });
+    let mut runs = Vec::new();
     for words in simple_commands(&substituted, true) {
         let mut arguments = arguments_of_owned(&words, names);
         if arguments.is_none() && words.iter().any(|w| PYTHON.is_match(&lower_base(w))) {
@@ -142,11 +153,31 @@ fn runs_own_cli(text: &str, subcommands: &[&str], scope: &Scope) -> bool {
         while index < arguments.len() && arguments[index].starts_with('-') {
             index += if matches!(arguments[index].as_str(), "-p" | "--profile") { 2 } else { 1 };
         }
-        if index < arguments.len() && in_set(&arguments[index].to_lowercase(), subcommands) {
-            return true;
+        if index < arguments.len() {
+            runs.push(arguments[index..].iter().map(|w| w.to_lowercase()).collect());
         }
     }
-    false
+    runs
+}
+
+/// Whether `command` runs `backup restore` of the agent's own command line, which writes a
+/// backup over the agent's settings and credentials: asked about every time, in auto mode too.
+pub fn runs_settings_restore(command: &str, scope: &Scope) -> bool {
+    if guard_parse_limits(command, 0).is_err() {
+        return false; // the parse limits refuse it on their own
+    }
+    let plain = shell_plain(command);
+    let expanded = expand_variables(&plain, &variable_values(&plain));
+    let restores = |words: &Vec<String>| {
+        words.first().is_some_and(|w| w == "backup")
+            && words[1..].iter().find(|w| !w.starts_with('-')).is_some_and(|w| w == "restore")
+    };
+    [normalize_command(command), plain, expanded].iter().any(|t| own_cli_runs(t, scope).iter().any(restores))
+        || code_payloads(command).iter().any(|p| runs_settings_restore(p, scope))
+}
+
+pub fn settings_restore_match() -> DangerMatch {
+    DangerMatch { key: SELF_RESTORE_KEY.into(), description: SELF_RESTORE_DESCRIPTION.into() }
 }
 
 /// The ways a command can spell one of the agent's home directories.

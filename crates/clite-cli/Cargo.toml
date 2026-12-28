@@ -22,6 +22,7 @@ relaydesk = ["clite-agent/relaydesk", "dep:clite-relaydesk"]
 
 [dependencies]
 clite-core.workspace = true
+clite-backup.workspace = true
 clite-providers.workspace = true
 clite-tools.workspace = true
 clite-state.workspace = true

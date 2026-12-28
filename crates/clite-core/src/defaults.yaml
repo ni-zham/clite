@@ -89,6 +89,12 @@ command_allowlist: []  # pattern keys approved with "always"
 sessions:
   auto_prune: false
   retention_days: 90
+backup:                 # `clite-rust backup` and /backup: the settings to Google Drive
+  secrets: true         # put .env in, sealed with the passphrase, when one is set
+  gdrive:
+    client_id: ""       # your own OAuth client; or GDRIVE_CLIENT_ID in .env
+    client_secret_env: GDRIVE_CLIENT_SECRET
+    folder: C-lite backups
 journal:
   enabled: true
   fsync: true

@@ -582,3 +582,51 @@ fn out_of_the_box_auto_mode_asks_only_about_destructive_actions() {
     assert!(hint.contains("approvals.ask and approvals.edits"), "{hint}");
     assert!(crate::runtime::mode_hint(&all, PermissionMode::Normal).is_none());
 }
+
+#[tokio::test]
+async fn slash_backup_restores_only_once_the_user_says_yes() {
+    use clite_backup::testing::{fake_drive, sign_in};
+    use clite_tools::environments::credentials::{MemoryKeyring, Secret, set_keyring_backend};
+    set_keyring_backend(Arc::new(MemoryKeyring::new()));
+    let h = harness();
+    let (base, drive) = fake_drive().await;
+    let yaml = format!("{QUIET}{}", clite_backup::testing::config_yaml(&base));
+    let rt = h.runtime(&yaml, Scripted::new(vec![]));
+
+    // Not signed in yet: the menu, and a plain way to sign in.
+    let r = rt.slash("/backup").await;
+    assert!(
+        !r.is_error && r.text.contains("Signed in      no") && r.text.contains("/backup restore <n> --yes"),
+        "{}",
+        r.text
+    );
+    assert_eq!(r.data["signed_in"], false);
+    let r = rt.slash("/backup now").await;
+    assert!(r.is_error && r.text.contains("clite-rust backup login"), "{}", r.text);
+    assert!(rt.slash("/backup frobnicate").await.is_error);
+    assert!(rt.slash("/backup restore").await.text.contains("Usage"));
+    assert!(rt.slash("/help").await.text.contains("/backup"));
+
+    sign_in(&h.paths.home);
+    clite_backup::save_passphrase(&Secret::new("a passphrase long enough".into())).unwrap();
+    std::fs::write(h.paths.config_file(), "model:\n  provider: deepseek\n").unwrap();
+    std::fs::write(h.paths.env_file(), "DEEPSEEK_API_KEY=sk-before-the-backup\n").unwrap();
+    let r = rt.slash("/backup now").await;
+    assert!(!r.is_error && r.text.contains(".env sealed with your passphrase (1 keys)"), "{}", r.text);
+    assert_eq!(drive.lock().unwrap().contents.len(), 1);
+    let r = rt.slash("/backup list").await;
+    assert!(r.text.contains(" 1. ") && r.data["backups"].as_array().unwrap().len() == 1, "{}", r.text);
+
+    std::fs::write(h.paths.config_file(), "model:\n  provider: openai\n").unwrap();
+    std::fs::write(h.paths.env_file(), "DEEPSEEK_API_KEY=sk-changed-since\n").unwrap();
+    let r = rt.slash("/backup restore 1").await;
+    assert!(r.text.contains("replaced") && r.text.contains("Nothing was written"), "{}", r.text);
+    assert_eq!(std::fs::read_to_string(h.paths.config_file()).unwrap(), "model:\n  provider: openai\n");
+
+    let r = rt.slash("/backup restore 1 --yes").await;
+    assert!(!r.is_error && r.text.contains("Restored") && r.text.contains("kept in"), "{}", r.text);
+    assert_eq!(std::fs::read_to_string(h.paths.config_file()).unwrap(), "model:\n  provider: deepseek\n");
+    assert_eq!(h.paths.secret("DEEPSEEK_API_KEY").as_deref(), Some("sk-before-the-backup"));
+    assert!(rt.slash("/backup restore 1").await.text.contains("nothing to restore"));
+    assert!(rt.slash("/backup logout").await.text.contains("Signed out"));
+}

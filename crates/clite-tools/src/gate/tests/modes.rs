@@ -115,6 +115,37 @@ async fn auto_mode_changes_the_agents_own_settings_unasked() {
 }
 
 #[tokio::test]
+async fn auto_mode_asks_before_a_backup_is_restored_over_the_settings() {
+    // A backup goes unasked in auto mode, like any change to C-lite's own settings; writing
+    // one back overwrites them, so the user is asked every time, the reviewer never decides.
+    let world = World::new();
+    let fake = Fake::answering(ApprovalChoice::Always);
+    let allow = FakeReviewer::new(ReviewVerdict::Allow);
+    let decision = world.check("clite-rust backup now", false, &auto(&world, &fake, &allow)).await;
+    assert!(decision.approved, "{}", decision.reason);
+    assert!(fake.asked().is_empty());
+    for command in [
+        "clite-rust backup restore 1 --yes",
+        "clite-rust --profile work backup restore clite-work-1.json --yes",
+        "sudo -u me clite-rust backup --json restore 2",
+        "bash -c 'clite-rust backup restore 1 --yes'",
+    ] {
+        let decision = world.check(command, false, &auto(&world, &fake, &allow)).await;
+        assert!(decision.approved, "the user said yes: {command}");
+        assert_eq!(fake.asked().last().map(String::as_str), Some(command));
+    }
+    assert!(allow.seen().is_empty(), "the reviewer is not the one asked");
+    // "Always" is not remembered for it: the next restore asks again.
+    let asked = fake.asked().len();
+    world.check("clite-rust backup restore 1 --yes", false, &auto(&world, &fake, &allow)).await;
+    assert_eq!(fake.asked().len(), asked + 1);
+    // A mention inside another command is data, not a restore.
+    let decision = world.check("grep 'backup restore' notes.txt", false, &auto(&world, &fake, &allow)).await;
+    assert!(decision.approved);
+    assert_eq!(fake.asked().len(), asked + 1);
+}
+
+#[tokio::test]
 async fn auto_mode_reviews_commands_that_touch_protected_paths() {
     let world = World::new();
     let fake = Fake::answering(ApprovalChoice::Deny);

@@ -59,6 +59,9 @@ pub struct OAuthConfig {
     pub callback_port: u16,
     pub audience: String,
     pub style: OAuthStyle,
+    /// More query parameters for the authorization URL (Google wants `access_type=offline`
+    /// and `prompt=consent` before it hands out a refresh token).
+    pub extra_auth_params: Vec<(String, String)>,
 }
 
 impl OAuthConfig {
@@ -351,6 +354,9 @@ pub fn authorize_url(config: &OAuthConfig, redirect_uri: &str, challenge: &str, 
                 if !config.audience.is_empty() {
                     q.append_pair("audience", &config.audience);
                 }
+                for (key, value) in &config.extra_auth_params {
+                    q.append_pair(key, value);
+                }
             }
         }
     }
@@ -529,11 +535,16 @@ pub async fn login_device_code(
     let mut interval = clite_core::seconds(n("interval", 5.0)).max(options.min_poll_interval);
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(interval).await;
-        let form = vec![
+        let mut form = vec![
             ("grant_type".to_string(), "urn:ietf:params:oauth:grant-type:device_code".to_string()),
             ("client_id".into(), config.client_id.clone()),
             ("device_code".into(), device_code.clone()),
         ];
+        // A confidential client (Google's "TVs and Limited Input devices") authenticates here.
+        let secret = client_secret(&config, home);
+        if !secret.is_empty() {
+            form.push(("client_secret".into(), secret));
+        }
         let token = post(&config.token_url, Body::Form(form)).await?;
         if status_of(&token) == 200
             && let Some(access) = access_token(&token)

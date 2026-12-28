@@ -836,6 +836,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "clite-backup",
  "clite-core",
  "clite-ext",
  "clite-memory",
@@ -861,6 +862,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "clite-backup"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clite-core",
+ "clite-providers",
+ "clite-tools",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "clite-cli"
 version = "0.1.0"
 dependencies = [
@@ -870,6 +893,7 @@ dependencies = [
  "clap",
  "clite-a2a",
  "clite-agent",
+ "clite-backup",
  "clite-core",
  "clite-cron",
  "clite-ext",

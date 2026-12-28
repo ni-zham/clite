@@ -16,6 +16,7 @@ relaydesk = ["dep:clite-relaydesk"]
 [dependencies]
 clite-relaydesk = { workspace = true, optional = true }
 clite-core.workspace = true
+clite-backup.workspace = true
 clite-providers.workspace = true
 clite-tools.workspace = true
 clite-ext.workspace = true
@@ -42,3 +43,4 @@ lopdf.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+clite-backup = { workspace = true, features = ["testing"] }

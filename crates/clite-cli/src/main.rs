@@ -2,6 +2,7 @@
 
 mod agents;
 mod auth;
+mod backup;
 mod cli;
 mod commands;
 mod cron;
@@ -145,6 +146,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(Command::Model { name }) => commands::model(&paths, &config, &global, name),
         Some(Command::Providers) => Ok(commands::providers(&paths, &config)),
         Some(Command::Auth { action }) => auth::command(&paths, &config, action).await,
+        Some(Command::Backup { action }) => backup::command(&paths, &config, action).await,
         Some(Command::Chat(args)) => chat(paths, config, &global, args, false).await,
         Some(Command::Rpc { platform }) => {
             let mut factory = clite_rpc::hub::DefaultFactory::new(paths.clone());
@@ -538,6 +540,33 @@ mod tests {
         let cli = parse(&["-c"]);
         assert!(cli.global.continue_last);
         assert!(Cli::try_parse_from(["clite-rust", "-c", "-r", "x"]).is_err());
+    }
+
+    #[test]
+    fn backup_subcommands() {
+        assert!(matches!(parse(&["backup"]).command, Some(Command::Backup { action: None })));
+        match parse(&["backup", "restore", "2", "--yes"]).command {
+            Some(Command::Backup { action: Some(cli::BackupAction::Restore { which, yes: true }) }) => {
+                assert_eq!(which, "2")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            parse(&["backup", "create", "--no-secrets"]).command,
+            Some(Command::Backup { action: Some(cli::BackupAction::Now { no_secrets: true }) })
+        ));
+        assert!(matches!(
+            parse(&["backup", "login", "--device"]).command,
+            Some(Command::Backup {
+                action: Some(cli::BackupAction::Login { device: true, no_browser: false })
+            })
+        ));
+        assert!(matches!(
+            parse(&["backup", "passphrase", "set"]).command,
+            Some(Command::Backup {
+                action: Some(cli::BackupAction::Passphrase { action: cli::PassphraseAction::Set })
+            })
+        ));
     }
 
     #[test]

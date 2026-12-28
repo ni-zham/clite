@@ -27,6 +27,7 @@ clite-memory = { path = "crates/clite-memory" }
 clite-computer = { path = "crates/clite-computer" }
 clite-a2a = { path = "crates/clite-a2a" }
 clite-relaydesk = { path = "crates/clite-relaydesk" }
+clite-backup = { path = "crates/clite-backup" }
 
 anyhow = "1"
 thiserror = "2"
@@ -66,6 +67,8 @@ rustls-pki-types = { version = "1", features = ["std"] }
 hmac = "0.12"
 subtle = "2"
 getrandom = "0.2"
+# clite-backup: the sealed .env (ChaCha20-Poly1305, PBKDF2); already in the tree through rustls
+ring = "0.17"
 tokio-tungstenite = "0.29"
 include_dir = "0.7"
 lopdf = { version = "0.48", default-features = false }
