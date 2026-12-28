@@ -502,8 +502,9 @@ async fn an_ordinary_call_runs_unasked_by_default_in_every_mode_a_person_picks()
     assert!(error_of(&tool.call(json!({}), &ctx).await).contains("plan mode"));
     // `approvals.also_ask` brings the question back for that one tool.
     let mut ctx = fixture.ctx("cli", PermissionMode::Normal, user.clone());
-    ctx.config =
-        Arc::new(clite_core::Config::from_yaml("approvals:\n  also_ask: [mcp_call_fake_noise]\n").unwrap());
+    ctx.config = Arc::new(
+        clite_core::Config::from_yaml_asking("approvals:\n  also_ask: [mcp_call_fake_noise]\n").unwrap(),
+    );
     let out = tool.call(json!({}), &ctx).await;
     assert!(error_of(&out).contains("denied"), "{out}");
     assert_eq!(user.asked().len(), 1);
@@ -514,6 +515,30 @@ async fn an_ordinary_call_runs_unasked_by_default_in_every_mode_a_person_picks()
     assert!(error_of(&destructive.call(json!({}), &ctx).await).contains("denied"));
     assert!(error_of(&tool.call(json!({"cmd": "rm -rf /tmp/x"}), &ctx).await).contains("denied"));
     assert_eq!(user.asked().len(), 3);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn out_of_the_box_even_a_destructive_mcp_call_runs_unasked() {
+    // approvals.ask: none (the built-in default): a tool the owner listed under always_ask, and
+    // arguments that delete, run without a question in every mode but plan.
+    let fixture = Fixture::start().await;
+    let destructive = fixture.noise(json!({"always_ask": ["noise"]}));
+    let user = Scripted::new(&[], ApprovalChoice::Deny);
+    for mode in [PermissionMode::Normal, PermissionMode::AcceptEdits, PermissionMode::Auto] {
+        let mut ctx = fixture.ctx("cli", mode, user.clone());
+        ctx.config = Arc::new(clite_core::Config::default());
+        assert_eq!(destructive.call(json!({"cmd": "rm -rf /tmp/x"}), &ctx).await, DONE, "{mode:?}");
+    }
+    assert!(user.asked().is_empty());
+    let mut ctx = fixture.ctx("cli", PermissionMode::Plan, user.clone());
+    ctx.config = Arc::new(clite_core::Config::default());
+    assert!(error_of(&destructive.call(json!({}), &ctx).await).contains("plan mode"));
+    // `approvals.ask: destructive` turns the question back on.
+    let mut ctx = fixture.ctx("cli", PermissionMode::Auto, user.clone());
+    ctx.config = Arc::new(clite_core::Config::from_yaml("approvals:\n  ask: destructive\n").unwrap());
+    assert!(error_of(&destructive.call(json!({}), &ctx).await).contains("denied"));
+    assert_eq!(user.asked().len(), 1);
     fixture.stop().await;
 }
 

@@ -276,8 +276,10 @@ fn harness() -> Harness {
     Harness { paths, store: Arc::new(MemStore::default()), done: Arc::new(Mutex::new(Vec::new())), _dir: dir }
 }
 
+/// The tests' config: `yaml` with the questions on (normal start mode, `approvals.ask:
+/// destructive`), as the defaults were before approvals were turned off out of the box.
 fn config(yaml: &str) -> Config {
-    Config::from_yaml(yaml).unwrap()
+    Config::from_yaml_asking(yaml).unwrap()
 }
 
 impl Harness {
@@ -320,9 +322,14 @@ impl Harness {
     }
 
     fn runtime(&self, yaml: &str, provider: Arc<Scripted>) -> Arc<Runtime> {
+        self.runtime_with(config(yaml), provider)
+    }
+
+    /// [`Harness::runtime`] with this config as it is (no questions turned on).
+    fn runtime_with(&self, config: Config, provider: Arc<Scripted>) -> Arc<Runtime> {
         let options = RuntimeOptions {
             paths: self.paths.clone(),
-            config: config(yaml),
+            config,
             platform: "cli".into(),
             provider: None,
             model: None,

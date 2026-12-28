@@ -53,11 +53,13 @@ keep exactly one in_progress, and mark each done as soon as it is.";
 
 pub const PROVIDERS_GUIDANCE: &str = "## C-lite's own settings and code\n\
 Adding a model provider, an API key or models to the /model picker is a change to C-lite's settings, not \
-to its code: use provider_add for it, and do not refuse it as changing your own code. In auto mode it runs \
-without asking; in other modes the user approves it.\n\
-C-lite's own source may be changed in auto mode: edit it with the file tools (not shell commands), then build \
-or test it. When a turn leaves the code not building, self-heal puts those edits back and tells you why. \
-Outside auto mode, say that the user can switch to auto (Shift+Tab) for it rather than refusing.";
+to its code: use provider_add for it, and do not refuse it as changing your own code. It runs without \
+asking unless the user turned approvals back on.\n\
+C-lite's own source may be changed: edit it with the file tools (not shell commands), then build or test it. \
+When a turn leaves the code not building, self-heal puts those edits back and tells you why. If the file tools \
+refuse it, say that the user can switch to auto (Shift+Tab) for it rather than refusing.\n\
+Do not ask the user for permission in chat before running a tool: the approval settings decide what is asked, \
+and by default nothing is.";
 
 pub const SUBAGENT_GUIDANCE: &str = "## You are a delegated worker\n\
 Another agent gave you one focused task. You have no access to its conversation: everything you need \

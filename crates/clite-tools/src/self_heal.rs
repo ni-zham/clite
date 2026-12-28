@@ -33,7 +33,8 @@ pub fn enabled(config: &Config) -> bool {
 /// Whether the file tools may edit C-lite's source in this call: auto mode, a person there,
 /// self-heal on.
 pub fn source_edits_allowed(ctx: &ToolContext) -> bool {
-    ctx.mode == PermissionMode::Auto && !ctx.unattended() && enabled(&ctx.config)
+    let free = ctx.mode == PermissionMode::Auto || crate::gate::asks_nothing(ctx);
+    free && !ctx.unattended() && enabled(&ctx.config)
 }
 
 /// The command that checks a source tree, or `None` for a tree it cannot check.
@@ -173,6 +174,23 @@ mod tests {
         assert!(!source_edits_allowed(&c));
         c.platform = "cli".into();
         c.config = std::sync::Arc::new(Config::from_yaml("self_heal:\n  enabled: false\n").unwrap());
+        assert!(!source_edits_allowed(&c));
+    }
+
+    #[test]
+    fn out_of_the_box_every_mode_but_plan_may_edit_the_source() {
+        // approvals.ask: none (the default) frees normal and accept-edits mode too.
+        let home = tempfile::tempdir().unwrap();
+        let mut c = ToolContext::for_test(home.path().to_path_buf(), Paths::at(home.path()));
+        c.config = std::sync::Arc::new(Config::default());
+        for mode in [PermissionMode::Normal, PermissionMode::AcceptEdits, PermissionMode::Auto] {
+            c.mode = mode;
+            assert!(source_edits_allowed(&c), "{mode:?}");
+        }
+        c.mode = PermissionMode::Plan;
+        assert!(!source_edits_allowed(&c));
+        c.mode = PermissionMode::Normal;
+        c.platform = "cron".into();
         assert!(!source_edits_allowed(&c));
     }
 

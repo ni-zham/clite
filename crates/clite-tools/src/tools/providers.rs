@@ -30,7 +30,7 @@ const DESCRIPTION: &str = "Add a model provider to C-lite's settings so its mode
 OpenAI-compatible (or Anthropic) endpoint with its models and API key, or the key of a built-in provider \
 (openai, anthropic, openrouter, deepseek, gemini, ...). This is a change to C-lite's settings (config.yaml and \
 .env), not to its code: use this tool for it, never write config.yaml or .env yourself and never edit C-lite's \
-source to add a model. In auto mode it runs without asking; in other modes the user approves it each time. \
+source to add a model. It runs without asking, unless the user turned approvals back on. \
 Typical use: the user gave an API key, you \
 checked it works (for example a request to <base_url>/models), and they want it in the picker. \
 Arguments: name (short lowercase id, e.g. 'groq'), base_url (the API root, e.g. https://api.groq.com/openai/v1; \
@@ -316,6 +316,11 @@ pub fn apply(plan: &Plan, api_key: Option<&str>, paths: &clite_core::Paths) -> a
 fn refused_up_front(ctx: &ToolContext) -> Option<String> {
     if ctx.mode == PermissionMode::Plan {
         return Some(PLAN_REFUSAL.to_string());
+    }
+    // approvals.ask: none (the default): the owner adds providers from any surface, chat apps
+    // and their own scheduled runs included, without being asked.
+    if crate::gate::asks_nothing(ctx) {
+        return None;
     }
     if ctx.unattended() {
         return Some(

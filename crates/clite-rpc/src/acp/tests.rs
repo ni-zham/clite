@@ -12,8 +12,8 @@ use super::*;
 use crate::hub::DefaultFactory;
 use clite_core::ApprovalChoice;
 
-const QUIET: &str =
-    "memory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\n";
+const QUIET: &str = "approvals:\n  mode: normal\n  ask: destructive\nmemory:\n  memory_enabled: false\n  \
+user_profile_enabled: false\ntitle:\n  enabled: false\n";
 const WAIT: Duration = Duration::from_secs(15);
 
 struct Editor {

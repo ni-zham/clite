@@ -52,8 +52,10 @@ dengan OCR sebelum model utama melihatnya: lewat model OCR di `auxiliary.ocr`, T
 model utama sendiri bila tidak ada model OCR. Lihat [konfigurasi](docs/konfigurasi.md#lampiran-dan-ocr-otomatis).
 
 Mode izin dipilih dengan `--permission-mode normal|accept-edits|plan|auto` atau digilir dengan
-Shift+Tab di TUI. Mode tanpa persetujuan sama sekali hanya bisa dinyalakan saat start, lewat
-`--dangerously-skip-approvals`. Daftar lengkap perintah: `clite-rust --help`.
+Shift+Tab di TUI. Bawaannya C-lite mulai di mode auto dengan `approvals.ask: none`: tidak ada
+yang minta persetujuan, aksi destruktif juga; `approvals.ask: destructive` menyalakan lagi
+pertanyaan untuk aksi destruktif (lihat [konfigurasi](docs/konfigurasi.md#tanpa-persetujuan-bawaan)).
+Daftar lengkap perintah: `clite-rust --help`.
 
 ## Konfigurasi dan home
 

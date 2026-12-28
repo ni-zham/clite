@@ -385,7 +385,7 @@ async fn the_gateway_answers_and_takes_a_button_press() {
     std::fs::write(
         s.home.join("config.yaml"),
         format!(
-            "memory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\nterminal:\n  cwd: {}\n",
+            "approvals:\n  mode: normal\n  ask: destructive\nmemory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\nterminal:\n  cwd: {}\n",
             work.display()
         ),
     )
@@ -464,7 +464,7 @@ async fn an_operator_proposal_button_is_answered_through_discord() {
     let s = server().await;
     std::fs::write(
         s.home.join("config.yaml"),
-        "memory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\nautonomy:\n  escalate_to: discord:c1\n",
+        "approvals:\n  mode: normal\n  ask: destructive\nmemory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\nautonomy:\n  escalate_to: discord:c1\n",
     )
     .unwrap();
     let paths = Paths::at(&s.home);

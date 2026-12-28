@@ -130,8 +130,8 @@ Tool `vision_analyze` tetap ada untuk pertanyaan tentang gambar yang muncul di t
 | --- | --- | --- |
 | `toolsets` | `["clite-cli"]` | Toolset yang aktif. Tambahkan `mikrotik` atau `artex` untuk tool tersebut |
 | `disabled_toolsets` | `[]` | Toolset yang selalu dimatikan, menang atas `toolsets` |
-| `approvals.mode` | `manual` | Mode izin saat start: `normal` (sama dengan `manual`), `accept-edits`, `plan`, `auto` |
-| `approvals.ask` | `destructive` | `destructive`: hanya aksi yang bisa merusak yang minta izin; `all`: setiap perubahan minta izin seperti dulu |
+| `approvals.mode` | `auto` | Mode izin saat start: `auto`, `normal` (sama dengan `manual`), `accept-edits`, `plan` |
+| `approvals.ask` | `none` | `none`: tidak ada yang minta izin, aksi destruktif juga; `destructive`: hanya aksi yang bisa merusak yang minta izin; `all`: setiap perubahan minta izin seperti dulu |
 | `approvals.also_ask` | `[]` | Jenis aksi tidak destruktif yang tetap mau ditanyakan: `file_edit_outside`, `computer_input`, `browser_interactive`, `mikrotik_change`, `artex`, `artex_create_task`, `artex_retest`, `mcp_sampling_<server>`, `mcp_call_<server>_<tool>` |
 | `approvals.edits` | tidak diisi | `all`: setiap edit file ditanyakan, kecuali di mode `accept-edits` |
 | `approvals.timeout` | `300` | Detik menunggu jawaban persetujuan |
@@ -144,7 +144,29 @@ Tool `vision_analyze` tetap ada untuk pertanyaan tentang gambar yang muncul di t
 | `tools.computer.enabled` | `false` | Tool `computer` (butuh build dengan fitur `computer`) |
 | `web.timeout` | `30` | Detik untuk `web_fetch` |
 
-Dengan `approvals.ask: destructive` (bawaan), yang tetap minta izin:
+### Tanpa persetujuan (bawaan)
+
+Bawaannya `approvals.ask: none` dan C-lite mulai di mode auto: tidak ada kartu persetujuan sama
+sekali, juga untuk aksi destruktif (hapus, timpa, root, `backup restore`, tool MCP yang menghapus,
+remove/reset/reboot router). Ini berlaku di TUI, CLI, desktop dan gateway chat (Telegram dan
+lain-lain), di mode apa pun kecuali `plan`. `provider_add` (pasang model dan
+API key) juga jalan dari gateway chat tanpa perlu `provider_add.allow_remote`, dan agen boleh
+mengedit kode C-lite sendiri lewat tool file dengan pengaman self-heal.
+
+Yang tetap ditolak, karena itu bukan pertanyaan: pola hardline (misalnya `rm -rf /` atau menghapus
+home), aturan `approvals.deny`, perintah yang terlalu panjang untuk dibaca, menulis kode C-lite
+lewat shell, dan file yang tidak pernah ditulis tool file (`.env`, `config.yaml`, direktori
+sistem). Run tanpa orang (job terjadwal, loop otonom, API server, webhook) dan tugas dari agen
+lain tetap memakai aturan lamanya: yang perlu izin dikirim ke kamu sebagai operator.
+
+Untuk menyalakan lagi pertanyaan untuk aksi destruktif, tulis di `config.yaml`:
+
+```yaml
+approvals:
+  ask: destructive
+```
+
+Dengan `approvals.ask: destructive`, yang tetap minta izin:
 
 - perintah yang menghapus, menimpa atau mengosongkan data: `rm -r`/`rm -f`, `find -delete`,
   `shred`, `mkfs`, `dd`, redirect `>` ke file kosong, `rsync --delete`, file di `/etc`;
@@ -199,7 +221,7 @@ Yang masih ditanya (reviewer dulu bila bisa, lalu pengguna):
   dan akses router jalan tanpa ditanya di mode auto);
 - tool MCP yang menghapus, root, menimpa, bertanda `destructiveHint`, atau ada di `always_ask`.
 
-Bawaannya `approvals.ask: destructive` dan `approvals.edits` kosong. Kalau `config.yaml` berisi
+Bagian ini berlaku dengan `approvals.ask: destructive`. Kalau `config.yaml` berisi
 `approvals.ask: all` atau `approvals.edits: all`, mode auto tetap menanyakan semua perubahan; C-lite
 tidak mengubah nilai itu sendiri, tetapi TUI memberi tahu saat kamu pindah ke mode auto.
 

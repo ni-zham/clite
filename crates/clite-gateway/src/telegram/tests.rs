@@ -385,7 +385,7 @@ async fn answer_one_private_message(section: Value, text: &str) -> Bot {
     let b = bot("").await;
     std::fs::write(
         b.home.join("config.yaml"),
-        "memory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\n",
+        "approvals:\n  mode: normal\n  ask: destructive\nmemory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\n",
     )
     .unwrap();
     let paths = Paths::at(&b.home);
@@ -419,7 +419,7 @@ async fn the_gateway_answers_over_long_polling() {
     let b = bot("").await;
     std::fs::write(
         b.home.join("config.yaml"),
-        "memory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\n",
+        "approvals:\n  mode: normal\n  ask: destructive\nmemory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\n",
     )
     .unwrap();
     let paths = Paths::at(&b.home);
@@ -681,7 +681,7 @@ async fn an_operator_approval_button_round_trips_through_telegram() {
     let b = bot("").await;
     std::fs::write(
         b.home.join("config.yaml"),
-        "memory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\nautonomy:\n  escalate_to: telegram:42\n",
+        "approvals:\n  mode: normal\n  ask: destructive\nmemory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\nautonomy:\n  escalate_to: telegram:42\n",
     )
     .unwrap();
     let paths = Paths::at(&b.home);

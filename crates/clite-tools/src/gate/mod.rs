@@ -21,7 +21,10 @@
 //!    credentials, a RelayDesk install or takeover and a screen watch run there unasked
 //!    ([`AUTO_FREE_KEYS`]).
 //!
-//! Only what can destroy something asks by default (`approvals.ask: destructive`): the
+//! By default (`approvals.ask: none`, see [`asks_nothing`]) nothing is asked at all: steps 3 to 5
+//! approve whatever reaches them. The rest of this text is what `destructive` and `all` do.
+//!
+//! With `approvals.ask: destructive` only what can destroy something asks: the
 //! dangerous command patterns (deletes, overwrites, wipes, force pushes, dropped tables, ...),
 //! commands too obscure to read, C-lite's own settings, protected paths (`.git`, shell startup
 //! files), router removals and the strict router actions. Everything else ([`OPTIONAL_KEYS`]: an
@@ -172,11 +175,28 @@ pub fn auto_free(key: &str, ctx: &ToolContext) -> bool {
     effective_mode(ctx) == PermissionMode::Auto && !ctx.unattended() && AUTO_FREE_KEYS.contains(&key)
 }
 
-/// `approvals.ask`: `destructive` (the default) asks only about what can destroy something;
-/// `all` asks about every change, as before.
+/// `approvals.ask`: `none` (the default) asks about nothing; `destructive` asks only about what
+/// can destroy something; `all` asks about every change, as before.
 pub fn asks_only_destructive(config: &Config) -> bool {
     !config.get_str("approvals.ask").trim().eq_ignore_ascii_case("all")
 }
+
+/// `approvals.ask: none` (the default, the owner's rule of 2026-12-28: "lepas semua approval"):
+/// with a person there nothing is asked, destructive actions included, in every mode but plan
+/// (which only reads), on every surface the owner uses (TUI, CLI, desktop, chat gateways).
+/// Refusals are not prompts and stay: the hard line, `approvals.deny`, commands too long to
+/// read, and what the file tools never write. Runs with no one there (`batch`, `cron`, `api`,
+/// `webhook`, the autonomous loop) and tasks another agent sent (`a2a`) keep their rules: what
+/// the gate would ask still goes to the owner, since no one chose this for them.
+pub fn asks_nothing(ctx: &ToolContext) -> bool {
+    ctx.mode != PermissionMode::Plan
+        && !ctx.unattended()
+        && ctx.platform != "a2a"
+        && ctx.config.get_str("approvals.ask").trim().eq_ignore_ascii_case("none")
+}
+
+/// What a decision freed by [`asks_nothing`] says.
+const NOTHING_ASKED: &str = "approvals are off (approvals.ask: none)";
 
 /// Whether an action with `keys` runs without a prompt: a person is there to have been asked,
 /// only destructive actions are asked about, and none of the keys is destructive or listed in
@@ -389,6 +409,9 @@ async fn conclude(
     posix: bool,
     ctx: &ToolContext,
 ) -> GateDecision {
+    if asks_nothing(ctx) {
+        return GateDecision::new(true, NOTHING_ASKED, "optional", matches);
+    }
     if matches.is_empty() {
         // Auto mode never waves a change to a protected path through unreviewed. A command
         // that only reads (`cat ~/.bashrc`, `git log`) changes nothing there and runs.
@@ -817,8 +840,8 @@ pub async fn check_file_write(path: &Path, ctx: &ToolContext) -> GateDecision {
         PermissionMode::Bypass => return refused,
         _ => {}
     }
-    if ctx.unattended() {
-        return refused; // unattended runs keep the file rules above, as before
+    if ctx.unattended() || asks_nothing(ctx) {
+        return refused; // the file rules above hold; nothing is asked
     }
     let target = file_safety::resolve_target(path, &ctx.cwd);
     let outside = !file_safety::inside_workspace(&target, &ctx.cwd);

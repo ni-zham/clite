@@ -22,8 +22,8 @@ use std::collections::BTreeSet;
 use clite_core::{ApprovalChoice, ApprovalRequest, PermissionMode, ToolContext};
 
 use super::{
-    Answer, DangerMatch, GateDecision, PLAN_REFUSAL, ask, ask_offering, effective_mode, remembered_keys,
-    review_then_ask, runs_unasked, strict_runs_unasked, wait_for_answer,
+    Answer, DangerMatch, GateDecision, NOTHING_ASKED, PLAN_REFUSAL, ask, ask_offering, asks_nothing,
+    effective_mode, remembered_keys, review_then_ask, runs_unasked, strict_runs_unasked, wait_for_answer,
 };
 
 /// Decide whether a classified tool action may run. `action` is what the approval card shows.
@@ -43,6 +43,9 @@ pub async fn check_tool_action(
     }
     if mode == PermissionMode::Plan {
         return GateDecision::new(false, PLAN_REFUSAL, "plan", matches);
+    }
+    if asks_nothing(ctx) {
+        return GateDecision::new(true, NOTHING_ASKED, "optional", matches);
     }
     let keys: BTreeSet<String> = matches.iter().map(|m| m.key.clone()).collect();
     if strict {
@@ -88,6 +91,9 @@ pub async fn check_input_action(
     }
     if mode == PermissionMode::Plan {
         return GateDecision::new(false, PLAN_REFUSAL, "plan", matches);
+    }
+    if asks_nothing(ctx) {
+        return GateDecision::new(true, NOTHING_ASKED, "optional", matches);
     }
     let keys: BTreeSet<String> = matches.iter().map(|m| m.key.clone()).collect();
     if runs_unasked(&keys, ctx) {

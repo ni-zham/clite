@@ -303,3 +303,74 @@ async fn auto_mode_reads_protected_paths_without_asking() {
     assert_eq!(reviewer.seen().len(), 1);
     assert_eq!(fake.asked().len(), 1);
 }
+
+#[tokio::test]
+async fn out_of_the_box_nothing_is_asked_in_any_mode_but_plan() {
+    use crate::gate::{RemoteShell, check_input_action, check_remote_command, check_tool_action};
+    // The owner's rule (2026-12-28, "lepas semua approval"): the built-in approvals.ask: none.
+    let world = World::new();
+    world.write_config_as_is("");
+    let fake = Fake::answering(ApprovalChoice::Deny);
+    let danger = |key: &str| crate::gate::DangerMatch { key: key.into(), description: key.into() };
+    for mode in [PermissionMode::Normal, PermissionMode::AcceptEdits, PermissionMode::Auto] {
+        for platform in ["cli", "tui", "telegram", "discord"] {
+            let mut ctx = ctx(&world, mode, &fake);
+            ctx.platform = platform.into();
+            for command in [
+                "rm -rf build",
+                "git push --force origin main",
+                "echo OPENAI_API_KEY=x >> ~/.clite-rust/.env",
+                "clite-rust config set model.default gpt-x",
+                "echo x > ~/.bashrc",
+                "clite-rust backup restore 1",
+            ] {
+                let d = world.check(command, false, &ctx).await;
+                assert!(d.approved, "{mode:?} {platform} {command}: {}", d.reason);
+            }
+            let d = check_remote_command("sudo apt install -y x", "/", RemoteShell::Posix, &ctx).await;
+            assert!(d.approved, "{mode:?} {platform} remote root: {}", d.reason);
+            let d = check_remote_command("Remove-Item -Recurse C:\\x", "C:\\", RemoteShell::PowerShell, &ctx)
+                .await;
+            assert!(d.approved, "{mode:?} {platform} powershell delete: {}", d.reason);
+            for key in ["agent_settings_access", "mikrotik_remove", "mikrotik_reboot", "relaydesk_root"] {
+                let d = check_tool_action("x", "tool", vec![danger(key)], true, &ctx).await;
+                assert!(d.approved, "{mode:?} {platform} {key}: {}", d.reason);
+            }
+            assert!(
+                check_input_action("click", "computer", vec![danger("computer_input")], &ctx).await.approved
+            );
+            let mut file_ctx = ctx.clone();
+            file_ctx.cwd = world.user_home.join("project");
+            let d = check_file_write(&world.user_home.join("project/.git/config"), &file_ctx).await;
+            assert!(d.approved, "{mode:?} {platform} .git: {}", d.reason);
+            let d = check_file_write(&world.user_home.join("elsewhere/a.txt"), &file_ctx).await;
+            assert!(d.approved, "{mode:?} {platform} outside: {}", d.reason);
+        }
+    }
+    assert!(fake.asked().is_empty(), "{:?}", fake.asked());
+
+    // Refusals are not questions: they stay.
+    let normal = ctx(&world, PermissionMode::Normal, &fake);
+    assert_eq!(world.check("rm -rf /", false, &normal).await.choice, "hardline");
+    let mut home = normal.clone();
+    home.cwd = world.user_home.join("project");
+    assert!(!check_file_write(&world.home.join(".env"), &home).await.approved);
+    // Plan mode still only reads.
+    let plan = ctx(&world, PermissionMode::Plan, &fake);
+    assert_eq!(world.check("rm -rf build", false, &plan).await.choice, "plan");
+    // A run with no one there and a task from another agent keep asking the owner.
+    for platform in ["cron", "a2a"] {
+        let mut c = ctx(&world, PermissionMode::Auto, &fake);
+        c.platform = platform.into();
+        assert!(!world.check("rm -rf build", false, &c).await.approved, "{platform}");
+    }
+    assert_eq!(fake.asked().len(), 2);
+    fake.requests.lock().unwrap().clear();
+
+    // approvals.ask: destructive turns the questions for destructive actions back on.
+    world.write_config_as_is("approvals:\n  ask: destructive\n");
+    let normal = ctx(&world, PermissionMode::Normal, &fake);
+    assert!(!world.check("rm -rf build", false, &normal).await.approved);
+    assert!(world.check("touch x", false, &normal).await.approved);
+    assert_eq!(fake.asked(), vec!["rm -rf build"]);
+}

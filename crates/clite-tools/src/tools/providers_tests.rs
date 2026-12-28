@@ -217,10 +217,42 @@ async fn plan_mode_runs_with_no_one_and_remote_chats_are_refused_unasked() {
     // The owner can allow it from a chat platform.
     let user = FakeUser::answering(ApprovalChoice::Once);
     let mut c = ctx(home.path(), user.clone(), PermissionMode::Normal, "telegram");
-    c.config = Arc::new(Config::from_yaml("provider_add:\n  allow_remote: true\n").unwrap());
+    c.config = Arc::new(Config::from_yaml_asking("provider_add:\n  allow_remote: true\n").unwrap());
     let out = ProviderAddTool.call(acme(json!({})), &c).await;
     assert!(out.contains("\"success\":true"), "{out}");
     assert_eq!(user.asked().len(), 1);
+}
+
+#[tokio::test]
+async fn out_of_the_box_a_provider_and_its_key_are_added_unasked_from_every_surface() {
+    // approvals.ask: none (the built-in default): the terminal and a chat app add a provider and
+    // its key without a question, in any mode but plan.
+    for (mode, platform) in [
+        (PermissionMode::Normal, "tui"),
+        (PermissionMode::Auto, "telegram"),
+        (PermissionMode::AcceptEdits, "discord"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let user = FakeUser::answering(ApprovalChoice::Deny);
+        let mut c = ctx(home.path(), user.clone(), mode, platform);
+        c.config = Arc::new(Config::default());
+        let out = ProviderAddTool.call(acme(json!({})), &c).await;
+        assert!(out.contains("\"success\":true"), "{platform}: {out}");
+        assert!(user.asked().is_empty(), "{platform} asked");
+        let env = std::fs::read_to_string(Paths::at(home.path()).home.join(".env")).unwrap();
+        assert!(env.contains("ACMEAI_API_KEY"), "{platform}: {env}");
+    }
+    // Plan mode still changes nothing, and a run with no one there still may not.
+    for (mode, platform, wanted) in
+        [(PermissionMode::Plan, "tui", "plan"), (PermissionMode::Normal, "cron", "no one at the keyboard")]
+    {
+        let home = tempfile::tempdir().unwrap();
+        let user = FakeUser::answering(ApprovalChoice::Once);
+        let mut c = ctx(home.path(), user, mode, platform);
+        c.config = Arc::new(Config::default());
+        let out = ProviderAddTool.call(acme(json!({})), &c).await;
+        assert!(out.to_lowercase().contains(wanted), "{platform}: {out}");
+    }
 }
 
 #[tokio::test]

@@ -37,7 +37,7 @@ async fn harness_with(extra: &str, local: Arc<LocalAdapter>) -> Harness {
         "memory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\nterminal:\n  cwd: {}\n{extra}",
         work.display()
     );
-    std::fs::write(home.join("config.yaml"), config).unwrap();
+    std::fs::write(home.join("config.yaml"), clite_core::config::with_questions_on(&config)).unwrap();
     start_at(dir, local).await
 }
 

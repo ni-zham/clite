@@ -58,10 +58,17 @@ fn one_shot_answers_on_stdout_and_tools_on_stderr() {
     assert!(stderr(&out).contains("read_file"), "{}", stderr(&out));
     assert!(!stdout(&out).contains("┊"));
 
-    // A risky command with nobody at the keyboard is denied, not run.
+    // Out of the box nothing is asked (approvals.ask: none): a delete runs.
     let marker = home.dir.path().join("marker");
     std::fs::create_dir(&marker).unwrap();
     let cmd = format!(r#"!terminal {{"command": "rm -rf {}"}}"#, marker.display());
+    let out = home.run(&["--provider", "mock", "-q", &cmd]);
+    assert!(!marker.exists(), "{}{}", stdout(&out), stderr(&out));
+
+    // With the questions back on, a risky command with nobody at the keyboard is denied, not run.
+    std::fs::create_dir_all(home.dir.path().join("home")).unwrap();
+    std::fs::write(home.dir.path().join("home/config.yaml"), "approvals:\n  ask: destructive\n").unwrap();
+    std::fs::create_dir(&marker).unwrap();
     let out = home.run(&["--provider", "mock", "-q", &cmd]);
     assert!(marker.exists(), "the command ran without approval");
     assert!(stdout(&out).contains("denied"), "{}", stdout(&out));

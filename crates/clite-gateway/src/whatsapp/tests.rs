@@ -485,7 +485,7 @@ async fn the_gateway_answers_over_whatsapp() {
     std::fs::write(
         b.home.join("config.yaml"),
         format!(
-            "memory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\nterminal:\n  cwd: {}\n",
+            "approvals:\n  mode: normal\n  ask: destructive\nmemory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\nterminal:\n  cwd: {}\n",
             b.work.display()
         ),
     )

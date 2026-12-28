@@ -1857,13 +1857,15 @@ fn mode_note(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Plan => PLAN_MODE_NOTE,
         PermissionMode::Normal => {
-            "The user switched to normal mode: changes are allowed again; risky ones are asked about."
+            "The user switched to normal mode: changes are allowed again; risky ones are asked about \
+             unless approvals are off."
         }
         PermissionMode::AcceptEdits => {
             "The user switched to accept-edits mode: file edits in the workspace go ahead without asking."
         }
         PermissionMode::Auto => {
-            "The user switched to auto mode: a reviewer decides on risky actions instead of asking the user."
+            "The user switched to auto mode: risky actions run without asking the user, or a reviewer \
+             decides on them when approvals are on."
         }
         PermissionMode::Bypass => "The user switched to bypass mode: nothing is asked.",
     }

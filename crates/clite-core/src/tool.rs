@@ -91,7 +91,12 @@ impl ToolContext {
         });
     }
     /// A plain context for tests and scripts.
+    /// A context for tests. Its config is the built-in one with the questions on
+    /// (`approvals.ask: destructive`), since most tests look at what the gate asks; a test of the
+    /// out-of-the-box settings sets `config` to [`Config::default`] itself.
     pub fn for_test(cwd: PathBuf, paths: Paths) -> Self {
+        let mut config = Config::default();
+        config.set("approvals.ask", serde_yaml::Value::from("destructive"));
         ToolContext {
             session_id: "test".into(),
             task_id: "test".into(),
@@ -99,7 +104,7 @@ impl ToolContext {
             platform: "cli".into(),
             cwd,
             paths,
-            config: Arc::new(Config::default()),
+            config: Arc::new(config),
             approver: Arc::new(crate::approval::DenyAll),
             events: EventSink::none(),
             cancel: CancellationToken::new(),
