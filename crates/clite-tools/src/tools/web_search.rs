@@ -1,6 +1,7 @@
 //! `web_search` (port of `builtin/web.py`'s search half, `web_search.py`, and the bundled
 //! `web-search-tavily` backend). Only backends that are plain HTTP APIs with a key are ported:
-//! Tavily (`TAVILY_API_KEY`). The tool is offered only when a key is configured.
+//! Tavily (`TAVILY_API_KEY`) and TinyFish (`TINYFISH_API_KEY`). The tool is offered only when a
+//! key for at least one backend is configured.
 
 use std::time::Duration;
 
@@ -12,6 +13,8 @@ use crate::util::{arg_int, arg_str, error};
 
 pub const TAVILY_API_KEY_ENV: &str = "TAVILY_API_KEY";
 const TAVILY_URL: &str = "https://api.tavily.com/search";
+pub const TINYFISH_API_KEY_ENV: &str = "TINYFISH_API_KEY";
+const TINYFISH_URL: &str = "https://api.search.tinyfish.ai";
 
 /// The paths a config belongs to: its own home when loaded from one, else the default home.
 fn paths_for(config: &Config) -> Paths {
@@ -24,9 +27,20 @@ fn paths_for(config: &Config) -> Paths {
 
 /// The configured search provider and its key, if any.
 pub fn provider(config: &Config, paths: &Paths) -> Option<(&'static str, String)> {
-    // Only Tavily is ported, so `web.search.provider` has nothing else to choose.
-    let _ = config;
-    paths.secret(TAVILY_API_KEY_ENV).map(|key| ("tavily", key))
+    // `web.search.provider` can force a backend: "tinyfish" or "tavily".
+    let wanted = config
+        .get("web.search.provider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let tinyfish = || paths.secret(TINYFISH_API_KEY_ENV).map(|k| ("tinyfish", k));
+    let tavily = || paths.secret(TAVILY_API_KEY_ENV).map(|k| ("tavily", k));
+    match wanted.as_str() {
+        "tinyfish" => tinyfish(),
+        "tavily" => tavily(),
+        _ => tinyfish().or_else(tavily),
+    }
 }
 
 pub fn has_provider(config: &Config) -> bool {
@@ -60,6 +74,41 @@ async fn tavily(key: &str, query: &str, max_results: usize) -> Result<Vec<Value>
                         "title": h.get("title").and_then(Value::as_str).unwrap_or_default(),
                         "url": h.get("url").and_then(Value::as_str).unwrap_or_default(),
                         "snippet": h.get("content").and_then(Value::as_str).unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+async fn tinyfish(key: &str, query: &str, max_results: usize) -> Result<Vec<Value>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent("clite-rust (+web_search; tinyfish)")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(TINYFISH_URL)
+        .query(&[("query", query), ("limit", &max_results.to_string())])
+        .header("X-API-Key", key)
+        .send()
+        .await
+        .map_err(|e| format!("web search failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("web search failed: HTTP {}", status.as_u16()));
+    }
+    let data: Value = resp.json().await.map_err(|e| format!("web search failed: {e}"))?;
+    Ok(data
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|hits| {
+            hits.iter()
+                .map(|h| {
+                    json!({
+                        "title": h.get("title").and_then(Value::as_str).unwrap_or_default(),
+                        "url": h.get("url").and_then(Value::as_str).unwrap_or_default(),
+                        "snippet": h.get("snippet").and_then(Value::as_str).unwrap_or_default(),
                     })
                 })
                 .collect()
@@ -128,12 +177,17 @@ impl Tool for WebSearchTool {
             Ok(v) => v.unwrap_or(5).clamp(1, 10) as usize,
             Err(()) => return error("max_results must be an integer"),
         };
-        let Some((_name, key)) = provider(&ctx.config, &ctx.paths) else {
+        let Some((name, key)) = provider(&ctx.config, &ctx.paths) else {
             return error(format!(
-                "no web search provider is configured; set {TAVILY_API_KEY_ENV} to enable web search"
+                "no web search provider is configured; set {TINYFISH_API_KEY_ENV} or \
+                 {TAVILY_API_KEY_ENV} to enable web search"
             ));
         };
-        match tavily(&key, &query, max_results).await {
+        let searched = match name {
+            "tinyfish" => tinyfish(&key, &query, max_results).await,
+            _ => tavily(&key, &query, max_results).await,
+        };
+        match searched {
             Ok(results) => json!({"query": query, "results": normalise(&results, max_results)}).to_string(),
             Err(e) => error(crate::guard::redact(&e)),
         }
