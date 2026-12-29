@@ -68,6 +68,13 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
         true,
     ),
     cmd("config", &[], "[key]", "Show a setting or the config file path", false),
+    cmd(
+        "pentest",
+        &["scope"],
+        "[show|on|off|add|remove|owner|authorization|expires|notes|clear]",
+        "Show or set the authorized penetration-testing scope",
+        false,
+    ),
     cmd("profile", &[], "", "Show the active profile and list the others", false),
     cmd(
         "backup",
@@ -104,8 +111,8 @@ pub static COMMANDS: &[SlashCommandInfo] = &[
 
 fn category(name: &str) -> &'static str {
     match name {
-        "model" | "provider" | "reasoning" | "mode" | "config" | "profile" | "backup" | "verbose"
-        | "reload" => "Configuration",
+        "model" | "provider" | "reasoning" | "mode" | "config" | "pentest" | "profile" | "backup"
+        | "verbose" | "reload" => "Configuration",
         "skills" | "memory" | "plugins" | "hooks" | "mcp" | "hosts" => "Tools & Skills",
         "help" | "status" | "context" | "usage" | "insights" | "tasks" | "copy" | "debug" => "Info",
         _ => "Session",
@@ -232,6 +239,7 @@ pub async fn dispatch(rt: &Runtime, line: &str) -> SlashResult {
         "reasoning" => handle_reasoning(rt, args),
         "mode" => handle_mode(rt, args),
         "config" => handle_config(rt, args),
+        "pentest" => handle_pentest(rt, args),
         "profile" => handle_profile(rt),
         "backup" => crate::backup::handle(rt, args).await,
         "verbose" => handle_verbose(rt, args),
@@ -1004,6 +1012,36 @@ fn handle_config(rt: &Runtime, args: &str) -> SlashResult {
             };
             if text.contains('\n') { ok(format!("{key} =\n{text}")) } else { ok(format!("{key} = {text}")) }
         }
+    }
+}
+
+fn handle_pentest(rt: &Runtime, args: &str) -> SlashResult {
+    use clite_core::pentest;
+    let (action, rest) = match args.trim().split_once(char::is_whitespace) {
+        Some((head, rest)) => (head.to_lowercase(), rest.trim().to_string()),
+        None => (args.trim().to_lowercase(), String::new()),
+    };
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let path = rt.paths().config_file();
+    let show = |config: &clite_core::Config| {
+        let scope = clite_core::PentestScope::from_config(config);
+        let hint = "\nSecurity testing is only ever as free as the model you run allows; the scope gives \
+it honest authorization for your own targets, nothing more. Change it with /pentest … (applies to \
+new sessions).";
+        ok(format!("{}\n{hint}", scope.summary(&today)))
+    };
+    // Read the file fresh so the view and any change are consistent and immediate.
+    let current = clite_core::Config::load(&path).unwrap_or_else(|_| rt.config().clone());
+    let changes = match pentest::validate(&action, &rest) {
+        Ok(changes) => changes,
+        Err(message) => return err(message),
+    };
+    if !changes {
+        return show(&current);
+    }
+    match clite_core::Config::update_file(&path, |config| pentest::apply(config, &action, &rest)) {
+        Ok(updated) => show(&updated),
+        Err(error) => err(format!("Could not save the scope: {error}")),
     }
 }
 

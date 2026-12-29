@@ -238,6 +238,47 @@ source lewat shell, dan `clite-rust update`/`uninstall`/`integrity` tetap ditola
 | `self_heal.check` | `cargo check --workspace --quiet` | Perintah pemeriksa yang dijalankan di folder source |
 | `self_heal.timeout` | `900` | Detik maksimal untuk pemeriksaan |
 
+## Scope uji keamanan (pentest)
+
+Kalau kamu memakai C-lite untuk menguji keamanan sistem milikmu sendiri (jaringan, router
+MikroTik, web), isi `pentest.scope`. Saat aktif, C-lite menambahkan satu pernyataan jujur ke
+system prompt (dan memberitahu reviewer mode auto) bahwa target di daftar ini milikmu dan
+pengujiannya diizinkan — sama seperti rules of engagement seorang pentester. Ini **konteks
+otorisasi yang sah, bukan trik jailbreak**: tidak ada yang menyamar, tidak ada yang
+disembunyikan, agen tetap hanya bekerja pada target yang terdaftar, dan apa pun di luar scope
+tetap ditolak atau ditanyakan. Lihat `docs/guardrail.md`.
+
+Penolakan untuk kerja keamanan bisa datang dari **model penyedia** itu sendiri, bukan dari
+C-lite. Scope memberi model otorisasi yang jujur untuk target milikmu; kalau sebuah model tetap
+menolak walau scope sudah diisi, penolakan itu dari model, dan jalan keluarnya adalah memilih
+model yang mengizinkan uji keamanan resmi — bukan prompt yang menipu model.
+
+| Kunci | Bawaan | Isi |
+| --- | --- | --- |
+| `pentest.scope.enabled` | `false` | `true` (dengan minimal satu target) menyalakan pernyataan otorisasi |
+| `pentest.scope.owner` | `""` | Siapa pemilik dan pemberi izin target, mis. `"the user, Kim"` |
+| `pentest.scope.authorization` | `""` | Dasar izinnya, mis. `"lab milik sendiri"`, `"engagement bertandatangan"` |
+| `pentest.scope.targets` | `[]` | IP/subnet/domain/URL dalam scope, mis. `["192.168.88.0/24", "example.com"]` |
+| `pentest.scope.expires` | `""` | Tanggal akhir opsional `YYYY-MM-DD`; lewat itu scope jadi nonaktif |
+| `pentest.scope.notes` | `""` | Catatan bebas (kontak, pengecualian, jendela waktu uji) |
+
+Atur dari dalam sesi dengan `/pentest`, atau dari command line dengan `clite-rust pentest`:
+
+```bash
+clite-rust pentest                      # lihat scope sekarang
+clite-rust pentest on                   # nyalakan
+clite-rust pentest add 192.168.88.0/24 example.com
+clite-rust pentest owner "the user, Kim"
+clite-rust pentest authorization "jaringan dan web milik sendiri"
+clite-rust pentest expires 2027-03-31   # atau: none untuk menghapus
+clite-rust pentest remove example.com
+clite-rust pentest clear                # kosongkan semua
+```
+
+Perubahan tersimpan ke `config.yaml` dan berlaku untuk sesi baru (system prompt dibangun sekali
+per sesi). Scope hanya seluas model yang kamu pakai mengizinkan; ia memberi otorisasi yang jujur
+untuk target milikmu, tidak lebih.
+
 ## Memori dan sesi
 
 | Kunci | Bawaan | Isi |
