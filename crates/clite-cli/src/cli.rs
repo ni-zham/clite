@@ -69,6 +69,13 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<ConfigCommand>,
     },
+    /// Show or set the authorized penetration-testing scope (also `/pentest` in a session).
+    Pentest {
+        /// show | on | off | add <t> | remove <t> | owner <text> | authorization <text> |
+        /// expires <YYYY-MM-DD|none> | notes <text> | clear
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Show the current model, or set the default one.
     Model {
         /// Model id, or provider:model, to save as the default.

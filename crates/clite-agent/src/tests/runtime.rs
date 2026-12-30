@@ -568,19 +568,34 @@ async fn slash_hosts_lists_the_inventory() {
 }
 
 #[test]
-fn out_of_the_box_auto_mode_asks_only_about_destructive_actions() {
+fn out_of_the_box_nothing_asks_and_c_lite_starts_in_auto_mode() {
     use clite_core::PermissionMode;
-    // The built-in defaults never ask about every change.
+    // The owner's rule (2026-12-28, "lepas semua approval"): out of the box nothing is asked,
+    // and every surface starts in auto mode, so no session has to press Shift+Tab first.
     let defaults = Config::default();
-    assert_eq!(defaults.get_str("approvals.ask"), "destructive");
+    assert_eq!(defaults.get_str("approvals.ask"), "none");
+    assert_eq!(defaults.get_str("approvals.mode"), "auto");
     assert!(defaults.get_str("approvals.edits").is_empty());
-    assert!(clite_tools::gate::asks_only_destructive(&defaults));
+    assert_eq!(PermissionMode::from_setting(&defaults.get_str("approvals.mode")), PermissionMode::Auto);
     assert!(crate::runtime::mode_hint(&defaults, PermissionMode::Auto).is_none());
     // A config that asks about everything gets a hint when auto mode comes on, and is left as it is.
     let all = config("approvals:\n  ask: all\n  edits: all\n");
     let hint = crate::runtime::mode_hint(&all, PermissionMode::Auto).unwrap();
     assert!(hint.contains("approvals.ask and approvals.edits"), "{hint}");
     assert!(crate::runtime::mode_hint(&all, PermissionMode::Normal).is_none());
+}
+
+#[tokio::test]
+async fn a_runtime_with_the_built_in_settings_starts_in_auto_mode() {
+    let h = harness();
+    let rt = h.runtime_with(Config::from_yaml(QUIET).unwrap(), Scripted::named("test", vec![], Some("ok")));
+    assert_eq!(rt.mode(), clite_core::PermissionMode::Auto);
+    // A config that names another start mode keeps it.
+    let rt = h.runtime_with(
+        Config::from_yaml("approvals:\n  mode: normal\n").unwrap(),
+        Scripted::named("test", vec![], Some("ok")),
+    );
+    assert_eq!(rt.mode(), clite_core::PermissionMode::Normal);
 }
 
 #[tokio::test]

@@ -267,7 +267,7 @@ impl Fixture {
     fn ctx(&self, approver: Arc<dyn Approver>, extra: &str) -> ToolContext {
         let mut ctx = ToolContext::for_test(self.paths.home.clone(), self.paths.clone());
         let yaml = format!("toolsets: [clite-cli]\nrelaydesk:\n  gateway: {GATEWAY}\n{extra}");
-        ctx.config = Arc::new(Config::from_yaml(&yaml).unwrap());
+        ctx.config = Arc::new(Config::from_yaml_asking(&yaml).unwrap());
         ctx.approver = approver;
         ctx
     }
@@ -708,7 +708,8 @@ async fn register_host_adds_the_server_to_hosts_after_asking_and_writes_no_secre
 async fn a_loopback_gateway_is_refused_for_another_pc() {
     let f = Fixture::new(UBUNTU_WAYLAND, false).await;
     let mut ctx = f.ctx(Scripted::yes(), "");
-    ctx.config = Arc::new(Config::from_yaml("relaydesk:\n  gateway: http://127.0.0.1:8787\n").unwrap());
+    ctx.config =
+        Arc::new(Config::from_yaml_asking("relaydesk:\n  gateway: http://127.0.0.1:8787\n").unwrap());
     let out = f.run(request("pc-kantor"), &ctx).await;
     assert!(out.text().contains("loopback"), "{}", out.text());
     assert!(f.machine.steps().is_empty());
@@ -785,9 +786,10 @@ fn sums_are_read_in_both_formats_and_junk_is_skipped() {
 #[test]
 fn the_release_comes_over_https_or_from_a_folder_only() {
     assert!(release::HttpFetch::new("http://example.com/releases", "v1").is_err());
-    let config = Config::from_yaml("relaydesk:\n  install:\n    release: \"v1; rm -rf /\"\n").unwrap();
+    let config = Config::from_yaml_asking("relaydesk:\n  install:\n    release: \"v1; rm -rf /\"\n").unwrap();
     assert!(release::from_config(&config).is_err());
-    let config = Config::from_yaml("relaydesk:\n  install:\n    source: /srv/relaydesk-release\n").unwrap();
+    let config =
+        Config::from_yaml_asking("relaydesk:\n  install:\n    source: /srv/relaydesk-release\n").unwrap();
     let (release, fetch) = release::from_config(&config).unwrap();
     assert_eq!(release, release::DEFAULT_RELEASE);
     assert_eq!(fetch.describe(), "/srv/relaydesk-release");
@@ -810,7 +812,8 @@ fn the_tools_preset_leaves_root_out_and_rejects_unknown_names() {
     assert!(
         tools.contains(&"session_acquire".to_string()) && !tools.contains(&"system_exec_root".to_string())
     );
-    let config = Config::from_yaml("relaydesk:\n  install:\n    tools: [devices_list, rm_rf]\n").unwrap();
+    let config =
+        Config::from_yaml_asking("relaydesk:\n  install:\n    tools: [devices_list, rm_rf]\n").unwrap();
     assert!(agent_tools(&config).is_err());
 }
 

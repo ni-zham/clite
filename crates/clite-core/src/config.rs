@@ -14,6 +14,27 @@ use crate::lock::FileLock;
 
 pub const DEFAULTS_YAML: &str = include_str!("defaults.yaml");
 
+/// For tests of what the gate asks: `yaml` (a config.yaml text) with the settings that were the
+/// built-in ones before approvals were turned off by default (`approvals.mode: normal`,
+/// `approvals.ask: destructive`), each added only when `yaml` does not set it. Out of the box
+/// C-lite starts in auto mode and asks about nothing (`approvals.ask: none`).
+pub fn with_questions_on(yaml: &str) -> String {
+    let mut root: Value = serde_yaml::from_str(yaml).unwrap_or(Value::Null);
+    if !root.is_mapping() {
+        root = Value::Mapping(Mapping::new());
+    }
+    let Value::Mapping(top) = &mut root else { unreachable!() };
+    let approvals = top.entry(Value::from("approvals")).or_insert_with(|| Value::Mapping(Mapping::new()));
+    if !approvals.is_mapping() {
+        *approvals = Value::Mapping(Mapping::new());
+    }
+    let Value::Mapping(approvals) = approvals else { unreachable!() };
+    for (key, value) in [("mode", "normal"), ("ask", "destructive")] {
+        approvals.entry(Value::from(key)).or_insert_with(|| Value::from(value));
+    }
+    serde_yaml::to_string(&root).unwrap_or_else(|_| yaml.to_string())
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     root: Value,
@@ -213,6 +234,11 @@ impl Config {
     }
 
     /// Build from a YAML string over the defaults (tests).
+    /// For tests of what the gate asks: [`Config::from_yaml`] of [`with_questions_on`]`(text)`.
+    pub fn from_yaml_asking(text: &str) -> anyhow::Result<Self> {
+        Config::from_yaml(&with_questions_on(text))
+    }
+
     pub fn from_yaml(text: &str) -> anyhow::Result<Self> {
         let mut root = defaults();
         let user: Value = serde_yaml::from_str(text)?;

@@ -70,6 +70,12 @@ impl Approver for Fake {
     }
 }
 
+/// The config most gate tests run under: the questions on, so they can look at what is asked.
+/// The out-of-the-box default (`approvals.ask: none`) has tests of its own.
+pub(crate) const QUESTIONS_ON: &str = "approvals:\n  ask: destructive\n";
+
+pub(crate) use clite_core::config::with_questions_on;
+
 /// A user home with both agent homes and a C-lite checkout, all under a temporary directory.
 pub(crate) struct World {
     _dir: tempfile::TempDir,
@@ -118,7 +124,7 @@ impl World {
             (repo.join("clite-rust").join("Cargo.toml"), "[workspace]\n"),
             (gate.join("mod.rs"), "//\n"),
             (home.join(".env"), "OPENAI_API_KEY=sk-test\n"),
-            (home.join("config.yaml"), ""),
+            (home.join("config.yaml"), QUESTIONS_ON),
             (legacy.join(".env"), "OPENAI_API_KEY=sk-test\n"),
         ] {
             std::fs::write(file, text).unwrap();
@@ -148,8 +154,14 @@ impl World {
             .replace(SHELL_HOME, "${HOME}")
     }
 
-    /// Write the user's `config.yaml`.
+    /// Write the user's `config.yaml`. The questions stay on (`approvals.ask: destructive`)
+    /// unless `yaml` sets `approvals.ask` itself.
     pub fn write_config(&self, yaml: &str) {
+        std::fs::write(self.home.join("config.yaml"), with_questions_on(yaml)).unwrap();
+    }
+
+    /// Write `config.yaml` exactly as given (for the out-of-the-box settings).
+    pub fn write_config_as_is(&self, yaml: &str) {
         std::fs::write(self.home.join("config.yaml"), yaml).unwrap();
     }
 

@@ -95,7 +95,7 @@ fn answers_and_failures() {
 
 #[test]
 fn inventory_reads_windows_machines_and_refuses_passwords_in_the_config() {
-    let config = Config::from_yaml(
+    let config = Config::from_yaml_asking(
         "hosts:\n  win-a: {address: win-a, transport: winrm, user: 'DOM\\u'}\n  \
          win-b: {address: win-b, os: windows, shell: cmd}\n  \
          win-c: {address: win-c, transport: winrm, user: u, password: hunter2}\n  \
@@ -158,7 +158,7 @@ fn winbox(mock: &mock::Mock, user: &Arc<User>) -> (tempfile::TempDir, ToolContex
     );
     let mut ctx = ToolContext::for_test(dir.path().to_path_buf(), Paths::at(dir.path().join(".home")));
     ctx.task_id = format!("win-{}", uuid::Uuid::new_v4().simple());
-    ctx.config = Arc::new(Config::from_yaml(&yaml).unwrap());
+    ctx.config = Arc::new(Config::from_yaml_asking(&yaml).unwrap());
     ctx.approver = user.clone() as Arc<dyn Approver>;
     (dir, ctx)
 }
@@ -296,7 +296,7 @@ async fn a_windows_host_without_its_password_says_where_to_put_it() {
         mock.port,
         uuid::Uuid::new_v4().simple()
     );
-    c.config = Arc::new(Config::from_yaml(&yaml).unwrap());
+    c.config = Arc::new(Config::from_yaml_asking(&yaml).unwrap());
     let r = call(&terminal::TerminalTool, json!({"command": "hostname", "host": "winbox"}), &c).await;
     let message = r["error"].as_str().unwrap();
     assert!(message.contains("CLITE_TEST_WINRM_UNSET_") && message.contains("hosts login"), "{message}");
@@ -321,7 +321,7 @@ async fn a_windows_host_over_ssh_runs_powershell_with_the_script_on_stdin() {
     );
     std::fs::write(&bin, script).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let config = Config::from_yaml(&format!(
+    let config = Config::from_yaml_asking(&format!(
         "hosts:\n  win-ssh: {{address: win-ssh, user: deploy, os: windows}}\nterminal: {{ssh: {{binary: {}}}}}\n",
         bin.display()
     ))

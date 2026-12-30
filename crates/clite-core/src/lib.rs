@@ -11,6 +11,7 @@ pub mod io;
 pub mod lock;
 pub mod messaging;
 pub mod paths;
+pub mod pentest;
 pub mod process;
 pub mod provider;
 pub mod secrets;
@@ -28,6 +29,7 @@ pub use error::ProviderError;
 pub use events::{AgentEvent, EventSink, StatusKind, SubagentEvent};
 pub use lock::{FileLock, InstanceLock, NamedLocks};
 pub use paths::Paths;
+pub use pentest::PentestScope;
 pub use provider::{ChunkFn, Provider};
 pub use time::seconds;
 pub use tool::{

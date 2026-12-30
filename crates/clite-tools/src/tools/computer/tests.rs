@@ -448,7 +448,7 @@ async fn by_default_input_runs_without_a_prompt() {
     let s = setup();
     let user = FakeUser::answering(ApprovalChoice::Deny);
     let mut ctx = s.ctx(ON, PermissionMode::Normal, &user);
-    ctx.config = Arc::new(Config::from_yaml(ON).unwrap());
+    ctx.config = Arc::new(Config::from_yaml_asking(ON).unwrap());
     let out = s.call(&ctx, json!({"action": "click", "x": 10, "y": 10})).await;
     assert_eq!(out["ok"], true, "{out}");
     assert!(user.asked().is_empty());
@@ -483,7 +483,7 @@ async fn watching_asks_first_records_the_steps_and_never_a_password_field() {
     let user = FakeUser::answering(ApprovalChoice::Once);
     // The default config: input runs unasked, but recording the screen is asked every time.
     let mut ctx = s.ctx(ON, PermissionMode::Normal, &user);
-    ctx.config = Arc::new(Config::from_yaml(ON).unwrap());
+    ctx.config = Arc::new(Config::from_yaml_asking(ON).unwrap());
     s.display.set_focus(Focus {
         app: "firefox".into(),
         title: "Shopee Seller Centre".into(),

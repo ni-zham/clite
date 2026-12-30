@@ -246,6 +246,31 @@ pub fn config(paths: &Paths, config: Option<&Config>, action: Option<ConfigComma
     Ok(0)
 }
 
+/// `clite-rust pentest [show | on | off | add <t> | remove <t> | owner … | authorization … |
+/// expires <YYYY-MM-DD|none> | notes … | clear]`: the authorized testing scope, shared with
+/// the `/pentest` session command.
+pub fn pentest(paths: &Paths, args: Vec<String>) -> anyhow::Result<i32> {
+    use clite_core::pentest;
+    let path = paths.config_file();
+    let action = args.first().map(|s| s.to_lowercase()).unwrap_or_default();
+    let rest = args.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let changes = match pentest::validate(&action, &rest) {
+        Ok(changes) => changes,
+        Err(message) => {
+            eprintln!("{message}");
+            return Ok(2);
+        }
+    };
+    let config = if changes {
+        Config::update_file(&path, |config| pentest::apply(config, &action, &rest))?
+    } else {
+        Config::load(&path)?
+    };
+    println!("{}", clite_core::PentestScope::from_config(&config).summary(&today));
+    Ok(0)
+}
+
 // ── model and providers ──────────────────────────────────────────────────────────────────
 
 pub fn known_provider(config: &Config, name: &str) -> bool {

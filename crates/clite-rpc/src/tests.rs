@@ -10,8 +10,8 @@ use crate::replay::EventLog;
 use crate::server::RpcServer;
 use crate::transport::ChannelTransport;
 
-const QUIET: &str =
-    "memory:\n  memory_enabled: false\n  user_profile_enabled: false\ntitle:\n  enabled: false\n";
+const QUIET: &str = "approvals:\n  mode: normal\n  ask: destructive\nmemory:\n  memory_enabled: false\n  \
+user_profile_enabled: false\ntitle:\n  enabled: false\n";
 
 struct Harness {
     _dir: tempfile::TempDir,

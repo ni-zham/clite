@@ -125,6 +125,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
     match cli.command {
         Some(Command::Doctor) => return Ok(commands::doctor(&paths, config.as_ref(), &global)),
         Some(Command::Config { action }) => return commands::config(&paths, config.as_ref().ok(), action),
+        Some(Command::Pentest { args }) => return commands::pentest(&paths, args),
         _ => {}
     }
     let config = config?;
@@ -209,7 +210,9 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(Command::Integrity { action }) => Ok(commands::integrity(&paths, &config, action)),
         Some(Command::Eval { action }) => Ok(evals::eval(&paths, &global, action).await),
         Some(Command::Evolve { action }) => Ok(evals::evolve(&paths, &config, &global, action).await),
-        Some(Command::Doctor) | Some(Command::Config { .. }) => unreachable!("handled above"),
+        Some(Command::Doctor) | Some(Command::Config { .. }) | Some(Command::Pentest { .. }) => {
+            unreachable!("handled above")
+        }
     }
 }
 
@@ -632,6 +635,15 @@ mod tests {
             parse(&["integrity", "seal"]).command,
             Some(Command::Integrity { action: Some(cli::IntegrityAction::Seal) })
         ));
+    }
+
+    #[test]
+    fn pentest_command_captures_trailing_args() {
+        match parse(&["pentest", "add", "192.168.88.0/24"]).command {
+            Some(Command::Pentest { args }) => assert_eq!(args, vec!["add", "192.168.88.0/24"]),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(parse(&["pentest"]).command, Some(Command::Pentest { .. })));
     }
 
     #[test]

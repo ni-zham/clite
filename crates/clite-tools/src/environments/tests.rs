@@ -83,7 +83,7 @@ exec /bin/sh -c "$1""#,
 fn ctx(dir: &Path, yaml: &str) -> ToolContext {
     let mut ctx = ToolContext::for_test(dir.to_path_buf(), Paths::at(dir.join(".home")));
     ctx.task_id = format!("env-{}", uuid::Uuid::new_v4().simple());
-    ctx.config = Arc::new(Config::from_yaml(yaml).unwrap());
+    ctx.config = Arc::new(Config::from_yaml_asking(yaml).unwrap());
     ctx
 }
 
@@ -158,7 +158,7 @@ hosts:
 
 #[test]
 fn inventory_keeps_valid_machines_in_order() {
-    let config = Config::from_yaml(HOSTS).unwrap();
+    let config = Config::from_yaml_asking(HOSTS).unwrap();
     let hosts = inventory(&config);
     let names: Vec<&str> = hosts.iter().map(|h| h.name.as_str()).collect();
     assert_eq!(names, ["vm-db", "build"]);
@@ -177,7 +177,7 @@ fn inventory_keeps_valid_machines_in_order() {
 fn terminal_schema_offers_the_hosts() {
     let plain = terminal::TerminalTool.parameters_for(&Config::default());
     assert!(plain["properties"].get("host").is_none());
-    let schema = terminal::TerminalTool.parameters_for(&Config::from_yaml(HOSTS).unwrap());
+    let schema = terminal::TerminalTool.parameters_for(&Config::from_yaml_asking(HOSTS).unwrap());
     assert_eq!(schema["properties"]["host"]["enum"], json!(["build", "vm-db"]));
     let description = schema["properties"]["host"]["description"].as_str().unwrap();
     assert!(description.contains("- vm-db (deploy@vm-db): PostgreSQL primary"), "{description}");
@@ -991,7 +991,7 @@ fn remote_dir(d: &Path) -> PathBuf {
 fn file_tool_schemas_offer_the_hosts() {
     let tools: [&dyn Tool; 4] =
         [&file::ReadFileTool, &file::WriteFileTool, &file::PatchTool, &search::SearchFilesTool];
-    let config = Config::from_yaml(HOSTS).unwrap();
+    let config = Config::from_yaml_asking(HOSTS).unwrap();
     for tool in tools {
         assert!(
             tool.parameters_for(&Config::default())["properties"].get("host").is_none(),

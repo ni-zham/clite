@@ -80,12 +80,28 @@ delegation:
   max_concurrent_children: 3
   max_spawn_depth: 1
 approvals:
-  mode: manual         # manual | off ; hardline patterns are refused in every mode
-  ask: destructive     # destructive: only what can destroy something asks | all: every change asks
+  mode: auto           # start mode: auto | normal | accept-edits | plan ; hardline patterns are refused in every mode
+  ask: none            # none: nothing asks a person, destructive included (unattended runs and other agents' tasks keep asking the owner) | destructive: only what can destroy something asks | all: every change asks
   also_ask: []         # keys asked about anyway: file_edit_outside, computer_input, browser_interactive, mikrotik_change, artex, artex_create_task, artex_retest, mcp_sampling_<server>
   timeout: 300
   deny: []             # globs that block a command even under --yolo
 command_allowlist: []  # pattern keys approved with "always"
+# Authorized penetration-testing scope. Off by default. When turned on with at least one
+# target, a short, truthful statement of what the user owns and has authorized is added to the
+# system prompt (and told to the auto-mode reviewer), so the model has the context it needs to
+# help with security testing of the user's own systems. This is authorization context, like a
+# tester's rules of engagement, NOT a trick to get a provider model to ignore its own safety:
+# nothing impersonates anyone or hides what is happening, the agent still works only on the
+# listed targets, and anything outside them is refused or asked. See docs/guardrail.md.
+# Manage it with `/pentest` in a session or `clite-rust pentest` on the command line.
+pentest:
+  scope:
+    enabled: false      # true (with a target) turns the authorization statement on
+    owner: ""           # who owns and authorizes the targets, e.g. "the user, Kim"
+    authorization: ""   # how it is authorized, e.g. "self-owned lab", "signed engagement"
+    targets: []         # in-scope IPs, subnets, domains or URLs, e.g. ["192.168.88.0/24", "example.com"]
+    expires: ""         # optional end date as YYYY-MM-DD; past it the scope goes inactive
+    notes: ""           # optional free notes (contacts, exclusions, test window)
 sessions:
   auto_prune: false
   retention_days: 90

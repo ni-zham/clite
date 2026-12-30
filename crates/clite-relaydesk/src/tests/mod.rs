@@ -109,7 +109,7 @@ impl Fixture {
 
     fn config(&self, extra: &str) -> Config {
         let yaml = format!("toolsets: [clite-cli, relaydesk]\nrelaydesk:\n  gateway: {}\n{extra}", self.base);
-        Config::from_yaml(&yaml).unwrap()
+        Config::from_yaml_asking(&yaml).unwrap()
     }
 
     fn ctx(&self, approver: Arc<dyn Approver>) -> ToolContext {
@@ -200,7 +200,7 @@ fn every_gateway_tool_has_a_tool_and_a_toolset() {
     assert!(tools.iter().all(|t| t.toolset() == "relaydesk"));
     // Off unless a gateway is set.
     assert!(tools.iter().all(|t| !t.is_available(&Config::default())));
-    let on = Config::from_yaml("relaydesk:\n  gateway: http://10.0.0.2:8787\n").unwrap();
+    let on = Config::from_yaml_asking("relaydesk:\n  gateway: http://10.0.0.2:8787\n").unwrap();
     assert!(tools.iter().all(|t| t.is_available(&on)));
 }
 
@@ -209,11 +209,13 @@ fn the_toolset_is_off_unless_listed() {
     let dir = tempfile::tempdir().unwrap();
     let tools = crate::tools(&Paths::at(dir.path()));
     let config =
-        Config::from_yaml("toolsets: [clite-cli]\nrelaydesk:\n  gateway: http://10.0.0.2:8787\n").unwrap();
-    assert!(clite_tools::enabled_tools(&config, &tools).is_empty());
-    let config =
-        Config::from_yaml("toolsets: [clite-cli, relaydesk]\nrelaydesk:\n  gateway: http://10.0.0.2:8787\n")
+        Config::from_yaml_asking("toolsets: [clite-cli]\nrelaydesk:\n  gateway: http://10.0.0.2:8787\n")
             .unwrap();
+    assert!(clite_tools::enabled_tools(&config, &tools).is_empty());
+    let config = Config::from_yaml_asking(
+        "toolsets: [clite-cli, relaydesk]\nrelaydesk:\n  gateway: http://10.0.0.2:8787\n",
+    )
+    .unwrap();
     assert_eq!(clite_tools::enabled_tools(&config, &tools).len(), 18);
 }
 

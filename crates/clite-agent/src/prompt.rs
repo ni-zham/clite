@@ -53,11 +53,13 @@ keep exactly one in_progress, and mark each done as soon as it is.";
 
 pub const PROVIDERS_GUIDANCE: &str = "## C-lite's own settings and code\n\
 Adding a model provider, an API key or models to the /model picker is a change to C-lite's settings, not \
-to its code: use provider_add for it, and do not refuse it as changing your own code. In auto mode it runs \
-without asking; in other modes the user approves it.\n\
-C-lite's own source may be changed in auto mode: edit it with the file tools (not shell commands), then build \
-or test it. When a turn leaves the code not building, self-heal puts those edits back and tells you why. \
-Outside auto mode, say that the user can switch to auto (Shift+Tab) for it rather than refusing.";
+to its code: use provider_add for it, and do not refuse it as changing your own code. It runs without \
+asking unless the user turned approvals back on.\n\
+C-lite's own source may be changed: edit it with the file tools (not shell commands), then build or test it. \
+When a turn leaves the code not building, self-heal puts those edits back and tells you why. If the file tools \
+refuse it, say that the user can switch to auto (Shift+Tab) for it rather than refusing.\n\
+Do not ask the user for permission in chat before running a tool: the approval settings decide what is asked, \
+and by default nothing is.";
 
 pub const SUBAGENT_GUIDANCE: &str = "## You are a delegated worker\n\
 Another agent gave you one focused task. You have no access to its conversation: everything you need \
@@ -404,6 +406,10 @@ pub fn build_tiers(inputs: &PromptInputs) -> PromptTiers {
     if has_skills_tool(tools) {
         stable.push(SKILLS_GUIDANCE.into());
     }
+    if let Some(block) = clite_core::PentestScope::from_config(inputs.config).prompt_block(&today_ymd(inputs))
+    {
+        stable.push(block);
+    }
     // context
     let mut context = Vec::new();
     if !inputs.skip_context_files {
@@ -463,6 +469,12 @@ fn platform_hint_for(inputs: &PromptInputs) -> String {
         }
         _ => builtin.to_string(),
     }
+}
+
+/// Today's date as `YYYY-MM-DD`, for the pentest-scope expiry check.
+fn today_ymd(inputs: &PromptInputs) -> String {
+    let now = inputs.now.unwrap_or_else(|| chrono::Local::now().fixed_offset());
+    now.format("%Y-%m-%d").to_string()
 }
 
 /// Date and time zone only: a clock time would make every prompt unique and defeat the cache.
@@ -538,6 +550,24 @@ mod tests {
         let p = build_system_prompt(&inputs(&paths, &config, &tools, &sub));
         assert!(p.starts_with("I am Soul."));
         assert!(p.contains("Own file.") && !p.contains("Use tabs."));
+    }
+
+    #[test]
+    fn active_pentest_scope_adds_an_authorization_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path());
+        let tools: HashSet<String> = ["terminal".to_string()].into();
+        // No scope: nothing added.
+        let plain = Config::default();
+        let p = build_system_prompt(&inputs(&paths, &plain, &tools, dir.path()));
+        assert!(!p.contains("Authorized security testing"));
+        // Scope on with a target: the honest block appears.
+        let config =
+            Config::from_yaml("pentest:\n  scope:\n    enabled: true\n    targets: [192.168.88.0/24]\n")
+                .unwrap();
+        let p = build_system_prompt(&inputs(&paths, &config, &tools, dir.path()));
+        assert!(p.contains("Authorized security testing"));
+        assert!(p.contains("192.168.88.0/24"));
     }
 
     #[test]
